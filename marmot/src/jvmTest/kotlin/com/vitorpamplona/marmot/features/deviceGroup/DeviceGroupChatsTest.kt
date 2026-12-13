@@ -155,6 +155,20 @@ class DeviceGroupChatsTest {
     }
 
     @Test
+    fun aChatWithNobodyToAddIsAGroupOfOne() =
+        runBlocking<Unit> {
+            val (a, b, _) = linkedPair()
+            // No member picked and no private KeyPackage of B held: nothing to commit, no throw.
+            val chat = "c0".repeat(32)
+            val created = a.groups.createChat(chat, relays, GroupProfileV1("solo", ""), emptyList(), now)
+            assertTrue(a.manager.groupManager.isMember(chat))
+            assertEquals(null, created.result.event)
+            assertTrue(created.result.welcomes.isEmpty())
+            assertTrue(created.deviceGroupEvents.isEmpty())
+            assertEquals(listOf(b.slot()), created.missing, "B is owed an Add once it hands A a KeyPackage")
+        }
+
+    @Test
     fun aLinkedDeviceGetsItsChatsAndLeavesThemWithItsAccount() =
         runBlocking<Unit> {
             val (a, b, deviceGroup) = linkedPair()

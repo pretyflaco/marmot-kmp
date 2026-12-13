@@ -1506,6 +1506,10 @@ class MarmotDeviceGroupManager internal constructor(
                 if (held == null) missing.add(sibling.slot) else included.add(sibling.slot to held)
             }
         }
+        // A chat with nobody picked and no sibling KeyPackage held is a group of one: nothing to commit.
+        if (invites.isEmpty() && included.isEmpty()) {
+            return SiblingAdd(MarmotManager.SiblingAddResult(null, emptyList(), null), emptyList(), missing)
+        }
         val normalized = m.groupRelays(nostrGroupId)
         val result = m.addWithSiblings(nostrGroupId, invites, included.map { it.second.keyPackage }, normalized)
         val events = siblingWelcomes(nostrGroupId, result.siblingWelcome, included, chatRelays, now)
