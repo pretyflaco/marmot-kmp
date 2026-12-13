@@ -155,7 +155,8 @@ class MarmotReceiptRulesTest {
         val leafKeys = Ed25519.generateKeyPair()
         val entries =
             mutableListOf(
-                ComponentData(ComponentsList.APP_COMPONENTS_ID, ComponentsList.encode(CurrentProfileGroupFactory.SUPPORTED_COMPONENTS)),
+                // No wrap key here, so no 0x8014: a KeyPackage that lists it without one is refused.
+                ComponentData(ComponentsList.APP_COMPONENTS_ID, ComponentsList.encode(CurrentProfileGroupFactory.SUPPORTED_COMPONENTS - AppComponentIds.NOSTR_WELCOME_WRAP_KEY_V1)),
                 ComponentData(ComponentsList.SAFE_AAD_ID, ComponentsList.encode(emptyList())),
             )
         if (proofBy != null) {

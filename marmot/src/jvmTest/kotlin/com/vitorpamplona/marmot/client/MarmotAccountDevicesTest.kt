@@ -413,7 +413,8 @@ class MarmotAccountDevicesTest {
             val leaf =
                 AppDataDictionary(
                     listOf(
-                        ComponentData(ComponentsList.APP_COMPONENTS_ID, ComponentsList.encode(CurrentProfileGroupFactory.SUPPORTED_COMPONENTS)),
+                        // No wrap key here, so no 0x8014: a KeyPackage that lists it without one is refused.
+                        ComponentData(ComponentsList.APP_COMPONENTS_ID, ComponentsList.encode(CurrentProfileGroupFactory.SUPPORTED_COMPONENTS - AppComponentIds.NOSTR_WELCOME_WRAP_KEY_V1)),
                         ComponentData(ComponentsList.SAFE_AAD_ID, ComponentsList.encode(emptyList())),
                         ComponentData(AppComponentIds.ACCOUNT_IDENTITY_PROOF_V2, proof.encode()),
                         ComponentData(deviceTag, ByteArray(16) { 7 }),

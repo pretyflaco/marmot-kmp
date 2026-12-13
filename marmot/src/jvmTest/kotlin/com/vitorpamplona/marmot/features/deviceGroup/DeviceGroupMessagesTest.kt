@@ -26,7 +26,7 @@ import com.vitorpamplona.marmot.client.MarmotManager
 import com.vitorpamplona.marmot.client.SnapshotBundleStore
 import com.vitorpamplona.marmot.client.SnapshotMessageStore
 import com.vitorpamplona.marmot.client.SnapshotStateStore
-import com.vitorpamplona.quartz.marmot.mip02Welcome.WelcomeEvent
+import com.vitorpamplona.marmot.client.openWelcomeRumor
 import com.vitorpamplona.quartz.nip01Core.core.toHexKey
 import com.vitorpamplona.quartz.nip01Core.crypto.KeyPair
 import com.vitorpamplona.quartz.nip01Core.signers.NostrSignerInternal
@@ -61,8 +61,8 @@ class DeviceGroupMessagesTest {
         val bob = Device()
         alice.manager.createCurrentProfileGroup(nostrGroupId = "e".repeat(64), relays = listOf("wss://relay.invalid"), profile = GroupProfileV1("w", ""))
         val (_, welcomes) = alice.manager.addMembers("e".repeat(64), listOf(bob.manager.generateKeyPackageEvent(relays = emptyList())), emptyList())
-        val rumor = welcomes.single().giftWrapEvent.unwrapAndUnsealOrNull(bob.signer) as WelcomeEvent
-        return Base64.decode(rumor.welcomeBase64())
+        val rumor = assertNotNull(welcomes.single().giftWrapEvent.unwrapAndUnsealOrNull(bob.signer))
+        return bob.manager.openWelcomeRumor(rumor).mlsWelcome
     }
 
     @Test

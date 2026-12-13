@@ -21,6 +21,7 @@
 package com.vitorpamplona.marmot.mip00KeyPackages
 
 import com.vitorpamplona.marmot.appComponents.AppComponentIds
+import com.vitorpamplona.marmot.appComponents.NostrWelcomeWrapKeyV1
 import com.vitorpamplona.marmot.appComponents.accountIdentityProof.AccountIdentityProofV2
 import com.vitorpamplona.marmot.mip00KeyPackages.KeyPackageUtils.isCryptographicallyValid
 import com.vitorpamplona.marmot.mip00KeyPackages.KeyPackageUtils.isValid
@@ -432,6 +433,10 @@ object KeyPackageUtils {
         if (!keyPackage.verifySignature()) return false
 
         if (!hasValidLifetime(keyPackage, nowSeconds)) return false
+
+        // `nostr-welcome-wrap-key-v1.md` "Validation": a malformed or unsupported wrap key, or a leaf
+        // advertising 0x8014 with no entry, rejects the candidate (fail closed, no kind 444 downgrade).
+        if (NostrWelcomeWrapKeyV1.presenceIn(keyPackage) is NostrWelcomeWrapKeyV1.Presence.Invalid) return false
 
         // Current profile: the embedded LeafNode must actually advertise and
         // carry the account identity proof. The app_components TAG is only an

@@ -140,6 +140,18 @@ object MarmotGroupPolicy : MlsGroupPolicy {
         validateAdminLeafCoupling(parentExtensions, resulting)
         validateAgentTextStreamState(resulting)
         GroupContextComponents.validateChanged(parentExtensions, resulting.extensions)
+        rejectNeverRequired(resulting.extensions)
+    }
+
+    /**
+     * `nostr-welcome-wrap-key-v1.md` and `leaf-instance-v1.md`: no group requires `0x8014` (a
+     * KeyPackage's transport key) or `0x8013` (a leaf's instance id). A resulting or joined
+     * GroupContext whose `app_components` lists either is refused.
+     */
+    private fun rejectNeverRequired(extensions: List<Extension>) {
+        val required = ComponentsList.supportedOrRequired(AppDataDictionary.fromExtensionsOrEmpty(extensions))
+        check(AppComponentIds.NOSTR_WELCOME_WRAP_KEY_V1 !in required) { "A GroupContext may not require 0x8014" }
+        check(AppComponentIds.LEAF_INSTANCE_V1 !in required) { "A GroupContext may not require 0x8013" }
     }
 
     /**
@@ -320,6 +332,7 @@ object MarmotGroupPolicy : MlsGroupPolicy {
     ) {
         DeviceRosterRules.validateJoinedState(group)
         AccountDevicesV1.validateJoinedState(group, groupInfoExtensions)
+        rejectNeverRequired(group.extensions)
         if (MarmotProtocolProfile.isCurrent(group.extensions)) {
             for (i in 0 until group.leafCount) {
                 val leaf = group.leafNode(i) ?: continue

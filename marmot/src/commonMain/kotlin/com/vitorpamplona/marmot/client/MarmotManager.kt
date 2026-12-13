@@ -44,6 +44,7 @@ import com.vitorpamplona.marmot.appComponents.GroupProfileV1
 import com.vitorpamplona.marmot.appComponents.MarmotGroupState
 import com.vitorpamplona.marmot.appComponents.MarmotProtocolProfile
 import com.vitorpamplona.marmot.appComponents.MessageRetentionV1
+import com.vitorpamplona.marmot.appComponents.NostrWelcomeWrapKeyV1
 import com.vitorpamplona.marmot.client.MarmotGroupImage
 import com.vitorpamplona.marmot.features.deviceGroup.MarmotDeviceGroupConfig
 import com.vitorpamplona.marmot.features.deviceGroup.MarmotDeviceGroupKinds
@@ -672,7 +673,32 @@ class MarmotManager(
         // The h-tag value (hintNostrGroupId) is validated against the MLS content inside
         // inboundProcessor, so senders that omit the h-tag are handled transparently.
         val result = inboundProcessor.processWelcome(welcomeEvent, hintNostrGroupId)
+        afterWelcome(result)
+        return result
+    }
 
+    /**
+     * Process a kind 442 post-quantum Welcome rumor (`MarmotPqWelcomeV1`) after NIP-59 unwrapping:
+     * the inbound processor finds the local KeyPackage whose `0x8014` wrap key opens it.
+     */
+    suspend fun processPqWelcome(rumor: Event): WelcomeResult {
+        val result = inboundProcessor.processPqWelcome(rumor, signer.pubKey)
+        afterWelcome(result)
+        return result
+    }
+
+    /**
+     * Opens a kind 442 [rumor] without joining: the event id this device published the target
+     * KeyPackage as (null when unknown) and the MLS Welcome inside. For a caller that routes a
+     * Welcome by its KeyPackage (a device link reserves one) before joining. Null when it does not
+     * open or is malformed.
+     */
+    suspend fun openPqWelcome(rumor: Event): Pair<HexKey?, ByteArray>? =
+        inboundProcessor.pqWelcomeTarget(rumor, signer.pubKey).getOrNull()?.let { (bundle, payload) ->
+            keyPackageRotationManager.eventIdForRef(bundle.keyPackage.reference()) to payload.mlsWelcome
+        }
+
+    private suspend fun afterWelcome(result: WelcomeResult) {
         if (result is WelcomeResult.Joined) {
             // Joined now: only what is sent from here on has to decrypt.
             desync.seed(result.nostrGroupId, TimeUtils.now())
@@ -688,8 +714,6 @@ class MarmotManager(
             deviceGroups?.onChatAdmitted(result.nostrGroupId, founded = false)
             Log.d("MarmotManager") { "Joined group ${result.nostrGroupId}" }
         }
-
-        return result
     }
 
     // --- Outbound Operations ---
@@ -1148,6 +1172,11 @@ class MarmotManager(
                 require(credential.identity.toHexKey() == invite.memberPubKey) {
                     "KeyPackage credential identity does not match memberPubKey"
                 }
+                // `nostr-welcome-wrap-key-v1.md` "Validation": a malformed wrap key, or one advertised
+                // and missing, rejects the candidate before the Commit, never a silent kind 444.
+                (NostrWelcomeWrapKeyV1.presenceIn(kp) as? NostrWelcomeWrapKeyV1.Presence.Invalid)?.let {
+                    throw IllegalArgumentException("KeyPackage rejected: ${it.reason}")
+                }
                 kp
             }
 
@@ -1198,6 +1227,7 @@ class MarmotManager(
                         keyPackageEventId = invite.keyPackageEventId,
                         relays = relays,
                         nostrGroupId = nostrGroupId,
+                        keyPackage = KeyPackageUtils.decodeKeyPackage(invite.keyPackageBytes),
                     )
                 }
             } else {
@@ -1302,8 +1332,8 @@ class MarmotManager(
         val byRef = WelcomeInspection.splitPerRecipient(welcomeBytes).associate { (ref, bytes) -> ref.toHexKey() to bytes }
         val reference = uploaded.releasedNow()
         return invites.mapNotNull { invite ->
-            val ref = KeyPackageUtils.decodeKeyPackage(invite.keyPackageBytes).reference().toHexKey()
-            val single = byRef[ref] ?: return@mapNotNull null
+            val keyPackage = KeyPackageUtils.decodeKeyPackage(invite.keyPackageBytes)
+            val single = byRef[keyPackage.reference().toHexKey()] ?: return@mapNotNull null
             welcomeSender.wrapWelcomeBytes(
                 welcomeBytes = single,
                 recipientPubKey = invite.memberPubKey,
@@ -1311,6 +1341,7 @@ class MarmotManager(
                 relays = relays,
                 nostrGroupId = nostrGroupId,
                 ratchetTree = reference,
+                keyPackage = keyPackage,
             )
         }
     }
@@ -1443,6 +1474,7 @@ class MarmotManager(
                         keyPackageEventId = invite.keyPackageEventId,
                         relays = relays,
                         nostrGroupId = nostrGroupId,
+                        keyPackage = KeyPackageUtils.decodeKeyPackage(invite.keyPackageBytes),
                     )
                 }
             }
@@ -1556,12 +1588,16 @@ class MarmotManager(
         return if (publication.confirmed) publication.event else null
     }
 
-    /** The kind 444 for a device group's Add, to this account itself (`device-group.md` "Approving"). */
+    /**
+     * The Welcome for a device group's Add, to this account itself (`device-group.md` "Approving"):
+     * kind 444, or kind 442 when the linked device's [keyPackage] carries a `0x8014` wrap key.
+     */
     internal suspend fun wrapDeviceGroupWelcome(
         nostrGroupId: HexKey,
         welcomeBytes: ByteArray,
         keyPackageEventId: HexKey,
-    ): WelcomeDelivery = welcomeSender.wrapWelcomeBytes(welcomeBytes, signer.pubKey, keyPackageEventId, groupRelays(nostrGroupId), nostrGroupId)
+        keyPackage: MlsKeyPackage? = null,
+    ): WelcomeDelivery = welcomeSender.wrapWelcomeBytes(welcomeBytes, signer.pubKey, keyPackageEventId, groupRelays(nostrGroupId), nostrGroupId, keyPackage = keyPackage)
 
     /** Drops a device group this device was removed from, or reset. */
     internal suspend fun discardDeviceGroup(nostrGroupId: HexKey) {

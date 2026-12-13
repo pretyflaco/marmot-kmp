@@ -27,7 +27,6 @@ import com.vitorpamplona.marmot.features.ratchetTreeReference.RatchetTreeReferen
 import com.vitorpamplona.marmot.features.ratchetTreeReference.RatchetTreeSendPolicy
 import com.vitorpamplona.marmot.groups.MarmotCapabilities
 import com.vitorpamplona.marmot.mip00KeyPackages.KeyPackageUtils
-import com.vitorpamplona.quartz.marmot.mip02Welcome.WelcomeEvent
 import com.vitorpamplona.quartz.nip01Core.crypto.KeyPair
 import com.vitorpamplona.quartz.nip01Core.signers.NostrSignerInternal
 import com.vitorpamplona.quartz.nip59Giftwrap.seals.SealEvent
@@ -96,12 +95,13 @@ class MarmotRatchetTreeReferenceTest {
         alice.manager.createCurrentProfileGroup(nostrGroupId = nostrGroupId, relays = listOf("wss://relay.invalid"), profile = GroupProfileV1("trees", ""))
     }
 
-    private suspend fun welcomeRumor(
+    /** The tree reference in the Welcome to [to]: in a kind 444's tags, or inside a kind 442's payload. */
+    private suspend fun treeReference(
         to: Member,
         wrap: GiftWrapEvent,
-    ): WelcomeEvent {
+    ): RatchetTreeReference? {
         val seal = assertIs<SealEvent>(wrap.unwrapOrNull(to.signer))
-        return assertIs<WelcomeEvent>(seal.unsealed(seal.unsealRumorThrowing(to.signer)))
+        return to.manager.openWelcomeRumor(seal.unsealed(seal.unsealRumorThrowing(to.signer))).ratchetTree
     }
 
     @Test
@@ -125,8 +125,7 @@ class MarmotRatchetTreeReferenceTest {
             val (founding, welcomes) = alice.manager.addMembers(nostrGroupId, listOf(bob.manager.generateKeyPackageEvent(relays = emptyList())), emptyList())
             assertNull(founding)
             assertEquals(1, server.uploads)
-            val rumor = welcomeRumor(bob, welcomes.single().giftWrapEvent)
-            val reference = assertNotNull(RatchetTreeReference.fromTags(rumor.tags), "the Welcome names the tree")
+            val reference = assertNotNull(treeReference(bob, welcomes.single().giftWrapEvent), "the Welcome names the tree")
             assertEquals(listOf("${MemoryBlobs.ROOT}/${reference.blobSha256}"), reference.usableBlossomUrls())
             assertIs<MarmotIngestResult.JoinedGroup>(bob.manager.ingest(welcomes.single().giftWrapEvent))
             assertEquals(1, server.fetches)
@@ -162,7 +161,7 @@ class MarmotRatchetTreeReferenceTest {
             found(alice)
             val (_, welcomes) = alice.manager.addMembers(nostrGroupId, listOf(bob.manager.generateKeyPackageEvent(relays = emptyList())), emptyList())
             assertEquals(0, server.uploads)
-            assertNull(RatchetTreeReference.fromTags(welcomeRumor(bob, welcomes.single().giftWrapEvent).tags))
+            assertNull(treeReference(bob, welcomes.single().giftWrapEvent))
             assertIs<MarmotIngestResult.JoinedGroup>(bob.manager.ingest(welcomes.single().giftWrapEvent))
         }
 
@@ -176,7 +175,7 @@ class MarmotRatchetTreeReferenceTest {
             found(alice)
             val (_, welcomes) = alice.manager.addMembers(nostrGroupId, listOf(bob.manager.generateKeyPackageEvent(relays = emptyList())), emptyList())
             assertEquals(1, server.uploads)
-            assertNull(RatchetTreeReference.fromTags(welcomeRumor(bob, welcomes.single().giftWrapEvent).tags))
+            assertNull(treeReference(bob, welcomes.single().giftWrapEvent))
             assertIs<MarmotIngestResult.JoinedGroup>(bob.manager.ingest(welcomes.single().giftWrapEvent))
 
             val epoch = alice.manager.groupEpoch(nostrGroupId)

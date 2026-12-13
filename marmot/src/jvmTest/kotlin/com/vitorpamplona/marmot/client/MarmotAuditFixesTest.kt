@@ -24,7 +24,6 @@ import com.vitorpamplona.marmot.GroupEventResult
 import com.vitorpamplona.marmot.appComponents.GroupProfileV1
 import com.vitorpamplona.marmot.groups.MarmotMessageStore
 import com.vitorpamplona.mls.group.MlsGroup
-import com.vitorpamplona.quartz.marmot.mip02Welcome.WelcomeEvent
 import com.vitorpamplona.quartz.nip01Core.core.Event
 import com.vitorpamplona.quartz.nip01Core.crypto.KeyPair
 import com.vitorpamplona.quartz.nip01Core.signers.NostrSignerInternal
@@ -37,6 +36,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
+import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
 /** The library audit's confirming cases for the inbound pipeline around [MarmotManager]. */
@@ -173,7 +173,8 @@ class MarmotAuditFixesTest {
             val bob = Member()
             alice.createGroup()
             val (_, bobWelcome) = alice.manager.addMember(nostrGroupId, bob.keyPackage(), emptyList())
-            val welcome = assertIs<WelcomeEvent>(bobWelcome!!.giftWrapEvent.unwrapAndUnsealOrNull(bob.signer))
+            // The rumor is kind 442 (Bob's KeyPackage carries a wrap key); a bare kind 444 is refused alike.
+            val welcome = assertNotNull(bobWelcome!!.giftWrapEvent.unwrapAndUnsealOrNull(bob.signer))
 
             // The same Welcome, wrapped straight to Bob with no seal: nobody signed for it.
             val unsealed = GiftWrapEvent.create(welcome, bob.signer.pubKey)

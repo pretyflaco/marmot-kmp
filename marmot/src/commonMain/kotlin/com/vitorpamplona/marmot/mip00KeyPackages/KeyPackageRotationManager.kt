@@ -22,10 +22,14 @@ package com.vitorpamplona.marmot.mip00KeyPackages
 
 import com.vitorpamplona.crypto.curve25519.Ed25519
 import com.vitorpamplona.crypto.curve25519.X25519
+import com.vitorpamplona.crypto.xwing.XWing
+import com.vitorpamplona.marmot.appComponents.AppComponentIds
 import com.vitorpamplona.marmot.appComponents.CurrentProfileGroupFactory
+import com.vitorpamplona.marmot.appComponents.NostrWelcomeWrapKeyV1
 import com.vitorpamplona.marmot.groups.MarmotCapabilities
 import com.vitorpamplona.marmot.mip00KeyPackages.KeyPackageRotationManager.Companion.SNAPSHOT_VERSION
 import com.vitorpamplona.marmot.mip01Groups.MlsCiphersuite
+import com.vitorpamplona.marmot.mip02Welcome.MarmotPqWelcomeV1
 import com.vitorpamplona.mls.codec.TlsReader
 import com.vitorpamplona.mls.codec.TlsWriter
 import com.vitorpamplona.mls.components.AppDataDictionary
@@ -40,6 +44,7 @@ import com.vitorpamplona.mls.tree.LeafNode
 import com.vitorpamplona.mls.tree.LeafNodeSource
 import com.vitorpamplona.mls.tree.Lifetime
 import com.vitorpamplona.quartz.nip01Core.core.HexKey
+import com.vitorpamplona.quartz.nip01Core.core.toHexKey
 import com.vitorpamplona.quartz.nip01Core.signers.NostrSigner
 import com.vitorpamplona.quartz.utils.Log
 import com.vitorpamplona.quartz.utils.TimeUtils
@@ -144,6 +149,14 @@ class KeyPackageRotationManager(
     private val retainedBundles = mutableMapOf<String, KeyPackageBundle>()
 
     /**
+     * The `0x8014` private wrap keys (`nostr-welcome-wrap-key-v1.md`), keyed by the lowercase hex
+     * KeyPackageRef of the KeyPackage each one belongs to. A wrap key lives exactly as long as its
+     * bundle: "the exact retention and deletion bounds defined for `KeyPackage.init_key`". Every
+     * persist drops the keys of bundles that are gone, so the deletion reaches the store.
+     */
+    private val wrapKeys = mutableMapOf<String, ByteArray>()
+
+    /**
      * Why each [retainedBundles] entry is still held, keyed the same way.
      *
      * `foundation/key-packages.md` bounds how long a CONSUMED last-resort
@@ -242,8 +255,12 @@ class KeyPackageRotationManager(
                     retainedInfo[eventId] = decoded.retainedInfo[eventId] ?: RetainedInfo(slot = "", consumed = false, replacedAt = null)
                 }
                 val missingInfo = decoded.retainedBundles.keys.any { it !in decoded.retainedInfo }
+                wrapKeys.values.forEach { it.fill(0) }
+                wrapKeys.clear()
+                wrapKeys.putAll(decoded.wrapKeys)
                 val pruned = pruneExpiredRetainedUnlocked()
-                if (unreachableActiveBundles || missingInfo || pruned) persistUnlocked()
+                val orphans = dropOrphanWrapKeysUnlocked()
+                if (unreachableActiveBundles || missingInfo || pruned || orphans) persistUnlocked()
             }
             Log.d("KeyPackageRotationManager") {
                 "Restored ${decoded.bundles.size} active KeyPackage bundle(s), " +
@@ -271,6 +288,8 @@ class KeyPackageRotationManager(
             namedSlotDTags.clear()
             retainedBundles.clear()
             retainedInfo.clear()
+            wrapKeys.values.forEach { it.fill(0) }
+            wrapKeys.clear()
             val store = store ?: return@withLock
             try {
                 store.delete()
@@ -286,6 +305,7 @@ class KeyPackageRotationManager(
         val namedSlotDTags: Map<String, String>,
         val retainedBundles: Map<String, KeyPackageBundle>,
         val retainedInfo: Map<String, RetainedInfo>,
+        val wrapKeys: Map<String, ByteArray> = emptyMap(),
     )
 
     /**
@@ -338,6 +358,13 @@ class KeyPackageRotationManager(
             writer.putOpaque2(info.slot.encodeToByteArray())
             writer.putUint8(if (info.consumed) 1 else 0)
             writer.putUint64(info.replacedAt ?: 0L)
+        }
+        // 0x8014 wrap keys by KeyPackageRef (trailing, so earlier v5 readers skip it)
+        dropOrphanWrapKeysUnlocked()
+        writer.putUint32(wrapKeys.size.toLong())
+        for ((ref, key) in wrapKeys) {
+            writer.putOpaque2(ref.encodeToByteArray())
+            writer.putOpaque2(key)
         }
         return writer.toByteArray()
     }
@@ -410,7 +437,15 @@ class KeyPackageRotationManager(
                 info[eventId] = RetainedInfo(slot, consumed, replacedAt)
             }
         }
-        return Snapshot(bundles, pending, eventIdMap, namedSlots, retained, info)
+        val wraps = mutableMapOf<String, ByteArray>()
+        if (reader.hasRemaining) {
+            val numWraps = reader.readUint32().toInt()
+            repeat(numWraps) {
+                val ref = reader.readOpaque2().decodeToString()
+                wraps[ref] = reader.readOpaque2()
+            }
+        }
+        return Snapshot(bundles, pending, eventIdMap, namedSlots, retained, info, wraps)
     }
 
     /**
@@ -511,12 +546,68 @@ class KeyPackageRotationManager(
         dTagSlot: String = KeyPackageUtils.PRIMARY_SLOT,
         ciphersuite: MlsCiphersuite = MlsCiphersuite.DEFAULT,
     ): KeyPackageBundle {
-        val bundle = CurrentProfileGroupFactory.createKeyPackage(signer, true, ciphersuite, supportedComponents, advertiseRatchetTreeReference) { key -> leafComponents?.invoke(key).orEmpty() }
+        // `nostr-welcome-wrap-key-v1.md` "Key generation and independence": a fresh random X-Wing
+        // keypair for this KeyPackage alone, unrelated to the account key and the MLS keys.
+        val wrapKey = if (AppComponentIds.NOSTR_WELCOME_WRAP_KEY_V1 in supportedComponents) XWing.generateKeyPair() else null
+        val bundle =
+            CurrentProfileGroupFactory.createKeyPackage(signer, true, ciphersuite, supportedComponents, advertiseRatchetTreeReference, wrapKey) { key ->
+                leafComponents?.invoke(key).orEmpty()
+            }
         mutex.withLock {
             installIntoSlotUnlocked(dTagSlot, bundle)
+            if (wrapKey != null) wrapKeys[bundle.keyPackage.reference().toHexKey()] = wrapKey.privateKey
             persistUnlocked()
         }
         return bundle
+    }
+
+    /**
+     * Every `0x8014` wrap key a kind 442 Welcome may be sealed to, with the KeyPackage it is bound
+     * to (`transports/nostr.md` receiver step 5): the active slots' and the retained ones' still
+     * inside their bounds. Never a private (kind 460) KeyPackage's: those carry no wrap key.
+     */
+    suspend fun welcomeWrapCandidates(): List<Pair<KeyPackageBundle, MarmotPqWelcomeV1.Candidate>> =
+        mutex.withLock {
+            if (pruneExpiredRetainedUnlocked()) persistUnlocked()
+            (activeBundles.values + retainedBundles.values).distinctBy { it.keyPackage.reference().toHexKey() }.mapNotNull { bundle ->
+                val ref = bundle.keyPackage.reference()
+                val sk = wrapKeys[ref.toHexKey()] ?: return@mapNotNull null
+                val pk =
+                    (NostrWelcomeWrapKeyV1.presenceIn(bundle.keyPackage) as? NostrWelcomeWrapKeyV1.Presence.Present)?.key?.publicKey
+                        ?: return@mapNotNull null
+                bundle to MarmotPqWelcomeV1.Candidate(sk.copyOf(), pk, ref)
+            }
+        }
+
+    /** The Nostr event id [keyPackageRef]'s KeyPackage was last published as, if this device recorded one. */
+    suspend fun eventIdForRef(keyPackageRef: ByteArray): HexKey? =
+        mutex.withLock {
+            val ref = keyPackageRef.toHexKey()
+            retainedBundles.entries
+                .firstOrNull {
+                    it.value.keyPackage
+                        .reference()
+                        .toHexKey() == ref
+                }?.key
+                ?: activeBundles.entries
+                    .firstOrNull {
+                        it.value.keyPackage
+                            .reference()
+                            .toHexKey() == ref
+                    }?.let { (slot, _) ->
+                        eventIdToSlot.entries.firstOrNull { it.value == slot }?.key
+                    }
+        }
+
+    /**
+     * Wipe and forget the wrap keys whose bundle is gone. Caller must hold the mutex. Returns whether
+     * any went.
+     */
+    private fun dropOrphanWrapKeysUnlocked(): Boolean {
+        val live = (activeBundles.values + retainedBundles.values).mapTo(HashSet()) { it.keyPackage.reference().toHexKey() }
+        val orphans = wrapKeys.keys.filter { it !in live }
+        orphans.forEach { wrapKeys.remove(it)?.fill(0) }
+        return orphans.isNotEmpty()
     }
 
     /**

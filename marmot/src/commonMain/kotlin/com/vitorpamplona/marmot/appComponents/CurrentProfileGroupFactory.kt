@@ -22,6 +22,7 @@ package com.vitorpamplona.marmot.appComponents
 
 import com.vitorpamplona.crypto.curve25519.Ed25519
 import com.vitorpamplona.crypto.curve25519.Ed25519KeyPair
+import com.vitorpamplona.crypto.xwing.XWingKeyPair
 import com.vitorpamplona.marmot.appComponents.accountIdentityProof.AccountIdentityProofV2
 import com.vitorpamplona.marmot.appComponents.agentTextStream.AgentTextStreamQuicPolicyV1
 import com.vitorpamplona.marmot.groups.MarmotCapabilities
@@ -92,6 +93,11 @@ object CurrentProfileGroupFactory {
             // ("What clients keep doing"). It needs no QUIC code: it is the
             // validation in `AgentTextStreamQuicPolicyV1` and `MarmotGroupPolicy`.
             AppComponentIds.AGENT_TEXT_STREAM_QUIC_V1,
+            // `0x8014` post-quantum Welcome wrap key: this client seals and opens kind 442
+            // (`MarmotPqWelcomeV1`) and reads group relays from GroupInfo `0x8004`, the two
+            // preconditions for listing it. A KeyPackage lists it only with its entry (see
+            // [createKeyPackage]); in a group leaf it is a support claim and never required.
+            AppComponentIds.NOSTR_WELCOME_WRAP_KEY_V1,
         )
 
     /**
@@ -181,20 +187,42 @@ object CurrentProfileGroupFactory {
         supportedComponents: List<Int>,
         joinsFromTreeReference: Boolean,
         leafComponents: (signatureKey: ByteArray) -> List<ComponentData>,
+    ): KeyPackageBundle = createKeyPackage(signer, lastResort, ciphersuite, supportedComponents, joinsFromTreeReference, null, leafComponents)
+
+    /**
+     * [createKeyPackage] carrying [welcomeWrapKey]'s public half as its `0x8014` entry
+     * (`nostr-welcome-wrap-key-v1.md`): inviters then seal its Welcome as kind 442. The caller
+     * keeps the private half, scoped to this KeyPackage alone. Without a key the KeyPackage
+     * carries no entry and its leaf does not list `0x8014`, whatever [supportedComponents] says:
+     * a leaf that lists it without the entry is one every inviter must reject. Private (kind 460)
+     * KeyPackages never pass one.
+     */
+    suspend fun createKeyPackage(
+        signer: NostrSigner,
+        lastResort: Boolean,
+        ciphersuite: MlsCiphersuite,
+        supportedComponents: List<Int>,
+        joinsFromTreeReference: Boolean,
+        welcomeWrapKey: XWingKeyPair?,
+        leafComponents: (signatureKey: ByteArray) -> List<ComponentData>,
     ): KeyPackageBundle {
         val identity = signer.pubKey.hexToByteArray()
-        val leaf = newLeafIdentity(signer, ciphersuite, supportedComponents, leafComponents)
-
-        val keyPackageExtensions =
-            if (lastResort) {
-                listOf(
-                    AppDataDictionary(
-                        listOf(ComponentData(AppComponentIds.LAST_RESORT_KEY_PACKAGE, ByteArray(0))),
-                    ).toExtension(),
-                )
+        val leafSupported =
+            if (welcomeWrapKey == null) {
+                supportedComponents - AppComponentIds.NOSTR_WELCOME_WRAP_KEY_V1
+            } else if (AppComponentIds.NOSTR_WELCOME_WRAP_KEY_V1 in supportedComponents) {
+                supportedComponents
             } else {
-                emptyList()
+                supportedComponents + AppComponentIds.NOSTR_WELCOME_WRAP_KEY_V1
             }
+        val leaf = newLeafIdentity(signer, ciphersuite, leafSupported, leafComponents)
+
+        val keyPackageComponents =
+            buildList {
+                if (lastResort) add(ComponentData(AppComponentIds.LAST_RESORT_KEY_PACKAGE, ByteArray(0)))
+                if (welcomeWrapKey != null) add(NostrWelcomeWrapKeyV1.of(welcomeWrapKey).toComponent())
+            }
+        val keyPackageExtensions = if (keyPackageComponents.isEmpty()) emptyList() else listOf(AppDataDictionary(keyPackageComponents).toExtension())
 
         // Under Marmot's policy, so the KeyPackage carries no GREASE values
         // (see MarmotGroupPolicy.greaseCapabilities).

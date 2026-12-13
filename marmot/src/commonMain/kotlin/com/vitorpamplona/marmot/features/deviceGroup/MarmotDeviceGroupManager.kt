@@ -72,6 +72,7 @@ import com.vitorpamplona.mls.group.GroupView
 import com.vitorpamplona.mls.group.MlsGroup
 import com.vitorpamplona.mls.messages.KeyPackageBundle
 import com.vitorpamplona.mls.messages.KeyPackageBundleCodec
+import com.vitorpamplona.mls.messages.MlsKeyPackage
 import com.vitorpamplona.mls.tree.Credential
 import com.vitorpamplona.mls.tree.Extension
 import com.vitorpamplona.mls.tree.LeafNodeSource
@@ -336,6 +337,8 @@ class MarmotDeviceGroupManager internal constructor(
         val isFounding: Boolean = false,
         /** For an Add under a link: the KeyPackage event its kind 444 Welcome names. */
         val linkKeyPackageEventId: HexKey? = null,
+        /** That KeyPackage, decoded: one with a `0x8014` wrap key gets a kind 442 Welcome instead. */
+        val linkKeyPackage: MlsKeyPackage? = null,
     ) {
         val welcomeBytes: ByteArray? get() = staged.result.welcomeBytes
         val framedCommitBytes: ByteArray get() = staged.result.framedCommitBytes
@@ -400,7 +403,7 @@ class MarmotDeviceGroupManager internal constructor(
             }
         val approval = DeviceGroupTrust.Approval(newDeviceSlot, now, DeviceGroupTrust.Outcome.PENDING, keyPackage.leafNode.signatureKey.toHexKey())
         saveTrust(trust().let { it.copy(approvals = it.approvals.filterNot { a -> a.slot == newDeviceSlot } + approval) })
-        return Staged(nostrId, staged, isFounding = isFounding, linkKeyPackageEventId = link.keyPackageEventId)
+        return Staged(nostrId, staged, isFounding = isFounding, linkKeyPackageEventId = link.keyPackageEventId, linkKeyPackage = keyPackage)
     }
 
     /** Where a device group made now lives: the provider's relays, else the configured ones. */
@@ -921,7 +924,7 @@ class MarmotDeviceGroupManager internal constructor(
         }
         val welcome =
             if (m != null && canonical && staged.linkKeyPackageEventId != null) {
-                staged.welcomeBytes?.let { m.wrapDeviceGroupWelcome(staged.nostrGroupId, it, staged.linkKeyPackageEventId) }
+                staged.welcomeBytes?.let { m.wrapDeviceGroupWelcome(staged.nostrGroupId, it, staged.linkKeyPackageEventId, staged.linkKeyPackage) }
             } else {
                 null
             }

@@ -20,17 +20,25 @@
  */
 package com.vitorpamplona.marmot.mip02Welcome
 
+import com.vitorpamplona.marmot.appComponents.NostrWelcomeWrapKeyV1
 import com.vitorpamplona.marmot.features.ratchetTreeReference.RatchetTreeReference
 import com.vitorpamplona.marmot.mip02Welcome.WelcomeGiftWrap.wrapForRecipient
 import com.vitorpamplona.quartz.marmot.mip02Welcome.WelcomeEvent
+import com.vitorpamplona.quartz.nip01Core.core.Event
 import com.vitorpamplona.quartz.nip01Core.core.HexKey
+import com.vitorpamplona.quartz.nip01Core.core.hexToByteArray
+import com.vitorpamplona.quartz.nip01Core.crypto.KeyPair
 import com.vitorpamplona.quartz.nip01Core.relay.normalizer.NormalizedRelayUrl
 import com.vitorpamplona.quartz.nip01Core.signers.NostrSigner
+import com.vitorpamplona.quartz.nip01Core.signers.NostrSignerSync
+import com.vitorpamplona.quartz.nip44Encryption.Nip44
 import com.vitorpamplona.quartz.nip59Giftwrap.rumors.Rumor
 import com.vitorpamplona.quartz.nip59Giftwrap.rumors.RumorAssembler
 import com.vitorpamplona.quartz.nip59Giftwrap.seals.SealEvent
 import com.vitorpamplona.quartz.nip59Giftwrap.wraps.GiftWrapEvent
 import com.vitorpamplona.quartz.utils.TimeUtils
+import kotlin.io.encoding.Base64
+import kotlin.io.encoding.ExperimentalEncodingApi
 
 /**
  * Composes the NIP-59 gift wrap pipeline for Marmot Welcome messages (MIP-02).
@@ -99,5 +107,42 @@ object WelcomeGiftWrap {
             event = sealEvent,
             recipientPubKey = recipientPubKey,
         )
+    }
+
+    /**
+     * A kind 442 post-quantum Welcome (`transports/nostr.md`, "Envelope format"): [mlsWelcome] sealed
+     * by [MarmotPqWelcomeV1] to the target KeyPackage's [wrapKey], in an unsigned rumor with no tags
+     * whose author is a fresh ephemeral key E2, in a kind 13 seal signed by E2, in a kind 1059 gift
+     * wrap signed by another fresh key E1. All three timestamps are randomized. No signer call is
+     * needed: nothing here carries the sender's identity, which the joiner learns from the MLS
+     * GroupInfo. Relays travel only in GroupInfo `0x8004`.
+     */
+    @OptIn(ExperimentalEncodingApi::class)
+    suspend fun wrapPqForRecipient(
+        mlsWelcome: ByteArray,
+        wrapKey: NostrWelcomeWrapKeyV1,
+        keyPackageRef: ByteArray,
+        recipientPubKey: HexKey,
+        ratchetTree: RatchetTreeReference? = null,
+        deliveryKind: Int = MarmotPqWelcomeV1.DELIVERY_PUBLISHED,
+    ): GiftWrapEvent {
+        val envelope = MarmotPqWelcomeV1.seal(recipientPubKey.hexToByteArray(), wrapKey, keyPackageRef, mlsWelcome, ratchetTree, deliveryKind)
+        // E2: the seal and rumor key, used once. Its NIP-44 key is computed here rather than through a
+        // signer, which would keep the throwaway key in the shared conversation-key cache.
+        val sealKey = NostrSignerSync(KeyPair())
+        val rumor: Event =
+            RumorAssembler.assembleRumor(
+                pubKey = sealKey.pubKey,
+                createdAt = TimeUtils.randomWithTwoDays(),
+                kind = MarmotPqWelcomeV1.KIND,
+                tags = emptyArray(),
+                content = Base64.Default.encode(envelope),
+            )
+        val conversationKey = Nip44.v2.computeConversationKey(sealKey.keyPair.privKey!!, recipientPubKey.hexToByteArray())
+        val sealContent = Nip44.v2.encrypt(Rumor.toJson(Rumor.create(rumor)), conversationKey).encodePayload()
+        conversationKey.fill(0)
+        val seal: SealEvent = sealKey.sign(TimeUtils.randomWithTwoDays(), SealEvent.KIND, emptyArray(), sealContent)
+        // E1: GiftWrapEvent.create signs with its own fresh key.
+        return GiftWrapEvent.create(event = seal, recipientPubKey = recipientPubKey)
     }
 }
