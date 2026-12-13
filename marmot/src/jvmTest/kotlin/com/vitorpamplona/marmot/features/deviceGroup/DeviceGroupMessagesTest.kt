@@ -175,6 +175,21 @@ class DeviceGroupMessagesTest {
     }
 
     @Test
+    fun theInventoryCarriesAndRequiresTheClosedCount() {
+        val ref = ByteArray(32) { it.toByte() }
+        val page = LinkChatInventory(a, ref.toHexKey(), 3, 1_800_000_000, 0, 0, emptyList(), closed = 7)
+        assertTrue(page.content().contains("\"closed\":7"))
+        assertEquals(7L, LinkChatInventory.parse(page.content())?.closed)
+        // marmot#527: a page without `closed` is invalid, as MDK 0.21 and later refuse it.
+        assertNull(LinkChatInventory.parse(page.content().replace("\"closed\":7,", "")))
+        assertNull(LinkChatInventory.parse(page.content().replace("\"closed\":7", "\"closed\":-1")))
+        assertNull(LinkChatInventory.parse(page.content().replace("\"closed\":7", "\"closed\":\"7\"")))
+        // MDK's own encoding of an empty inventory parses.
+        val mdk = """{"v":1,"to":"$a","link":"${ref.toHexKey()}","revision":1,"expires_at":1800000000,"total":0,"closed":2,"page":0,"chats":""}"""
+        assertEquals(2L, LinkChatInventory.parse(mdk)?.closed)
+    }
+
+    @Test
     fun theHeartbeatIsVersionOne() {
         assertEquals("""{"v":1}""", DeviceHeartbeat.CONTENT)
         assertEquals(457, DeviceHeartbeat.KIND)

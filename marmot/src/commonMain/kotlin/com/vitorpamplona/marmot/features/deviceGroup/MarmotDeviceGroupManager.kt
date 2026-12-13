@@ -169,6 +169,9 @@ class MarmotDeviceGroupManager internal constructor(
     /** Post-link inventory pages this new device received: revision, total and the tokens. */
     private var inventory: Triple<Long, Long, MutableSet<HexKey>>? = null
 
+    /** The `closed` count of the current [inventory] revision (marmot#527). */
+    private var inventoryClosed: Long = 0
+
     /**
      * Loads the trust record, resolves this device's slot (its primary KeyPackage `d`), and makes the
      * KeyPackages it mints carry its device tag.
@@ -1083,6 +1086,7 @@ class MarmotDeviceGroupManager internal constructor(
         epochClaims.clear()
         claims.clear()
         inventory = null
+        inventoryClosed = 0
         Log.d(TAG) { "moved this device to device group ${move.nostrGroupId.take(8)}" }
         // Destination activation broadcasts the small state and asks the new siblings for theirs.
         if (manager != null) outbox.addAll(broadcastDue(TimeUtils.now(), start = true))
@@ -1943,17 +1947,21 @@ class MarmotDeviceGroupManager internal constructor(
         if (entry.linkedBy != ownSlot) return emptyList()
         val ref = entry.announcedKeyPackage ?: return emptyList()
         val deviceGroupId = trust().trustedNostrGroupId
-        val tokens =
+        val (open, closed) =
             groupManager
                 .activeGroupIds()
                 .filter { it != deviceGroupId }
                 .mapNotNull { groupManager.getGroup(it) }
-                .filter { AccountDevicesV1.isRequired(it.view().extensions) }
+                .partition { AccountDevicesV1.isRequired(it.view().extensions) }
+        val tokens =
+            open
                 .map { LinkChatInventory.token(ref.hexToByteArray(), it.groupId).toHexKey() }
                 .sorted()
         val pages = if (tokens.isEmpty()) listOf(emptyList()) else tokens.chunked(LinkChatInventory.PAGE_SIZE)
+        // marmot#527: `closed` counts the chats that take no same-account Add, so the new device can
+        // tell its user how many stayed behind. Every page of one revision carries the same count.
         return pages.mapIndexed { i, page ->
-            deviceGroupEvent(LinkChatInventory.KIND, LinkChatInventory(slot, ref, revision, now + INVENTORY_LIFETIME_SECS, tokens.size.toLong(), i.toLong(), page).content(), now)
+            deviceGroupEvent(LinkChatInventory.KIND, LinkChatInventory(slot, ref, revision, now + INVENTORY_LIFETIME_SECS, tokens.size.toLong(), i.toLong(), page, closed.size.toLong()).content(), now)
         }
     }
 
@@ -1970,10 +1978,19 @@ class MarmotDeviceGroupManager internal constructor(
         val current = inventory
         if (current == null || page.revision > current.first) {
             inventory = Triple(page.revision, page.total, page.chats.toMutableSet())
+            inventoryClosed = page.closed
         } else if (page.revision == current.first) {
+            // Pages of one revision agree on total and closed; a page that does not is dropped.
+            if (page.total != current.second || page.closed != inventoryClosed) return
             current.third.addAll(page.chats)
         }
     }
+
+    /**
+     * How many of the approver's chats take no same-account Add and so stay behind (marmot#527);
+     * null without a report.
+     */
+    fun closedChatsLeftBehind(): Long? = if (inventory == null) null else inventoryClosed
 
     /** How many chats the approver reported that this new device has not joined yet; null without a report. */
     suspend fun remainingExpectedChats(): Long? {

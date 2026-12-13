@@ -367,15 +367,20 @@ data class LinkChatInventory(
     val page: Long,
     /** The 32-byte tokens on this page, lowercase hex. */
     val chats: List<HexKey>,
+    /**
+     * How many of the approver's chats take no same-account Add (marmot#527): they do not require
+     * `0x800d`, name no relays a sibling Welcome can carry, or are full of this account's leaves.
+     */
+    val closed: Long = 0,
 ) {
     init {
         require(isSlotHex(to)) { "to is a slot" }
         require(link.length % 2 == 0 && link.length / 2 in 1..64 && LOWER_HEX.matches(link)) { "link is a KeyPackageRef" }
-        require(revision in 1..U32_MAX && total in 0..U32_MAX && page in 0..U32_MAX && expiresAt >= 0) { "inventory numbers out of range" }
+        require(revision in 1..U32_MAX && total in 0..U32_MAX && closed in 0..U32_MAX && page in 0..U32_MAX && expiresAt >= 0) { "inventory numbers out of range" }
         require(chats.size <= PAGE_SIZE && chats.all { isSlotHex(it) }) { "a page holds at most $PAGE_SIZE tokens" }
     }
 
-    fun content(): String = """{"v":1,"to":"$to","link":"$link","revision":$revision,"expires_at":$expiresAt,"total":$total,"page":$page,"chats":"${chats.joinToString("")}"}"""
+    fun content(): String = """{"v":1,"to":"$to","link":"$link","revision":$revision,"expires_at":$expiresAt,"total":$total,"closed":$closed,"page":$page,"chats":"${chats.joinToString("")}"}"""
 
     companion object {
         const val KIND = MarmotDeviceGroupKinds.LINK_CHAT_INVENTORY
@@ -402,7 +407,8 @@ data class LinkChatInventory(
                 require(content.encodeToByteArray().size <= MAX_CONTENT_BYTES)
                 val obj = MarmotJson.parseObject(content)
                 require(obj.duplicateKeys.isEmpty())
-                require(obj.keys == setOf("v", "to", "link", "revision", "expires_at", "total", "page", "chats"))
+                // `closed` is required since marmot#527: a page without it is invalid.
+                require(obj.keys == setOf("v", "to", "link", "revision", "expires_at", "total", "closed", "page", "chats"))
 
                 fun num(name: String): Long {
                     val p = obj.element(name) as JsonPrimitive
@@ -418,7 +424,7 @@ data class LinkChatInventory(
                 require(num("v") == 1L)
                 val chats = str("chats")
                 require(chats.length % 64 == 0)
-                LinkChatInventory(str("to"), str("link"), num("revision"), num("expires_at"), num("total"), num("page"), chats.chunked(64))
+                LinkChatInventory(str("to"), str("link"), num("revision"), num("expires_at"), num("total"), num("page"), chats.chunked(64), num("closed"))
             } catch (e: Exception) {
                 null
             }
