@@ -20,6 +20,7 @@
  */
 package com.vitorpamplona.marmot
 
+import com.vitorpamplona.marmot.features.ratchetTreeReference.RatchetTreeReference
 import com.vitorpamplona.marmot.mip02Welcome.WelcomeGiftWrap
 import com.vitorpamplona.mls.messages.CommitResult
 import com.vitorpamplona.quartz.nip01Core.core.HexKey
@@ -131,6 +132,8 @@ class MarmotWelcomeSender(
         relays: List<NormalizedRelayUrl>,
         nostrGroupId: HexKey? = null,
         awaitCommitAck: suspend () -> Unit = {},
+        /** The `ratchet_tree` reference, for a Welcome staged without its tree. */
+        ratchetTree: RatchetTreeReference? = null,
     ): WelcomeDelivery {
         val welcomeBase64 = Base64.encode(welcomeBytes)
 
@@ -144,6 +147,7 @@ class MarmotWelcomeSender(
                 recipientPubKey = recipientPubKey,
                 signer = signer,
                 nostrGroupId = nostrGroupId,
+                ratchetTree = ratchetTree,
             )
 
         return WelcomeDelivery(

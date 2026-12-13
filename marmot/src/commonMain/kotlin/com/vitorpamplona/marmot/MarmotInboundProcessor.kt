@@ -21,6 +21,11 @@
 package com.vitorpamplona.marmot
 
 import com.vitorpamplona.crypto.sha2.sha256
+import com.vitorpamplona.marmot.features.ratchetTreeReference.RatchetTreeBlob
+import com.vitorpamplona.marmot.features.ratchetTreeReference.RatchetTreeBlobs
+import com.vitorpamplona.marmot.features.ratchetTreeReference.RatchetTreeReference
+import com.vitorpamplona.marmot.features.ratchetTreeReference.RatchetTreeSendPolicy
+import com.vitorpamplona.marmot.features.ratchetTreeReference.WelcomeInspection
 import com.vitorpamplona.marmot.foundation.appEvents.MarmotAppEvent
 import com.vitorpamplona.marmot.groups.MarmotAlreadyMemberException
 import com.vitorpamplona.marmot.groups.MlsGroupManager
@@ -48,10 +53,12 @@ import com.vitorpamplona.quartz.nip01Core.core.HexKey
 import com.vitorpamplona.quartz.nip01Core.core.toHexKey
 import com.vitorpamplona.quartz.nip01Core.crypto.verifyId
 import com.vitorpamplona.quartz.utils.Log
+import com.vitorpamplona.quartz.utils.TimeUtils
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlin.concurrent.Volatile
 import kotlin.io.encoding.Base64
 import kotlin.io.encoding.ExperimentalEncodingApi
 
@@ -243,6 +250,13 @@ class MarmotInboundProcessor(
     private val convergence: MarmotConvergenceEngine = MarmotConvergenceEngine(groupManager),
 ) {
     private val processedIdsMutex = Mutex()
+
+    /**
+     * Where a Welcome's referenced ratchet tree is fetched from (`features/ratchet-tree-reference.md`).
+     * Null: a Welcome that names one is refused, the KeyPackage untouched.
+     */
+    @Volatile
+    var ratchetTreeBlobs: RatchetTreeBlobs? = null
 
     /**
      * Marmot message ids (`SHA-256` over the recovered `MLSMessage` bytes) we
@@ -494,13 +508,23 @@ class MarmotInboundProcessor(
             Log
                 .d("MarmotDbg") { "MarmotInboundProcessor.processWelcome: bundle found — invoking groupManager.processWelcome" }
 
+            // `features/ratchet-tree-reference.md`: a delivery takes the tree from exactly one source,
+            // inline in the GroupInfo or the `ratchet_tree` reference. A failure here rejects this
+            // delivery only and leaves the KeyPackage as it was.
+            val ratchetTree =
+                when (val tree = referencedRatchetTree(welcomeEvent, welcomeBytes, bundle)) {
+                    is ReferencedTree.Inline -> null
+                    is ReferencedTree.Fetched -> tree.bytes
+                    is ReferencedTree.Refused -> return WelcomeResult.Error(tree.reason)
+                }
+
             // Join the group; nostrGroupId is derived from the MLS GroupContext's
             // NostrGroupData extension. The h-tag hint (if any) is validated inside,
             // and a Welcome for a group we are still a live member of is refused
             // there, after decoding, whatever its tags said.
             val nostrGroupId =
                 try {
-                    groupManager.processWelcome(welcomeBytes, bundle, hintNostrGroupId).second
+                    groupManager.processWelcome(welcomeBytes, bundle, hintNostrGroupId, ratchetTree).second
                 } catch (e: MarmotAlreadyMemberException) {
                     Log.d("MarmotDbg") { "MarmotInboundProcessor.processWelcome: already a member of group=${e.nostrGroupId.take(8)}… — Welcome not applied" }
                     return WelcomeResult.AlreadyJoined(e.nostrGroupId)
@@ -526,6 +550,69 @@ class MarmotInboundProcessor(
                 .w("MarmotDbg", "MarmotInboundProcessor.processWelcome: exception ${e.message}", e)
             WelcomeResult.Error("Failed to process Welcome: ${e.message}", e)
         }
+
+    private sealed class ReferencedTree {
+        object Inline : ReferencedTree()
+
+        class Fetched(
+            val bytes: ByteArray,
+        ) : ReferencedTree()
+
+        class Refused(
+            val reason: String,
+        ) : ReferencedTree()
+    }
+
+    /**
+     * The out-of-band tree [welcomeEvent] names, after the checks of `features/ratchet-tree-reference.md`
+     * ("Fetching and verification"): a well-formed reference, a deadline not yet passed, a Welcome whose
+     * GroupInfo carries no tree and holds only this KeyPackage's secrets, then bytes of the declared size
+     * and hash that decrypt under the `tree_key` a non-consuming inspection derives.
+     */
+    private suspend fun referencedRatchetTree(
+        welcomeEvent: WelcomeEvent,
+        welcomeBytes: ByteArray,
+        bundle: KeyPackageBundle,
+    ): ReferencedTree {
+        if (!RatchetTreeReference.isPresentIn(welcomeEvent.tags)) return ReferencedTree.Inline
+        val reference =
+            try {
+                RatchetTreeReference.fromTags(welcomeEvent.tags) ?: return ReferencedTree.Inline
+            } catch (e: IllegalArgumentException) {
+                return ReferencedTree.Refused("malformed ratchet_tree reference: ${e.message}")
+            }
+        if (TimeUtils.now().toULong() > reference.availableUntil + RatchetTreeSendPolicy.CLOCK_SKEW_SECS.toULong()) {
+            return ReferencedTree.Refused("the referenced ratchet tree is past its available_until")
+        }
+        val inspected =
+            try {
+                WelcomeInspection.inspect(welcomeBytes, bundle)
+            } catch (e: Exception) {
+                currentCoroutineContext().ensureActive()
+                return ReferencedTree.Refused("the Welcome does not open for its ratchet tree: ${e.message}")
+            }
+        if (inspected.hasInlineTree) return ReferencedTree.Refused("the Welcome offers both an inline and a referenced ratchet tree")
+        if (inspected.secretsCount != 1) return ReferencedTree.Refused("a Welcome with a referenced ratchet tree carries one EncryptedGroupSecrets, not ${inspected.secretsCount}")
+        if (reference.blobSize > RatchetTreeSendPolicy.MAX_FETCH_BYTES) return ReferencedTree.Refused("the referenced ratchet tree is larger than this client fetches")
+        val blobs = ratchetTreeBlobs ?: return ReferencedTree.Refused("this client cannot fetch a referenced ratchet tree")
+        val urls = reference.usableBlossomUrls()
+        if (urls.isEmpty()) return ReferencedTree.Refused("the ratchet tree reference names no locator this client follows")
+        for (url in urls) {
+            val blob = blobs.fetch(url, reference.blobSize) ?: continue
+            // Only bytes of the declared length and hash count; anything else is this locator's failure.
+            if (blob.size.toLong() != reference.blobSize || RatchetTreeBlob.hashOf(blob) != reference.blobSha256) continue
+            return try {
+                ReferencedTree.Fetched(RatchetTreeBlob.open(blob, inspected.treeKey))
+            } catch (e: IllegalArgumentException) {
+                ReferencedTree.Refused("the referenced ratchet tree is invalid: ${e.message}")
+            } finally {
+                inspected.treeKey.fill(0)
+            }
+        }
+        inspected.treeKey.fill(0)
+        // "Unavailable": the KeyPackage is untouched, so a later redelivery can still join.
+        return ReferencedTree.Refused("the referenced ratchet tree is unavailable at every locator")
+    }
 
     /**
      * Join a group from [welcomeBytes] with a KeyPackage [bundle] the caller already chose: a private

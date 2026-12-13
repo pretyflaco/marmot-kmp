@@ -20,6 +20,7 @@
  */
 package com.vitorpamplona.marmot.mip02Welcome
 
+import com.vitorpamplona.marmot.features.ratchetTreeReference.RatchetTreeReference
 import com.vitorpamplona.marmot.mip02Welcome.WelcomeGiftWrap.wrapForRecipient
 import com.vitorpamplona.quartz.marmot.mip02Welcome.WelcomeEvent
 import com.vitorpamplona.quartz.nip01Core.core.HexKey
@@ -62,6 +63,8 @@ object WelcomeGiftWrap {
         signer: NostrSigner,
         nostrGroupId: HexKey? = null,
         createdAt: Long = TimeUtils.now(),
+        /** The delivery's ratchet tree reference, for a Welcome whose GroupInfo carries no tree. */
+        ratchetTree: RatchetTreeReference? = null,
     ): GiftWrapEvent {
         // Step 1: Build the WelcomeEvent template directly as an unsigned rumor.
         // Per NIP-59 rumors MUST have an empty sig field, so we skip the outer
@@ -73,7 +76,9 @@ object WelcomeGiftWrap {
                 relays = relays,
                 nostrGroupId = nostrGroupId,
                 createdAt = createdAt,
-            )
+            ) {
+                ratchetTree?.let { add(it.toTag()) }
+            }
         val welcomeRumor: WelcomeEvent =
             RumorAssembler.assembleRumor(
                 pubKey = signer.pubKey,

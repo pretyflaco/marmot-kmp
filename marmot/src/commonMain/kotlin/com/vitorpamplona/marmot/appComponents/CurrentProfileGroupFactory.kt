@@ -168,6 +168,19 @@ object CurrentProfileGroupFactory {
         ciphersuite: MlsCiphersuite,
         supportedComponents: List<Int>,
         leafComponents: (signatureKey: ByteArray) -> List<ComponentData>,
+    ): KeyPackageBundle = createKeyPackage(signer, lastResort, ciphersuite, supportedComponents, joinsFromTreeReference = false, leafComponents)
+
+    /**
+     * [createKeyPackage] that also lists the `0xf2e1` ratchet-tree-reference marker when
+     * [joinsFromTreeReference]: only a client that can fetch and open a referenced tree may say so.
+     */
+    suspend fun createKeyPackage(
+        signer: NostrSigner,
+        lastResort: Boolean,
+        ciphersuite: MlsCiphersuite,
+        supportedComponents: List<Int>,
+        joinsFromTreeReference: Boolean,
+        leafComponents: (signatureKey: ByteArray) -> List<ComponentData>,
     ): KeyPackageBundle {
         val identity = signer.pubKey.hexToByteArray()
         val leaf = newLeafIdentity(signer, ciphersuite, supportedComponents, leafComponents)
@@ -190,7 +203,7 @@ object CurrentProfileGroupFactory {
             policy = MarmotGroupPolicy,
             leafSignatureKeyPair = leaf.signatureKeyPair,
             leafExtensions = leaf.leafExtensions,
-            capabilities = MarmotCapabilities.currentProfileLeaf(),
+            capabilities = MarmotCapabilities.currentProfileKeyPackageLeaf(joinsFromTreeReference),
             keyPackageExtensions = keyPackageExtensions,
         )
     }

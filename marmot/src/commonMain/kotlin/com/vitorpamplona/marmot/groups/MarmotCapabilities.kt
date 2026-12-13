@@ -50,6 +50,16 @@ object MarmotCapabilities {
     const val MARMOT_GROUP_DATA_EXTENSION_TYPE = 0xF2EE
 
     /**
+     * `marmot.feature.ratchet_tree_reference.v1` (`foundation/registries.md`): a capability marker, never an
+     * extension body. A KeyPackage that lists it can join from a Welcome whose ratchet tree comes by
+     * reference (`features/ratchet-tree-reference.md`); no group requires it.
+     */
+    const val RATCHET_TREE_REFERENCE_CAPABILITY = 0xF2E1
+
+    /** Whether [keyPackage]'s leaf can join from a Welcome that carries its tree by reference. */
+    fun joinsFromTreeReference(keyPackage: MlsKeyPackage): Boolean = RATCHET_TREE_REFERENCE_CAPABILITY in keyPackage.leafNode.capabilities.extensions
+
+    /**
      * Default MLS leaf Capabilities that advertise support for Marmot's
      * required extensions and proposals so new members can join a group
      * whose `required_capabilities` lists them.
@@ -127,6 +137,17 @@ object MarmotCapabilities {
                 ),
             proposals = listOf(MlsGroup.APP_DATA_UPDATE_PROPOSAL_TYPE, MlsGroup.SELF_REMOVE_PROPOSAL_TYPE),
         )
+
+    /**
+     * [currentProfileLeaf] as a published KeyPackage advertises it: plus the ratchet-tree-reference marker
+     * when [joinsFromTreeReference]. The marker is a property of one KeyPackage, so group leaves the
+     * client builds later need not repeat it.
+     */
+    fun currentProfileKeyPackageLeaf(joinsFromTreeReference: Boolean): Capabilities {
+        val leaf = currentProfileLeaf()
+        if (!joinsFromTreeReference) return leaf
+        return leaf.copy(extensions = leaf.extensions + RATCHET_TREE_REFERENCE_CAPABILITY)
+    }
 
     /**
      * `required_capabilities` for a new current-profile group: extension

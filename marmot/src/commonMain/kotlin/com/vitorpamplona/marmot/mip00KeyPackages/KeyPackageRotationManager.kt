@@ -85,6 +85,14 @@ class KeyPackageRotationManager(
     @Volatile
     var leafComponents: ((signatureKey: ByteArray) -> List<ComponentData>)? = null
 
+    /**
+     * Whether the KeyPackages this manager publishes list the `0xf2e1` ratchet-tree-reference marker
+     * (`features/ratchet-tree-reference.md`, "Capability"): on only while the client can fetch a
+     * referenced tree, which [com.vitorpamplona.marmot.client.MarmotManager.ratchetTreeBlobs] sets.
+     */
+    @Volatile
+    var advertiseRatchetTreeReference: Boolean = false
+
     private val mutex = Mutex()
     private val activeBundles = mutableMapOf<String, KeyPackageBundle>()
     private val pendingRotations = mutableSetOf<String>()
@@ -503,7 +511,7 @@ class KeyPackageRotationManager(
         dTagSlot: String = KeyPackageUtils.PRIMARY_SLOT,
         ciphersuite: MlsCiphersuite = MlsCiphersuite.DEFAULT,
     ): KeyPackageBundle {
-        val bundle = CurrentProfileGroupFactory.createKeyPackage(signer, true, ciphersuite, supportedComponents) { key -> leafComponents?.invoke(key).orEmpty() }
+        val bundle = CurrentProfileGroupFactory.createKeyPackage(signer, true, ciphersuite, supportedComponents, advertiseRatchetTreeReference) { key -> leafComponents?.invoke(key).orEmpty() }
         mutex.withLock {
             installIntoSlotUnlocked(dTagSlot, bundle)
             persistUnlocked()

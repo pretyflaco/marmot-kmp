@@ -458,9 +458,14 @@ class MlsGroupManager(
         welcomeBytes: ByteArray,
         bundle: KeyPackageBundle,
         hintNostrGroupId: HexKey? = null,
+        /**
+         * The ratchet tree delivered out of band, for a Welcome whose GroupInfo carries none
+         * (`features/ratchet-tree-reference.md`); null for an inline Welcome.
+         */
+        ratchetTree: ByteArray? = null,
     ): Pair<MlsGroup, HexKey> =
         mutex.withLock {
-            val group = MlsGroup.processWelcome(welcomeBytes, bundle, MarmotGroupPolicy)
+            val group = MlsGroup.processWelcome(welcomeBytes, bundle, MarmotGroupPolicy, ratchetTree)
 
             val derivedId =
                 group.currentNostrGroupId()
@@ -620,6 +625,21 @@ class MlsGroupManager(
     ): StagedCommit = stage(nostrGroupId) { it.addMembers(keyPackagesBytes) }
 
     /**
+     * [stageAddMembers] whose Welcome's GroupInfo leaves out the `ratchet_tree` extension: the joiners
+     * get the tree by reference (`features/ratchet-tree-reference.md`). Every added KeyPackage must
+     * advertise `0xf2e1`; the caller checks.
+     */
+    suspend fun stageAddMembersTreeByReference(
+        nostrGroupId: HexKey,
+        keyPackagesBytes: List<ByteArray>,
+    ): StagedCommit =
+        stage(nostrGroupId) { clone ->
+            require(keyPackagesBytes.isNotEmpty()) { "addMembers needs at least one KeyPackage" }
+            keyPackagesBytes.forEach { clone.proposeAdd(it) }
+            clone.commit(includeRatchetTreeInWelcome = false)
+        }
+
+    /**
      * Stage the founding Add Commit, and — when [requireAccountDevices] — make
      * the group require `marmot.group.account-devices.v1` in that same commit
      * (`protocol-core/group-setup.md`: a supporting creator MUST require it
@@ -635,6 +655,8 @@ class MlsGroupManager(
         nostrGroupId: HexKey,
         keyPackagesBytes: List<ByteArray>,
         requireAccountDevices: Boolean,
+        /** Leave the tree out of the Welcome, for joiners that take it by reference. */
+        treeByReference: Boolean = false,
     ): StagedCommit =
         stage(nostrGroupId) { clone ->
             keyPackagesBytes.forEach { clone.proposeAdd(it) }
@@ -643,7 +665,7 @@ class MlsGroupManager(
                 required.add(AccountDevicesV1.COMPONENT_ID)
                 clone.proposeAppDataUpdate(ComponentsList.APP_COMPONENTS_ID, ComponentsList.encode(required))
             }
-            clone.commit()
+            clone.commit(includeRatchetTreeInWelcome = !treeByReference)
         }
 
     /**

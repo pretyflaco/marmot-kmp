@@ -1,0 +1,37 @@
+# Marmot spec + MDK master review (2026-12-13)
+
+What changed upstream since the last sync point, and what this library does about it. The last
+sync point was MDK v0.21.0 (`abf100f1`, the Amethyst harness pin) and the spec as of the 0.21
+review.
+
+## Baselines and heads
+
+| Thing | Baseline | Head reviewed |
+|---|---|---|
+| Spec `marmot-protocol/marmot` | as of MDK v0.21.0 | `5befe84`, 2026-12-11 |
+| MDK `marmot-protocol/mdk` | v0.21.0 `abf100f1` | master `c008da24`, 2026-12-13 (`wn 0.24.0-dev`); latest tag v0.23.0 `64d29df9` |
+
+## Interop-relevant changes and their status here
+
+| Change (spec PR / MDK) | Wire effect | Status |
+|---|---|---|
+| Kind 477 chat inventory `closed` count (#527) | a required field; MDK refuses a page without it | **Done**: sent and required; chats that take no same-account Add (no account-devices) are counted, not tokenised |
+| Ratchet tree by reference, `0xf2e1` (#543), kind 444 `ratchet_tree` tag, Blossom blob under the `ratchet-tree-v1` exporter | MDK ≥ 0.23 joins from one; MDK ≥ 0.24 sends one when the inline Welcome would not fit the invitee's inbox relay | **Done** (`features/ratchetTreeReference/`): KeyPackages advertise `0xf2e1` when the app gives a `RatchetTreeBlobs`; receive with every check of "Fetching and verification"; send (`RatchetTreeSendPolicy`) for founding and later Adds, inline fallback when no endpoint stores the blob. Not done: deleting the blob after its 30 days (needs the per-blob ephemeral key kept), re-upload where a locator lost it |
+| Account-identity-proof v3 `0x8011` (ML-DSA-44), kind 490 | in every MDK HEAD KeyPackage; a group requires it only when the creator and every founding KeyPackage carry it | **Not implemented** (no ML-DSA in crypto-kmp). Tolerated: MDK still invites us and links our devices |
+| PQ Welcomes `0x8014`, kind 442 (HPKE MLKEM768-X25519) | MDK sends 442 only to KeyPackages with `0x8014` | **Not implemented** (no ML-KEM in crypto-kmp); MDK sends us kind 444 |
+| ReInit `0x8010`, kinds 462/463, deadline (#559) | | **Not implemented** |
+| PQ seed transfer, kind 478 | device groups of PQ accounts | **Not implemented** |
+| Push v2 `0xf2e3`, kind 446 v2 | | **Not implemented** (ML-KEM) |
+| Leaf instance `0x8013` | every MDK leaf advertises it; leaf refresh after a Welcome join | Tolerated (we accept those leaves and their Commits) |
+| `0x0020` PQ ciphersuite, multi-suite KeyPackage slots, kind 459 v2 | behind an MDK cargo feature, off by default; 0x0001 keeps kind 459 v1 | N/A while we run 0x0001 only |
+| Device groups at the confirmed KeyPackage suite (#558), wider device-group bounds | | No change needed at 0x0001 |
+| Admins turn account-devices on (#528) | | Already followed since 3.4.0 |
+| Agents in chats, kinds 1201/1202 (#524/#525) | | **Not implemented** |
+| Thread messages (kind 1111): root and parent | | `MarmotMessageReferences.threadRoot` / `threadParent` read them as MDK writes them |
+
+## Verification
+
+Amethyst's `cli/tests/marmot/marmot-interop-headless.sh` against MDK master `c008da24`: every test
+passes, including 70 (amy → wn by reference) and 71 (wn → amy by reference, through an inbox relay
+that advertises a small `max_message_length`). Against v0.23.0, 70 passes and 71 records a gap: that
+release joins from a reference but never sends one.

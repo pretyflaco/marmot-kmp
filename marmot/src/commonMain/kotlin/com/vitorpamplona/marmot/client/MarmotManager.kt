@@ -48,6 +48,12 @@ import com.vitorpamplona.marmot.client.MarmotGroupImage
 import com.vitorpamplona.marmot.features.deviceGroup.MarmotDeviceGroupConfig
 import com.vitorpamplona.marmot.features.deviceGroup.MarmotDeviceGroupKinds
 import com.vitorpamplona.marmot.features.deviceGroup.MarmotDeviceGroupManager
+import com.vitorpamplona.marmot.features.ratchetTreeReference.RatchetTreeBlob
+import com.vitorpamplona.marmot.features.ratchetTreeReference.RatchetTreeBlobs
+import com.vitorpamplona.marmot.features.ratchetTreeReference.RatchetTreeLocator
+import com.vitorpamplona.marmot.features.ratchetTreeReference.RatchetTreeReference
+import com.vitorpamplona.marmot.features.ratchetTreeReference.RatchetTreeSendPolicy
+import com.vitorpamplona.marmot.features.ratchetTreeReference.WelcomeInspection
 import com.vitorpamplona.marmot.foundation.appEvents.MarmotAdminDeletion
 import com.vitorpamplona.marmot.foundation.appEvents.MarmotAppEvent
 import com.vitorpamplona.marmot.foundation.appEvents.MarmotGroupSnapshot
@@ -56,6 +62,7 @@ import com.vitorpamplona.marmot.foundation.appEvents.MarmotReport
 import com.vitorpamplona.marmot.foundation.appEvents.MarmotReportDismissal
 import com.vitorpamplona.marmot.foundation.appEvents.MarmotSystemEvent
 import com.vitorpamplona.marmot.foundation.appEvents.MarmotSystemRowDiff
+import com.vitorpamplona.marmot.groups.MarmotCapabilities
 import com.vitorpamplona.marmot.groups.MarmotEpochMovedException
 import com.vitorpamplona.marmot.groups.MarmotGroupPolicy
 import com.vitorpamplona.marmot.groups.MarmotMessageStore
@@ -116,6 +123,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlin.concurrent.Volatile
 import kotlin.coroutines.cancellation.CancellationException
 import kotlin.io.encoding.Base64
 import kotlin.io.encoding.ExperimentalEncodingApi
@@ -218,6 +226,23 @@ class MarmotManager(
     val inboundProcessor = MarmotInboundProcessor(groupManager, keyPackageRotationManager)
     val outboundProcessor = MarmotOutboundProcessor(groupManager)
     val welcomeSender = MarmotWelcomeSender(signer)
+
+    /**
+     * Ratchet trees by reference (`features/ratchet-tree-reference.md`): where this client stores the
+     * encrypted tree of a Welcome it sends and fetches the one a Welcome names. Null (the default) keeps
+     * every Welcome inline, refuses a Welcome that names a tree, and keeps the `0xf2e1` marker off this
+     * client's KeyPackages; set it before the first KeyPackage is published.
+     */
+    var ratchetTreeBlobs: RatchetTreeBlobs? = null
+        set(value) {
+            field = value
+            inboundProcessor.ratchetTreeBlobs = value
+            keyPackageRotationManager.advertiseRatchetTreeReference = value != null
+        }
+
+    /** When an invite sends its tree by reference, given [ratchetTreeBlobs]. */
+    @Volatile
+    var ratchetTreeSendPolicy: RatchetTreeSendPolicy = RatchetTreeSendPolicy.WHEN_LARGE
 
     /** Device groups, when [deviceGroupConfig] turns them on. Call its `start()` once at launch. */
     val deviceGroups: MarmotDeviceGroupManager? = deviceGroupConfig?.let { MarmotDeviceGroupManager(this, it) }
@@ -1143,6 +1168,13 @@ class MarmotManager(
             "addMemberInvites: this client does not add devices of its own account to an existing group"
         }
 
+        // `features/ratchet-tree-reference.md`: one tree source per Commit. A reference only when every
+        // added KeyPackage can follow one; if no endpoint stores the blob, the Commit was abandoned
+        // before its publish obligation started and the invitees are added inline instead.
+        if (wantsTreeByReference(nostrGroupId, decoded, keyPackageBytes)) {
+            addMembersByTreeReference(nostrGroupId, invites, relays, keyPackageBytes)?.let { return it }
+        }
+
         // Per RFC 9420 §12.4 (and MDK), the outbound kind:445 MUST be
         // outer-encrypted with the pre-commit (epoch-N) exporter secret so
         // that other existing members still at epoch N can decrypt and
@@ -1173,6 +1205,149 @@ class MarmotManager(
             }
 
         return Pair(publication.event, welcomeDeliveries)
+    }
+
+    /** The blob a tree-by-reference Commit uploaded, before any delivery names it. */
+    private class UploadedTree(
+        val locators: List<RatchetTreeLocator>,
+        val blobSha256: HexKey,
+        val blobSize: Long,
+    ) {
+        /** The reference a delivery released now carries: available for 30 days from release. */
+        fun releasedNow(): RatchetTreeReference = RatchetTreeReference(locators, blobSha256, blobSize, (TimeUtils.now() + RatchetTreeSendPolicy.AVAILABILITY_SECS).toULong())
+    }
+
+    private class RatchetTreeUploadFailedException : Exception("no blob endpoint stored the ratchet tree")
+
+    /**
+     * Whether an Add of [keyPackages] into [nostrGroupId] sends its tree by reference: [ratchetTreeBlobs]
+     * is set, every KeyPackage lists `0xf2e1`, and [ratchetTreeSendPolicy] asks for it.
+     */
+    private fun wantsTreeByReference(
+        nostrGroupId: HexKey,
+        keyPackages: List<MlsKeyPackage>,
+        keyPackageBytes: List<ByteArray>,
+    ): Boolean {
+        if (ratchetTreeBlobs == null || keyPackages.isEmpty()) return false
+        if (!keyPackages.all { MarmotCapabilities.joinsFromTreeReference(it) }) return false
+        return when (ratchetTreeSendPolicy) {
+            RatchetTreeSendPolicy.INLINE -> {
+                false
+            }
+
+            RatchetTreeSendPolicy.WHEN_SUPPORTED -> {
+                true
+            }
+
+            RatchetTreeSendPolicy.WHEN_LARGE -> {
+                // The tree grows by roughly each added leaf; a Welcome travels base64 inside two NIP-44
+                // layers, each again base64: about 7/3 of the MLS bytes on the wire.
+                val group = groupManager.getGroup(nostrGroupId) ?: return false
+                val treeBytes = inlineTreeBytes(group)?.size ?: return false
+                (treeBytes.toLong() + keyPackageBytes.sumOf { it.size.toLong() }) * 7 / 3 > RatchetTreeSendPolicy.INLINE_THRESHOLD_BYTES
+            }
+        }
+    }
+
+    /** The `ratchet_tree` extension data [group]'s GroupInfo carries: what an inline Welcome would. */
+    private fun inlineTreeBytes(group: MlsGroup): ByteArray? =
+        group
+            .groupInfo()
+            .extensions
+            .firstOrNull { it.extensionType == WelcomeInspection.RATCHET_TREE_EXTENSION_TYPE }
+            ?.extensionData
+
+    /**
+     * Encrypt the tree of [staged]'s resulting epoch and store it (`features/ratchet-tree-reference.md`,
+     * "Blob" and "Upload"): the group's default media endpoints first, then the app's servers.
+     * Null when no endpoint stored it.
+     */
+    private suspend fun uploadTree(
+        nostrGroupId: HexKey,
+        staged: MlsGroupManager.StagedCommit,
+    ): UploadedTree? {
+        val blobs = ratchetTreeBlobs ?: return null
+        val resulting = MlsGroup.restore(staged.pendingState, MarmotGroupPolicy)
+        val tree = inlineTreeBytes(resulting) ?: return null
+        val treeKey = RatchetTreeBlob.treeKey(resulting)
+        val blob =
+            try {
+                RatchetTreeBlob.seal(tree, treeKey)
+            } finally {
+                treeKey.fill(0)
+            }
+        val hash = RatchetTreeBlob.hashOf(blob)
+        val preferred = encryptedMediaPolicy(nostrGroupId)?.defaultBlobEndpoints?.map { it.baseUrl }.orEmpty()
+        val roots =
+            blobs
+                .upload(blob, preferred)
+                .map { RatchetTreeLocator.normalizeRoot(it) }
+                .distinct()
+                .take(RatchetTreeReference.MAX_LOCATORS)
+        if (roots.isEmpty()) return null
+        return UploadedTree(roots.map { RatchetTreeLocator.blossom(it, hash) }, hash, blob.size.toLong())
+    }
+
+    /**
+     * One delivery per invitee, each Welcome holding only that invitee's `EncryptedGroupSecrets` (a
+     * reference delivery MUST) and naming the uploaded tree in a `ratchet_tree` tag.
+     */
+    private suspend fun treeReferenceWelcomes(
+        welcomeBytes: ByteArray,
+        invites: List<MemberInvite>,
+        uploaded: UploadedTree,
+        relays: List<NormalizedRelayUrl>,
+        nostrGroupId: HexKey,
+    ): List<WelcomeDelivery> {
+        val byRef = WelcomeInspection.splitPerRecipient(welcomeBytes).associate { (ref, bytes) -> ref.toHexKey() to bytes }
+        val reference = uploaded.releasedNow()
+        return invites.mapNotNull { invite ->
+            val ref = KeyPackageUtils.decodeKeyPackage(invite.keyPackageBytes).reference().toHexKey()
+            val single = byRef[ref] ?: return@mapNotNull null
+            welcomeSender.wrapWelcomeBytes(
+                welcomeBytes = single,
+                recipientPubKey = invite.memberPubKey,
+                keyPackageEventId = invite.keyPackageEventId,
+                relays = relays,
+                nostrGroupId = nostrGroupId,
+                ratchetTree = reference,
+            )
+        }
+    }
+
+    /**
+     * [addMemberInvites] with the tree by reference, for a group past its founding. Null when no endpoint
+     * stored the blob: nothing was published, and the caller adds the invitees inline.
+     */
+    private suspend fun addMembersByTreeReference(
+        nostrGroupId: HexKey,
+        invites: List<MemberInvite>,
+        relays: List<NormalizedRelayUrl>,
+        keyPackageBytes: List<ByteArray>,
+    ): Pair<OutboundGroupEvent?, List<WelcomeDelivery>>? {
+        var uploaded: UploadedTree? = null
+        val publication =
+            try {
+                commitAndPublish(nostrGroupId, relays) {
+                    val staged = groupManager.stageAddMembersTreeByReference(nostrGroupId, keyPackageBytes)
+                    // The blob is stored before the Commit's publish obligation starts, so a Welcome
+                    // naming it never goes out unless it was stored.
+                    uploaded = uploadTree(nostrGroupId, staged) ?: throw RatchetTreeUploadFailedException()
+                    staged
+                }
+            } catch (e: RatchetTreeUploadFailedException) {
+                Log.w("MarmotManager") { "addMembers($nostrGroupId): ${e.message}; adding the invitees with an inline tree" }
+                return null
+            }
+        val tree = uploaded ?: return null
+        val welcomeBytes = publication.commitResult.welcomeBytes
+        val deliveries =
+            if (publication.confirmed && welcomeBytes != null) {
+                treeReferenceWelcomes(welcomeBytes, invites, tree, relays, nostrGroupId)
+            } else {
+                emptyList()
+            }
+        return Pair(publication.event, deliveries)
     }
 
     /**
@@ -1227,7 +1402,16 @@ class MarmotManager(
                 if (requireAccountDevices) ", requiring account-devices" else ""
         }
 
-        val staged = groupManager.stageFoundingAdd(nostrGroupId, keyPackageBytes, requireAccountDevices)
+        // A founding creation uploads its tree before its canonical write, and uses the inline source
+        // when no endpoint stores it (`features/ratchet-tree-reference.md`, "Upload").
+        var uploaded: UploadedTree? = null
+        var byReference: MlsGroupManager.StagedCommit? = null
+        if (wantsTreeByReference(nostrGroupId, keyPackages, keyPackageBytes)) {
+            val candidate = groupManager.stageFoundingAdd(nostrGroupId, keyPackageBytes, requireAccountDevices, treeByReference = true)
+            uploaded = uploadTree(nostrGroupId, candidate)
+            if (uploaded != null) byReference = candidate
+        }
+        val staged = byReference ?: groupManager.stageFoundingAdd(nostrGroupId, keyPackageBytes, requireAccountDevices)
 
         // Straight to canonical. No obligation is prepared, so there is no
         // record that could later be retried or resolved — which is the point:
@@ -1246,15 +1430,21 @@ class MarmotManager(
         // and unlike the published path they are sent unconditionally: the Add
         // is already canonical, so there is no "commit nobody accepted" case in
         // which a Welcome would invite someone into a group that exists nowhere.
+        val foundingTree = uploaded
+        val foundingWelcome = staged.result.welcomeBytes
         val welcomeDeliveries =
-            invites.mapNotNull { invite ->
-                welcomeSender.wrapWelcome(
-                    commitResult = staged.result,
-                    recipientPubKey = invite.memberPubKey,
-                    keyPackageEventId = invite.keyPackageEventId,
-                    relays = relays,
-                    nostrGroupId = nostrGroupId,
-                )
+            if (foundingTree != null && foundingWelcome != null) {
+                treeReferenceWelcomes(foundingWelcome, invites, foundingTree, relays, nostrGroupId)
+            } else {
+                invites.mapNotNull { invite ->
+                    welcomeSender.wrapWelcome(
+                        commitResult = staged.result,
+                        recipientPubKey = invite.memberPubKey,
+                        keyPackageEventId = invite.keyPackageEventId,
+                        relays = relays,
+                        nostrGroupId = nostrGroupId,
+                    )
+                }
             }
 
         lastFoundingWelcome = staged.result.welcomeBytes
