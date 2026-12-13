@@ -31,7 +31,22 @@ review.
 
 ## Verification
 
-Amethyst's `cli/tests/marmot/marmot-interop-headless.sh` against MDK master `c008da24`: every test
-passes, including 70 (amy → wn by reference) and 71 (wn → amy by reference, through an inbox relay
-that advertises a small `max_message_length`). Against v0.23.0, 70 passes and 71 records a gap: that
-release joins from a reference but never sends one.
+Amethyst's `cli/tests/marmot/marmot-interop-headless.sh` against MDK master `c008da24` (full run, then
+the tests fixed after it rerun alone): 61 pass, 0 fail, 10 recorded gaps (test 77, one line per item
+above that is not implemented, plus in-group reports and large batched invites, which are not
+exercised). New since the last sync: 70 (amy → wn by reference), 71 (wn → amy by reference, through
+an inbox relay that advertises a small `max_message_length`), 72 (wn Welcome to two invitees), 73
+(`add-members --admin`), 74 (description both ways), 75 (wn offline while amy commits), 76 (poll and
+vote amy → wn), 78 (a consumed KeyPackage replaced), 79 (a group on two relays: every kind 445 on
+both; wn reads back only the first, as MDK keeps one endpoint per group), 80 (a device link the new
+amy device rejects: `codes_differ`, wn's roster unchanged). Against v0.23.0, 70 passes and 71 records
+a gap: that release joins from a reference but never sends one.
+
+## Found while testing against MDK (not upstream changes)
+
+- `MarmotDeviceGroupManager.createChat` threw "addWithSiblings: nothing to add" for a chat with no
+  member picked and no sibling KeyPackage held. **Fixed**: that chat is a group of one.
+- `MarmotSystemRowDiff` reads a removal as "left" only when the committer is the departing account,
+  so an admin's Commit of a member's SelfRemove shows "X removed Y". **Open**: the inbound Commit
+  result (`GroupEventResult.CommitProcessed`) carries no SelfRemove senders to pass to the diff.
+- Poll, report and push test vectors from MDK are not yet in this library's tests. **Open**.
