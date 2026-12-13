@@ -82,6 +82,18 @@ object MarmotMessageReferences {
         return found
     }
 
+    /**
+     * The root of the NIP-22 thread a kind-1111 thread message answers in: its first uppercase `E`
+     * tag, as MDK's reply contract names it (`thread-messages.md`, mdk#3581). Null for other kinds.
+     */
+    fun threadRoot(event: Event): String? = if (event.kind == KIND_THREAD_MESSAGE) event.tags.firstValue("E") else null
+
+    /**
+     * The message a kind-1111 thread message answers directly: its first lowercase `e` tag (the
+     * root itself for a first-level answer). Null for other kinds.
+     */
+    fun threadParent(event: Event): String? = if (event.kind == KIND_THREAD_MESSAGE) event.tags.firstValue("e") else null
+
     /** The message a kind-7 reaction reacts to: its first `e` tag, as MDK reads it. */
     fun reactionTarget(event: Event): HexKey? = if (event.kind == KIND_REACTION) event.tags.firstValue("e") else null
 
@@ -98,6 +110,8 @@ object MarmotMessageReferences {
     }
 
     private const val KIND_REACTION = 7
+
+    private const val KIND_THREAD_MESSAGE = 1111
 
     private val INLINE_MENTION = Regex("(?:nostr:|@)((?:npub1|nprofile1)[qpzry9x8gf2tvdw0s3jn54khce6mua7l]+)")
 
