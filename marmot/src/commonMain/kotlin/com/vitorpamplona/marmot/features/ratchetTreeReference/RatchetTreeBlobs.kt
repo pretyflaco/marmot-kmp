@@ -43,6 +43,38 @@ interface RatchetTreeBlobs {
         url: String,
         maxBytes: Long,
     ): ByteArray?
+
+    /**
+     * [upload], authorized by [authKey]: the blob's own ephemeral secp256k1 key, which the inviter
+     * keeps until it deletes the blob ("Upload": the same key authorizes the upload, every re-upload
+     * and the deletion, and nothing else). An app that cannot sign with a given key uploads with a
+     * key of its own, and cannot delete the blob later.
+     */
+    suspend fun upload(
+        blob: ByteArray,
+        preferredServers: List<String>,
+        authKey: ByteArray,
+    ): List<String> = upload(blob, preferredServers)
+
+    /** Store [blob] again at [serverRoot], authorized by [authKey]; true when it confirmed the hash. */
+    suspend fun reupload(
+        serverRoot: String,
+        blob: ByteArray,
+        authKey: ByteArray,
+    ): Boolean = false
+
+    /** Delete the blob [blobSha256] from [serverRoot], authorized by [authKey]; true when the host did. */
+    suspend fun delete(
+        serverRoot: String,
+        blobSha256: String,
+        authKey: ByteArray,
+    ): Boolean = false
+
+    /** Whether [serverRoot] still serves [blobSha256]: true, false, or null when it could not tell. */
+    suspend fun holds(
+        serverRoot: String,
+        blobSha256: String,
+    ): Boolean? = null
 }
 
 /** When this client sends a Welcome's ratchet tree by reference instead of inline. */

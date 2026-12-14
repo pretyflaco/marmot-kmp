@@ -50,12 +50,17 @@ import com.vitorpamplona.marmot.features.deviceGroup.MarmotDeviceGroupConfig
 import com.vitorpamplona.marmot.features.deviceGroup.MarmotDeviceGroupKinds
 import com.vitorpamplona.marmot.features.deviceGroup.MarmotDeviceGroupManager
 import com.vitorpamplona.marmot.features.ratchetTreeReference.RatchetTreeBlob
+import com.vitorpamplona.marmot.features.ratchetTreeReference.RatchetTreeBlobLedger
+import com.vitorpamplona.marmot.features.ratchetTreeReference.RatchetTreeBlobRecord
 import com.vitorpamplona.marmot.features.ratchetTreeReference.RatchetTreeBlobs
 import com.vitorpamplona.marmot.features.ratchetTreeReference.RatchetTreeLocator
 import com.vitorpamplona.marmot.features.ratchetTreeReference.RatchetTreeReference
 import com.vitorpamplona.marmot.features.ratchetTreeReference.RatchetTreeSendPolicy
 import com.vitorpamplona.marmot.features.ratchetTreeReference.WelcomeInspection
 import com.vitorpamplona.marmot.foundation.appEvents.MarmotAdminDeletion
+import com.vitorpamplona.marmot.foundation.appEvents.MarmotAgentItem
+import com.vitorpamplona.marmot.foundation.appEvents.MarmotAgentRequest
+import com.vitorpamplona.marmot.foundation.appEvents.MarmotAgentVersions
 import com.vitorpamplona.marmot.foundation.appEvents.MarmotAppEvent
 import com.vitorpamplona.marmot.foundation.appEvents.MarmotGroupSnapshot
 import com.vitorpamplona.marmot.foundation.appEvents.MarmotMessageEdit
@@ -71,6 +76,7 @@ import com.vitorpamplona.marmot.groups.MlsGroupManager
 import com.vitorpamplona.marmot.groups.MlsGroupStateStore
 import com.vitorpamplona.marmot.groups.currentGroupState
 import com.vitorpamplona.marmot.groups.currentMarmotData
+import com.vitorpamplona.marmot.groups.selfRemoveSenders
 import com.vitorpamplona.marmot.mip00KeyPackages.KeyPackageBundleStore
 import com.vitorpamplona.marmot.mip00KeyPackages.KeyPackageRotationManager
 import com.vitorpamplona.marmot.mip00KeyPackages.KeyPackageUtils
@@ -97,8 +103,10 @@ import com.vitorpamplona.quartz.marmot.mip02Welcome.WelcomeEvent
 import com.vitorpamplona.quartz.marmot.mip03GroupMessages.GroupEvent
 import com.vitorpamplona.quartz.nip01Core.core.Event
 import com.vitorpamplona.quartz.nip01Core.core.HexKey
+import com.vitorpamplona.quartz.nip01Core.core.TagArray
 import com.vitorpamplona.quartz.nip01Core.core.hexToByteArray
 import com.vitorpamplona.quartz.nip01Core.core.toHexKey
+import com.vitorpamplona.quartz.nip01Core.crypto.KeyPair
 import com.vitorpamplona.quartz.nip01Core.relay.normalizer.NormalizedRelayUrl
 import com.vitorpamplona.quartz.nip01Core.relay.normalizer.RelayUrlNormalizer
 import com.vitorpamplona.quartz.nip01Core.signers.NostrSigner
@@ -240,6 +248,23 @@ class MarmotManager(
             inboundProcessor.ratchetTreeBlobs = value
             keyPackageRotationManager.advertiseRatchetTreeReference = value != null
         }
+
+    /**
+     * The tree blobs this device uploaded and keeps available ("Availability and lifetime"): each with
+     * its own ephemeral key, so [maintainRatchetTreeBlobs] can upload it again where it was lost and
+     * delete it after its 30 days. Null keeps no record: blobs are left to expire on their hosts.
+     */
+    var ratchetTreeBlobLedger: RatchetTreeBlobLedger? = null
+
+    /**
+     * One pass over [ratchetTreeBlobLedger] at [now]: delete every blob past its deadline from every
+     * endpoint, and store again, byte for byte, one an endpoint lost. Null without blobs or a ledger.
+     * An app runs it periodically; it never deletes a blob early because its invitees joined.
+     */
+    suspend fun maintainRatchetTreeBlobs(now: Long = TimeUtils.now()): RatchetTreeBlobLedger.Maintenance? {
+        val blobs = ratchetTreeBlobs ?: return null
+        return ratchetTreeBlobLedger?.maintain(blobs, now)
+    }
 
     /** When an invite sends its tree by reference, given [ratchetTreeBlobs]. */
     @Volatile
@@ -469,7 +494,7 @@ class MarmotManager(
             )
         }
         recordRetentionForCurrentEpoch(obligation.groupId)
-        syncGroupSystemRows(obligation.groupId, actor = signer.pubKey)
+        syncGroupSystemRows(obligation.groupId, actor = signer.pubKey, leavers = selfRemoveSenders(obligation.priorState))
         return state
     }
 
@@ -579,7 +604,11 @@ class MarmotManager(
         pendingObligationEchoed(groupEvent)?.let { obligation ->
             confirmObligation(obligation, groupEvent)
             subscriptionManager.updateGroupSince(obligation.groupId, groupEvent.createdAt)
-            return GroupEventResult.CommitProcessed(obligation.groupId, obligation.pendingState.groupContext.epoch)
+            return GroupEventResult.CommitProcessed(
+                obligation.groupId,
+                obligation.pendingState.groupContext.epoch,
+                selfRemoveSenders(obligation.priorState),
+            )
         }
 
         // Record the admin set of the epoch this event may close, BEFORE a
@@ -1308,13 +1337,16 @@ class MarmotManager(
             }
         val hash = RatchetTreeBlob.hashOf(blob)
         val preferred = encryptedMediaPolicy(nostrGroupId)?.defaultBlobEndpoints?.map { it.baseUrl }.orEmpty()
+        // A fresh key for this blob alone: it authorizes the upload, any re-upload and the deletion.
+        val authKey = KeyPair().privKey ?: return null
         val roots =
             blobs
-                .upload(blob, preferred)
+                .upload(blob, preferred, authKey)
                 .map { RatchetTreeLocator.normalizeRoot(it) }
                 .distinct()
                 .take(RatchetTreeReference.MAX_LOCATORS)
         if (roots.isEmpty()) return null
+        ratchetTreeBlobLedger?.add(RatchetTreeBlobRecord.of(blob, hash, roots, authKey, TimeUtils.now()))
         return UploadedTree(roots.map { RatchetTreeLocator.blossom(it, hash) }, hash, blob.size.toLong())
     }
 
@@ -1331,6 +1363,7 @@ class MarmotManager(
     ): List<WelcomeDelivery> {
         val byRef = WelcomeInspection.splitPerRecipient(welcomeBytes).associate { (ref, bytes) -> ref.toHexKey() to bytes }
         val reference = uploaded.releasedNow()
+        ratchetTreeBlobLedger?.released(uploaded.blobSha256, reference.availableUntil.toLong())
         return invites.mapNotNull { invite ->
             val keyPackage = KeyPackageUtils.decodeKeyPackage(invite.keyPackageBytes)
             val single = byRef[keyPackage.reference().toHexKey()] ?: return@mapNotNull null
@@ -1871,10 +1904,10 @@ class MarmotManager(
             )
             // Our own change is canonical state now, so it gets the same
             // derived rows a peer's commit would. The actor is known here in a
-            // way it is not for an inbound commit, which is what lets a
-            // self-removal read as "left" rather than "removed".
+            // way it is not for an inbound commit. A member whose own SelfRemove
+            // this commit swept left: we committed it, we did not remove them.
             recordRetentionForCurrentEpoch(nostrGroupId)
-            syncGroupSystemRows(nostrGroupId, actor = signer.pubKey)
+            syncGroupSystemRows(nostrGroupId, actor = signer.pubKey, leavers = selfRemoveSenders(staged.priorState))
         } else {
             Log.w("MarmotManager") {
                 "commitAndPublish($nostrGroupId): no relay acknowledged the commit — pending state " +
@@ -2290,6 +2323,77 @@ class MarmotManager(
     }
 
     /**
+     * The current version of every agent item in [messages] that has one.
+     *
+     * Returns `first event id → current version` (a kind 1009 carrying the whole item
+     * again), by [MarmotAgentVersions.current]: only the item's own author's ACCOUNT may
+     * version it, a higher `v` wins, and a version its author retracted no longer counts.
+     * An item whose first event is still current is absent. Unlike [editOverlays], the
+     * version's tags replace the item's too, and it is not shown as an edit.
+     */
+    fun agentItemVersions(messages: List<Event>): Map<HexKey, Event> {
+        val versions = HashMap<HexKey, MutableList<Event>>()
+        for (event in messages) {
+            if (event.kind != MarmotAppEvent.KIND_EDIT) continue
+            val target = MarmotAgentVersions.targetOf(event) ?: continue
+            versions.getOrPut(target) { mutableListOf() }.add(event)
+        }
+        if (versions.isEmpty()) return emptyMap()
+        val retracted = deletedIds(messages)
+        val result = HashMap<HexKey, Event>()
+        for (event in messages) {
+            if (event.kind != MarmotAgentItem.KIND) continue
+            val candidates = versions[event.id] ?: continue
+            MarmotAgentVersions.current(event, candidates, retracted)?.let { result[event.id] = it }
+        }
+        return result
+    }
+
+    /**
+     * The rumor with which this account, as an agent, sends one version of an item: its kind
+     * 1201 first event, or with [versionOf] (the first event's id) a kind 1009 version that
+     * carries the whole item again with a higher `v`. [tags] are the item's own tags, without
+     * the version's `e`. Null when receivers could not read it as an item.
+     */
+    suspend fun buildAgentItemRumor(
+        tags: TagArray,
+        content: String,
+        versionOf: HexKey? = null,
+    ): Event? {
+        val kind = if (versionOf == null) MarmotAgentItem.KIND else MarmotAppEvent.KIND_EDIT
+        val all = if (versionOf == null) tags else arrayOf(arrayOf("e", versionOf)) + tags
+        val rumor =
+            RumorAssembler.assembleRumor(
+                signer.pubKey,
+                eventTemplate<Event>(kind = kind, description = content) { all.forEach { add(it) } },
+            )
+        val readable =
+            if (versionOf == null) MarmotAgentItem.fromFirstEvent(rumor) else MarmotAgentVersions.versionItem(rumor)
+        return rumor.takeIf { readable != null }
+    }
+
+    /**
+     * The kind-1202 rumor with which this account answers or controls [agent]: "Allow once",
+     * "Stop". [detailsJson] is the request's `details` object (its `action` and fields) and
+     * [item] the first event of the item it acts on, when it names one. Null when the agent
+     * could not read it. It changes nothing by itself; the agent settles it.
+     */
+    suspend fun buildAgentRequestRumor(
+        agent: HexKey,
+        detailsJson: String,
+        item: HexKey?,
+        content: String,
+    ): Event? {
+        val tags = MarmotAgentRequest.tags(agent, detailsJson, item) ?: return null
+        return RumorAssembler.assembleRumor(
+            signer.pubKey,
+            eventTemplate<Event>(kind = MarmotAgentRequest.KIND, description = content) {
+                tags.forEach { add(it) }
+            },
+        )
+    }
+
+    /**
      * The ids of messages a kind:5 in [messages] retracted.
      *
      * Deletion is the mirror of [editOverlays] and follows the same authorship
@@ -2565,6 +2669,8 @@ class MarmotManager(
         nostrGroupId: HexKey,
         /** The committer, when the caller knows it. An unattributed row is still true. */
         actor: HexKey? = null,
+        /** Accounts the commit removed under their own SelfRemove ([selfRemoveSenders]): they left. */
+        leavers: Set<HexKey> = emptySet(),
     ): List<MarmotSystemEvent> {
         val store = messageStore ?: return emptyList()
         val current = groupSnapshot(nostrGroupId) ?: return emptyList()
@@ -2575,7 +2681,7 @@ class MarmotManager(
                 store.recordGroupSnapshot(nostrGroupId, current.encode())
                 return emptyList()
             }
-            val rows = MarmotSystemRowDiff.diff(baseline, current, actor)
+            val rows = MarmotSystemRowDiff.diff(baseline, current, actor, leavers)
             val now = TimeUtils.now()
             for (row in rows) {
                 // The row is attributed to the committer when there is one.

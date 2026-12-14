@@ -335,7 +335,7 @@ private suspend fun MarmotManager.ingestGroupEventUnrefreshed(ge: GroupEvent): M
             // render time means the rows land in the same log as the messages
             // they sit between, in the order they happened.
             recordRetentionForCurrentEpoch(result.groupId)
-            syncGroupSystemRows(result.groupId)
+            syncGroupSystemRows(result.groupId, leavers = result.departedBySelfRemove)
             MarmotIngestResult.Commit(result)
         }
 
