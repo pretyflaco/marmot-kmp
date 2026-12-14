@@ -70,6 +70,7 @@ import com.vitorpamplona.marmot.groups.MlsGroupManager
 import com.vitorpamplona.marmot.groups.MlsGroupStateStore
 import com.vitorpamplona.marmot.groups.currentGroupState
 import com.vitorpamplona.marmot.groups.currentMarmotData
+import com.vitorpamplona.marmot.groups.selfRemoveSenders
 import com.vitorpamplona.marmot.mip00KeyPackages.KeyPackageBundleStore
 import com.vitorpamplona.marmot.mip00KeyPackages.KeyPackageRotationManager
 import com.vitorpamplona.marmot.mip00KeyPackages.KeyPackageUtils
@@ -468,7 +469,7 @@ class MarmotManager(
             )
         }
         recordRetentionForCurrentEpoch(obligation.groupId)
-        syncGroupSystemRows(obligation.groupId, actor = signer.pubKey)
+        syncGroupSystemRows(obligation.groupId, actor = signer.pubKey, leavers = selfRemoveSenders(obligation.priorState))
         return state
     }
 
@@ -578,7 +579,11 @@ class MarmotManager(
         pendingObligationEchoed(groupEvent)?.let { obligation ->
             confirmObligation(obligation, groupEvent)
             subscriptionManager.updateGroupSince(obligation.groupId, groupEvent.createdAt)
-            return GroupEventResult.CommitProcessed(obligation.groupId, obligation.pendingState.groupContext.epoch)
+            return GroupEventResult.CommitProcessed(
+                obligation.groupId,
+                obligation.pendingState.groupContext.epoch,
+                selfRemoveSenders(obligation.priorState),
+            )
         }
 
         // Record the admin set of the epoch this event may close, BEFORE a
@@ -1835,10 +1840,10 @@ class MarmotManager(
             )
             // Our own change is canonical state now, so it gets the same
             // derived rows a peer's commit would. The actor is known here in a
-            // way it is not for an inbound commit, which is what lets a
-            // self-removal read as "left" rather than "removed".
+            // way it is not for an inbound commit. A member whose own SelfRemove
+            // this commit swept left: we committed it, we did not remove them.
             recordRetentionForCurrentEpoch(nostrGroupId)
-            syncGroupSystemRows(nostrGroupId, actor = signer.pubKey)
+            syncGroupSystemRows(nostrGroupId, actor = signer.pubKey, leavers = selfRemoveSenders(staged.priorState))
         } else {
             Log.w("MarmotManager") {
                 "commitAndPublish($nostrGroupId): no relay acknowledged the commit — pending state " +
@@ -2529,6 +2534,8 @@ class MarmotManager(
         nostrGroupId: HexKey,
         /** The committer, when the caller knows it. An unattributed row is still true. */
         actor: HexKey? = null,
+        /** Accounts the commit removed under their own SelfRemove ([selfRemoveSenders]): they left. */
+        leavers: Set<HexKey> = emptySet(),
     ): List<MarmotSystemEvent> {
         val store = messageStore ?: return emptyList()
         val current = groupSnapshot(nostrGroupId) ?: return emptyList()
@@ -2539,7 +2546,7 @@ class MarmotManager(
                 store.recordGroupSnapshot(nostrGroupId, current.encode())
                 return emptyList()
             }
-            val rows = MarmotSystemRowDiff.diff(baseline, current, actor)
+            val rows = MarmotSystemRowDiff.diff(baseline, current, actor, leavers)
             val now = TimeUtils.now()
             for (row in rows) {
                 // The row is attributed to the committer when there is one.

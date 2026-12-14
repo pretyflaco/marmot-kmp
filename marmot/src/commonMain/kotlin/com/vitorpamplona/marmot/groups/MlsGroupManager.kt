@@ -47,6 +47,7 @@ import com.vitorpamplona.mls.group.RetainedEpochSecrets
 import com.vitorpamplona.mls.messages.CommitResult
 import com.vitorpamplona.mls.messages.ExternalJoinResult
 import com.vitorpamplona.mls.messages.KeyPackageBundle
+import com.vitorpamplona.mls.messages.Proposal
 import com.vitorpamplona.mls.schedule.KeySchedule
 import com.vitorpamplona.mls.tree.Credential
 import com.vitorpamplona.mls.tree.Extension
@@ -1697,6 +1698,32 @@ class MlsGroupManager(
         /** Application messages opened in a group before its state is written again: see [noteReceived]. */
         const val RECEIVED_PERSIST_BATCH = 32
     }
+}
+
+/**
+ * The accounts whose own `SelfRemove` waits in [state]'s proposal pool, read off the tree of that
+ * same state (the leaf index a pooled proposal names is a leaf of the epoch it was sent in).
+ *
+ * A Commit that sweeps the pool removes these members because they asked to leave, not because the
+ * committer removed them: `MarmotSystemRowDiff` needs the difference to write "left" rather than
+ * "removed", as MDK does (`GroupStateChange::MemberLeft`, attributed to the leaver). Capture it from
+ * the state BEFORE the Commit: the pool is empty after one merges.
+ */
+fun selfRemoveSenders(state: MlsGroupState): Set<HexKey> {
+    val leaves = state.pendingProposals.filter { it.proposal is Proposal.SelfRemove }.map { it.senderLeafIndex }
+    if (leaves.isEmpty()) return emptySet()
+    val tree =
+        try {
+            RatchetTree.decodeTls(TlsReader(state.treeBytes))
+        } catch (e: Exception) {
+            Log.w("MlsGroupManager", "could not read the tree for pooled SelfRemove senders", e)
+            return emptySet()
+        }
+    return leaves
+        .mapNotNull { leaf ->
+            if (leaf !in 0 until tree.leafCount) return@mapNotNull null
+            (tree.getLeaf(leaf)?.credential as? Credential.Basic)?.identity?.toHexKey()
+        }.toSet()
 }
 
 /**

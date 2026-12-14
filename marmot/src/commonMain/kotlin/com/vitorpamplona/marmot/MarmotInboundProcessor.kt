@@ -29,6 +29,7 @@ import com.vitorpamplona.marmot.features.ratchetTreeReference.WelcomeInspection
 import com.vitorpamplona.marmot.foundation.appEvents.MarmotAppEvent
 import com.vitorpamplona.marmot.groups.MarmotAlreadyMemberException
 import com.vitorpamplona.marmot.groups.MlsGroupManager
+import com.vitorpamplona.marmot.groups.selfRemoveSenders
 import com.vitorpamplona.marmot.mip00KeyPackages.KeyPackageRotationManager
 import com.vitorpamplona.marmot.mip03GroupMessages.GroupEventEncryption
 import com.vitorpamplona.marmot.protocolCore.ConvergenceAdmission
@@ -90,6 +91,12 @@ sealed class GroupEventResult {
     data class CommitProcessed(
         val groupId: HexKey,
         val newEpoch: Long,
+        /**
+         * The accounts this Commit removed because their own `SelfRemove` was in the pool it
+         * swept: they left, nobody removed them. Empty when the Commit swept none, and for a
+         * Commit whose pre-state was not at hand.
+         */
+        val departedBySelfRemove: Set<HexKey> = emptySet(),
     ) : GroupEventResult()
 
     /**
@@ -1035,9 +1042,11 @@ class MarmotInboundProcessor(
                         }
 
                         else -> {
+                            // Read before the Commit merges: the pool is empty after.
+                            val leavers = groupManager.snapshot(groupId)?.let(::selfRemoveSenders).orEmpty()
                             val decrypted = groupManager.decrypt(groupId, mlsBytes)
                             if (decrypted.contentType == ContentType.COMMIT) {
-                                GroupEventResult.CommitProcessed(groupId, groupManager.currentEpoch(groupId) ?: 0)
+                                GroupEventResult.CommitProcessed(groupId, groupManager.currentEpoch(groupId) ?: 0, leavers)
                             } else {
                                 GroupEventResult.Error(
                                     groupId,
@@ -1127,7 +1136,11 @@ class MarmotInboundProcessor(
                                     signature = pubMsg.signature,
                                 )
                                 convergence.recordApplied(groupId, mlsBytes, pubMsg.epoch, preState)
-                                GroupEventResult.CommitProcessed(groupId, groupManager.currentEpoch(groupId) ?: 0)
+                                GroupEventResult.CommitProcessed(
+                                    groupId,
+                                    groupManager.currentEpoch(groupId) ?: 0,
+                                    preState?.let(::selfRemoveSenders).orEmpty(),
+                                )
                             }
                         }
                     }

@@ -21,6 +21,10 @@
 package com.vitorpamplona.marmot.client
 
 import com.vitorpamplona.marmot.appComponents.GroupProfileV1
+import com.vitorpamplona.marmot.foundation.appEvents.MarmotAppEvent
+import com.vitorpamplona.marmot.foundation.appEvents.MarmotSystemEvent
+import com.vitorpamplona.marmot.foundation.appEvents.MarmotSystemType
+import com.vitorpamplona.quartz.nip01Core.core.Event
 import com.vitorpamplona.quartz.nip01Core.crypto.KeyPair
 import com.vitorpamplona.quartz.nip01Core.signers.NostrSignerInternal
 import kotlinx.coroutines.runBlocking
@@ -196,6 +200,68 @@ class MarmotLeaveProposalTest {
                     .map { it.pubkey }
                     .toSet()
             assertEquals(setOf(alice.signer.pubKey, bob.signer.pubKey), remaining)
+        }
+
+    @Test
+    fun `a departure an admin commits reads as left on every member, a removal as removed`() =
+        runBlocking {
+            // The committer of a leave is an admin, not the leaver, so the commit alone made every
+            // client write "alice removed carol". The swept SelfRemove proposals say who left.
+            val alice = Fixture()
+            val bob = Fixture()
+            val carol = Fixture()
+            val dave = Fixture()
+            alice.manager.createCurrentProfileGroup(
+                nostrGroupId = nostrGroupId,
+                relays = listOf("wss://relay.invalid"),
+                profile = GroupProfileV1("departures", ""),
+            )
+            val (_, welcomes) =
+                alice.manager.addMembers(
+                    nostrGroupId,
+                    listOf(bob, carol, dave).map { it.manager.generateKeyPackageEvent(relays = emptyList()) },
+                    emptyList(),
+                )
+            welcomes.forEach { delivery ->
+                listOf(bob, carol, dave).first { it.signer.pubKey == delivery.recipientPubKey }.manager.ingest(delivery.giftWrapEvent)
+            }
+            bob.manager.syncGroupSystemRows(nostrGroupId)
+
+            // Carol leaves; Alice commits it.
+            val proposal = carol.manager.leaveGroup(nostrGroupId)
+            alice.manager.ingest(proposal.signedEvent)
+            bob.manager.ingest(proposal.signedEvent)
+            val eviction = alice.manager.commitPendingProposals(nostrGroupId, emptyList())
+            assertNotNull(eviction)
+
+            suspend fun rows(f: Fixture) =
+                f.manager
+                    .loadStoredMessages(nostrGroupId)
+                    .mapNotNull { Event.fromJsonOrNull(it) }
+                    .filter { it.kind == MarmotAppEvent.KIND_SYSTEM }
+                    .mapNotNull { MarmotSystemEvent.fromAppEvent(MarmotAppEvent.fromEvent(it)) }
+
+            // The committer.
+            val aliceLeft = rows(alice).single { it.subject == carol.signer.pubKey }
+            assertEquals(MarmotSystemType.MEMBER_LEFT, aliceLeft.systemType, "alice committed carol's own SelfRemove")
+            assertEquals(carol.signer.pubKey, aliceLeft.actor)
+
+            // A witness, from the inbound Commit.
+            val inbound = bob.manager.ingest(eviction.signedEvent)
+            assertIs<MarmotIngestResult.Commit>(inbound)
+            assertEquals(setOf(carol.signer.pubKey), inbound.inner.departedBySelfRemove)
+            val bobLeft = rows(bob).single { it.subject == carol.signer.pubKey }
+            assertEquals(MarmotSystemType.MEMBER_LEFT, bobLeft.systemType, "bob applied a commit of carol's SelfRemove")
+
+            // An admin removal is still a removal, for both.
+            val removal = alice.manager.removeAccount(nostrGroupId, dave.signer.pubKey)
+            val removed = bob.manager.ingest(removal.signedEvent)
+            assertIs<MarmotIngestResult.Commit>(removed)
+            assertTrue(removed.inner.departedBySelfRemove.isEmpty())
+            assertEquals(MarmotSystemType.MEMBER_REMOVED, rows(bob).single { it.subject == dave.signer.pubKey }.systemType)
+            val aliceRemoved = rows(alice).single { it.subject == dave.signer.pubKey }
+            assertEquals(MarmotSystemType.MEMBER_REMOVED, aliceRemoved.systemType)
+            assertEquals(alice.signer.pubKey, aliceRemoved.actor)
         }
 
     @Test
