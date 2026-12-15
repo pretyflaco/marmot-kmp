@@ -36,6 +36,7 @@ import com.vitorpamplona.quartz.nip59Giftwrap.rumors.Rumor
 import com.vitorpamplona.quartz.nip59Giftwrap.rumors.RumorAssembler
 import com.vitorpamplona.quartz.nip59Giftwrap.seals.SealEvent
 import com.vitorpamplona.quartz.nip59Giftwrap.wraps.GiftWrapEvent
+import com.vitorpamplona.quartz.nip89AppHandlers.clientTag.withoutClientTag
 import com.vitorpamplona.quartz.utils.TimeUtils
 import kotlin.io.encoding.Base64
 import kotlin.io.encoding.ExperimentalEncodingApi
@@ -99,7 +100,8 @@ object WelcomeGiftWrap {
             SealEvent.create(
                 rumor = rumor,
                 encryptTo = recipientPubKey,
-                signer = signer,
+                // NIP-59: a seal carries no tags; the app's client tag would make MDK drop the wrap.
+                signer = signer.withoutClientTag(),
             )
 
         // Step 3: Gift wrap (kind:1059) with an ephemeral key to the recipient

@@ -28,6 +28,7 @@ import com.vitorpamplona.quartz.nip59Giftwrap.rumors.Rumor
 import com.vitorpamplona.quartz.nip59Giftwrap.rumors.RumorAssembler
 import com.vitorpamplona.quartz.nip59Giftwrap.seals.SealEvent
 import com.vitorpamplona.quartz.nip59Giftwrap.wraps.GiftWrapEvent
+import com.vitorpamplona.quartz.nip89AppHandlers.clientTag.NostrSignerWithClientTag
 import kotlinx.coroutines.runBlocking
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -52,6 +53,19 @@ class PairingDeliveryTest {
             val received = assertNotNull(PairingDelivery.unwrap(wrap, phone))
             assertEquals(cancel, received.message)
             assertEquals(1_700_000_000, received.createdAt)
+        }
+
+    @Test
+    fun theSealCarriesNoClientTag() =
+        runBlocking<Unit> {
+            // NIP-59 seals carry no tags, and MDK drops a wrap whose seal has any: an app signer
+            // that stamps a client tag must not put one on the seal.
+            val tagged = NostrSignerWithClientTag(laptop, "Amethyst")
+            val cancel = PairingMessage.Cancel("01".repeat(32), CancelReason.USER)
+            val wrap = PairingDelivery.wrap(cancel, tagged, createdAt = 1_700_000_000)
+            val seal = assertNotNull(wrap.unwrapOrNull(phone) as? SealEvent)
+            assertTrue(seal.tags.isEmpty(), "seal tags: ${seal.tags.map { it.toList() }}")
+            assertEquals(cancel, assertNotNull(PairingDelivery.unwrap(wrap, phone)).message)
         }
 
     @Test
