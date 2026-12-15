@@ -39,8 +39,9 @@ peer key pinning. Interop target: MDK master `c008da24` (`wn 0.24.0-dev`). MDK v
 - **Own leaf.** A leaf without `0x8011`, or with a proof for another key (lost seed), counts as
   stale. A changed key is refreshed at once; a missing one within the usual random window.
 - **Pins.** First verified contact pins. A KeyPackage showing another key is refused
-  (`peer_pq_key_unconfirmed`); a Welcome is held until the user confirms (held in memory, the wrap
-  is not marked terminal, so a restart reads it again); a Commit that shows another key, or drops
+  (`peer_pq_key_unconfirmed`); a Welcome is held until the user confirms (the wrap is not marked
+  terminal, and the rumor is kept in `heldWelcomeStore`, which the app encrypts, because an app's
+  relay cursor moves past the wrap: `restoreAll` reads it back); a Commit that shows another key, or drops
   the proof, raises `KEY_CHANGED` / `DOWNGRADE` and still applies. `confirm` re-pins and retries held
   Welcomes; `dismiss` keeps the pin. The own account is never pinned; at most 1,024 alerts.
 - **Push.** marmot-kmp has only push v1, which the spec makes advisory-invalid in a `0x8011` group:
@@ -55,6 +56,6 @@ peer key pinning. Interop target: MDK master `c008da24` (`wn 0.24.0-dev`). MDK v
 
 ## Open questions (maintainer)
 
-- New-group selection default: the spec rule (current), MDK's `{0x8009}`, or `{0x8009, 0x8011}`.
-- Held Welcomes are kept in memory only.
+- New-group selection default: the spec rule (current, `NewGroupPqSelection.DEFAULT`), MDK's
+  `{0x8009}`, or `{0x8009, 0x8011}`.
 - Kind 478 seed transfer between an account's devices.

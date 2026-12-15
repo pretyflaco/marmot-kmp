@@ -70,26 +70,45 @@ class MarmotPqIdentityTest {
     ) {
         val signer = NostrSignerInternal(KeyPair())
         val published = mutableListOf<Event>()
-        val manager =
+        private val stateStore = SnapshotStateStore()
+        private val messageStore = SnapshotMessageStore()
+        private val bundleStore = SnapshotBundleStore()
+        private val pinStore = InMemoryPeerPqKeyPinStore()
+        val heldWelcomes = InMemoryMarmotHeldWelcomeStore()
+        val manager = newManager()
+        val identity = if (pq) AccountPqIdentity(seeds, signer.pubKey) else null
+        val pins = PeerPqKeyPins(pinStore, signer.pubKey)
+        val pubKey: HexKey get() = signer.pubKey
+
+        fun lastCommit(): Event? = published.lastOrNull { it.kind == GroupEvent.KIND }
+
+        private fun newManager() =
             MarmotManager(
                 signer,
-                SnapshotStateStore(),
-                SnapshotMessageStore(),
-                SnapshotBundleStore(),
+                stateStore,
+                messageStore,
+                bundleStore,
                 publisher = { event, _ ->
                     published += event
                     true
                 },
             )
-        val identity = if (pq) AccountPqIdentity(seeds, signer.pubKey) else null
-        val pins = PeerPqKeyPins(InMemoryPeerPqKeyPinStore(), signer.pubKey)
-        val pubKey: HexKey get() = signer.pubKey
 
-        fun lastCommit(): Event? = published.lastOrNull { it.kind == GroupEvent.KIND }
+        /** The same account's manager after an app restart: a new instance over the same stores. */
+        suspend fun restarted(seeds: AccountPqSeedStore): Pair<MarmotManager, PeerPqKeyPins> {
+            val restartedPins = PeerPqKeyPins(pinStore, signer.pubKey).also { it.restore() }
+            val m = newManager()
+            m.pqIdentity = AccountPqIdentity(seeds, signer.pubKey)
+            m.peerPqKeyPins = restartedPins
+            m.heldWelcomeStore = heldWelcomes
+            m.restoreAll()
+            return m to restartedPins
+        }
 
         init {
             manager.pqIdentity = identity
             manager.peerPqKeyPins = pins
+            manager.heldWelcomeStore = heldWelcomes
         }
     }
 
@@ -337,6 +356,41 @@ class MarmotPqIdentityTest {
             assertIs<MarmotIngestResult.JoinedGroup>(retried[groupB])
             assertTrue(bob.manager.isMember(groupB))
         }
+
+    @Test
+    fun aHeldWelcomeOutlivesARestart() =
+        runBlocking<Unit> {
+            val aliceSeeds = InMemoryAccountPqSeedStore()
+            val alice = Device(seeds = aliceSeeds)
+            val bobSeeds = InMemoryAccountPqSeedStore()
+            val bob = Device(seeds = bobSeeds)
+            found(alice, groupA, listOf(bob))
+            aliceSeeds.delete(alice.pubKey)
+            alice.manager.pqIdentity = AccountPqIdentity(aliceSeeds, alice.pubKey)
+            alice.manager.createCurrentProfileGroup(groupB, listOf("wss://relay.invalid"), GroupProfileV1("second", ""))
+            val (_, welcomes) = alice.manager.addMembers(groupB, listOf(bob.manager.generateKeyPackageEvent(relays = emptyList())), emptyList())
+            assertIs<MarmotIngestResult.HeldWelcome>(bob.manager.ingest(welcomes.single().giftWrapEvent))
+            assertEquals(setOf(groupB), decodeHeldWelcomes(bob.heldWelcomes.load()).keys)
+
+            // The app restarts, and the relays never send the wrap again (its `since` moved on).
+            val (restarted, restartedPins) = bob.restarted(bobSeeds)
+            assertEquals(setOf(groupB), restarted.heldWelcomeGroups())
+            assertEquals(setOf(groupB), restarted.heldWelcomeGroupIds.value)
+            val alert = restartedPins.alerts.value.single { it.source == PeerPqKeyPins.AlertSource.WELCOME }
+            val retried = restarted.confirmPeerPqKey(alice.pubKey, alert.observedHash)
+            assertIs<MarmotIngestResult.JoinedGroup>(retried[groupB])
+            assertTrue(restarted.isMember(groupB))
+            assertEquals(emptySet(), restarted.heldWelcomeGroups())
+            assertTrue(decodeHeldWelcomes(bob.heldWelcomes.load()).isEmpty())
+        }
+
+    @Test
+    fun heldWelcomesRoundTripAndSkipJunk() {
+        val rumors = mapOf(groupA to "{\"kind\":444,\"content\":\"a\\tb\"}", groupB to "{}")
+        assertEquals(rumors, decodeHeldWelcomes(encodeHeldWelcomes(rumors)))
+        assertTrue(decodeHeldWelcomes("other-format\nH\tx\ty".encodeToByteArray()).isEmpty())
+        assertEquals(mapOf(groupA to "{}"), decodeHeldWelcomes("marmot-held-welcomes-v1\nH\t$groupA\t{}\nbroken\n".encodeToByteArray()))
+    }
 
     @Test
     fun aDowngradedLeafRaisesAnAlert() =

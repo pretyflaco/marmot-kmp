@@ -266,13 +266,14 @@ private suspend fun MarmotManager.joinFromPqWelcome(rumor: Event): MarmotIngestR
             }
         }
     }
-    return afterJoin(processPqWelcome(rumor)) { joinFromPqWelcome(rumor) }
+    return afterJoin(processPqWelcome(rumor), rumor) { joinFromPqWelcome(rumor) }
 }
 
-private suspend fun MarmotManager.joinFromOrdinaryWelcome(welcome: WelcomeEvent): MarmotIngestResult = afterJoin(processWelcome(welcome, welcome.nostrGroupId())) { joinFromOrdinaryWelcome(welcome) }
+private suspend fun MarmotManager.joinFromOrdinaryWelcome(welcome: WelcomeEvent): MarmotIngestResult = afterJoin(processWelcome(welcome, welcome.nostrGroupId()), welcome) { joinFromOrdinaryWelcome(welcome) }
 
 private suspend fun MarmotManager.afterJoin(
     result: WelcomeResult,
+    rumor: Event,
     retry: suspend () -> MarmotIngestResult,
 ): MarmotIngestResult =
     when (result) {
@@ -296,7 +297,7 @@ private suspend fun MarmotManager.afterJoin(
 
         is WelcomeResult.HeldForPqKeyConfirmation -> {
             peerPqKeyPins?.raise(result.alerts)
-            holdWelcome(result.nostrGroupId, retry)
+            holdWelcome(result.nostrGroupId, rumor, retry)
             MarmotIngestResult.HeldWelcome(result.nostrGroupId, result.accounts)
         }
 

@@ -92,6 +92,7 @@ import com.vitorpamplona.marmot.mip00KeyPackages.KeyPackageUtils
 import com.vitorpamplona.marmot.mip00KeyPackages.buildCurrentProfileFrom
 import com.vitorpamplona.marmot.mip01Groups.MarmotGroupData
 import com.vitorpamplona.marmot.mip01Groups.MlsCiphersuite
+import com.vitorpamplona.marmot.mip02Welcome.MarmotPqWelcomeV1
 import com.vitorpamplona.marmot.mip03GroupMessages.GroupEventEncryption
 import com.vitorpamplona.marmot.protocolCore.GroupLifecycleState
 import com.vitorpamplona.marmot.protocolCore.LocalOutboundGate
@@ -349,6 +350,8 @@ class MarmotManager(
                 createdLocallyLock.withLock { createdLocally.addAll(created) }
             }
             retryPendingPublishObligations()
+            // Welcomes held for a post-quantum key confirmation before the restart, for the screen.
+            restoreHeldWelcomes()
             Log.d("MarmotManager") { "restoreAll(): done, ${activeIds.size} groups: $activeIds" }
         } catch (e: Exception) {
             currentCoroutineContext().ensureActive()
@@ -4050,10 +4053,19 @@ class MarmotManager(
 
         /** `{0x8009}`, as MDK's app does for classical suites until push v2 is everywhere. */
         KEEP_V2,
+        ;
+
+        companion object {
+            /**
+             * The selection every client starts with. An interim choice awaiting the maintainer: flip it
+             * here to [KEEP_V2] to found groups on `{0x8009}` as MDK's app does.
+             */
+            val DEFAULT = REQUIRE_PQ_WHEN_ALL_CARRY
+        }
     }
 
     @Volatile
-    var newGroupPqSelection: NewGroupPqSelection = NewGroupPqSelection.REQUIRE_PQ_WHEN_ALL_CARRY
+    var newGroupPqSelection: NewGroupPqSelection = NewGroupPqSelection.DEFAULT
 
     /** The ids this client's leaves and KeyPackages advertise, `0x8011` included when [pqIdentity] is set. */
     val advertisedComponents: List<Int>
@@ -4228,34 +4240,112 @@ class MarmotManager(
 
     // Held Welcomes: joined once the user confirms the new keys their trees show.
     private val heldWelcomes = LinkedHashMap<HexKey, suspend () -> MarmotIngestResult>()
+
+    // The Welcome rumor (JSON) behind each held group, for [heldWelcomeStore].
+    private val heldWelcomeRumors = LinkedHashMap<HexKey, String>()
     private val heldWelcomesLock = Mutex()
+    private var heldWelcomesRestored = false
 
     private val heldWelcomeGroupsFlow = MutableStateFlow<Set<HexKey>>(emptySet())
 
-    /** [heldWelcomeGroups] as a flow, for a screen. Kept in memory: a restart re-reads the Welcome. */
+    /**
+     * Where held Welcomes outlive a restart. A relay `since` cursor moves past a wrap once it was
+     * seen, and the wrap is not terminally ingested while held, so without it a restart could lose
+     * the invite. The rumors are decrypted plaintext: the app encrypts the blob at rest.
+     */
+    @Volatile
+    var heldWelcomeStore: MarmotHeldWelcomeStore? = null
+
+    /** [heldWelcomeGroups] as a flow, for a screen. Filled from [heldWelcomeStore] by [restoreHeldWelcomes]. */
     val heldWelcomeGroupIds: StateFlow<Set<HexKey>> = heldWelcomeGroupsFlow.asStateFlow()
 
     internal suspend fun holdWelcome(
         nostrGroupId: HexKey,
+        rumor: Event,
         retry: suspend () -> MarmotIngestResult,
     ) = heldWelcomesLock.withLock {
+        restoreHeldWelcomesUnlocked()
         heldWelcomes[nostrGroupId] = retry
+        heldWelcomeRumors[nostrGroupId] = rumor.toJson()
+        heldWelcomeGroupsFlow.value = heldWelcomes.keys.toSet()
+        persistHeldWelcomesUnlocked()
+    }
+
+    /** Loads the Welcomes held before a restart. Idempotent; the other held-Welcome calls run it too. */
+    suspend fun restoreHeldWelcomes() = heldWelcomesLock.withLock { restoreHeldWelcomesUnlocked() }
+
+    private suspend fun restoreHeldWelcomesUnlocked() {
+        if (heldWelcomesRestored) return
+        val store = heldWelcomeStore ?: return
+        val bytes =
+            try {
+                store.load()
+            } catch (e: Exception) {
+                currentCoroutineContext().ensureActive()
+                // Retried at the next call; the Welcomes are still on the relays meanwhile.
+                Log.w("MarmotManager", "Could not read the held Welcomes", e)
+                return
+            }
+        heldWelcomesRestored = true
+        for ((groupId, json) in decodeHeldWelcomes(bytes)) {
+            if (groupId in heldWelcomes) continue
+            heldWelcomes[groupId] = { reingestHeldWelcome(json) }
+            heldWelcomeRumors[groupId] = json
+        }
         heldWelcomeGroupsFlow.value = heldWelcomes.keys.toSet()
     }
 
+    private suspend fun persistHeldWelcomesUnlocked() {
+        val store = heldWelcomeStore ?: return
+        try {
+            store.save(encodeHeldWelcomes(heldWelcomeRumors))
+        } catch (e: Exception) {
+            currentCoroutineContext().ensureActive()
+            // Kept in memory; the next change writes again.
+            Log.w("MarmotManager", "Could not save the held Welcomes", e)
+        }
+    }
+
+    /** A Welcome rumor [restoreHeldWelcomes] read back, through the ingest path it first took. */
+    private suspend fun reingestHeldWelcome(json: String): MarmotIngestResult {
+        val rumor =
+            try {
+                Event.fromJson(json)
+            } catch (e: Exception) {
+                currentCoroutineContext().ensureActive()
+                return MarmotIngestResult.Failure("a held Welcome does not parse: ${e.message}", e)
+            }
+        return when {
+            rumor.kind == MarmotPqWelcomeV1.KIND -> ingestPqWelcome(rumor)
+            rumor is WelcomeEvent -> ingestWelcome(rumor)
+            else -> MarmotIngestResult.Failure("a held Welcome is kind ${rumor.kind}")
+        }
+    }
+
     /** Groups whose Welcome waits for the user to confirm a member's new post-quantum key. */
-    suspend fun heldWelcomeGroups(): Set<HexKey> = heldWelcomesLock.withLock { heldWelcomes.keys.toSet() }
+    suspend fun heldWelcomeGroups(): Set<HexKey> =
+        heldWelcomesLock.withLock {
+            restoreHeldWelcomesUnlocked()
+            heldWelcomes.keys.toSet()
+        }
 
     /** Try every held Welcome again; returns what each did. Those still conflicting stay held. */
     suspend fun retryHeldWelcomes(): Map<HexKey, MarmotIngestResult> {
         val pending =
             heldWelcomesLock.withLock {
+                restoreHeldWelcomesUnlocked()
                 heldWelcomes.toMap().also {
                     heldWelcomes.clear()
                     heldWelcomeGroupsFlow.value = emptySet()
                 }
             }
-        return pending.mapValues { (_, retry) -> retry() }
+        val results = pending.mapValues { (_, retry) -> retry() }
+        // One still held was put back by its own ingest; the store now names only those.
+        heldWelcomesLock.withLock {
+            heldWelcomeRumors.keys.retainAll(heldWelcomes.keys)
+            persistHeldWelcomesUnlocked()
+        }
+        return results
     }
 
     /**

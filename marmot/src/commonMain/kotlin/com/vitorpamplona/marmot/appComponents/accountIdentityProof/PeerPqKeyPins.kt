@@ -284,6 +284,7 @@ class PeerPqKeyPins(
     ) = mutex.withLock {
         requireAvailable()
         require(account != ownAccount) { "The own account is never pinned" }
+        Log.i("PeerPqKeyPins") { "pq key confirmed for $account: ${observedHash ?: "none"}" }
         if (observedHash == null) {
             pinsFlow.value = pinsFlow.value - account
         } else {
@@ -305,6 +306,7 @@ class PeerPqKeyPins(
     /** Drops [alert] and keeps the pin as it is. */
     suspend fun dismiss(alert: Alert) =
         mutex.withLock {
+            Log.i("PeerPqKeyPins") { "pq key alert dismissed for ${alert.account} in ${alert.groupId}" }
             alertsFlow.value = alertsFlow.value.filterNot { it.key == alert.key }
             persistUnlocked()
         }
@@ -327,6 +329,7 @@ class PeerPqKeyPins(
     }
 
     private fun raiseUnlocked(alert: Alert) {
+        Log.w("PeerPqKeyPins") { "pq key alert ${alert.kind} from ${alert.source} for ${alert.account} in ${alert.groupId}" }
         val kept = alertsFlow.value.filterNot { it.key == alert.key } + alert
         alertsFlow.value = if (kept.size > MAX_ALERTS) kept.takeLast(MAX_ALERTS) else kept
     }
