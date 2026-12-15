@@ -21,6 +21,8 @@
 package com.vitorpamplona.marmot
 
 import com.vitorpamplona.crypto.sha2.sha256
+import com.vitorpamplona.marmot.appComponents.accountIdentityProof.PeerPqKeyPins
+import com.vitorpamplona.marmot.appComponents.accountIdentityProof.PeerPqKeyUnconfirmedException
 import com.vitorpamplona.marmot.features.ratchetTreeReference.RatchetTreeBlob
 import com.vitorpamplona.marmot.features.ratchetTreeReference.RatchetTreeBlobs
 import com.vitorpamplona.marmot.features.ratchetTreeReference.RatchetTreeReference
@@ -223,6 +225,18 @@ sealed class WelcomeResult {
     ) : WelcomeResult()
 
     /**
+     * The Welcome was not joined because a member of its tree presents a post-quantum account key
+     * other than the one this device pinned (`account-identity-proof-v3.md`, "Post-quantum key
+     * pinning"). The KeyPackage is untouched: once the user confirms the new keys the same Welcome
+     * joins ([com.vitorpamplona.marmot.client.MarmotManager.retryHeldWelcomes]).
+     */
+    data class HeldForPqKeyConfirmation(
+        val nostrGroupId: HexKey,
+        val accounts: List<HexKey>,
+        val alerts: List<PeerPqKeyPins.Alert> = emptyList(),
+    ) : WelcomeResult()
+
+    /**
      * The Welcome could not be processed.
      */
     data class Error(
@@ -259,6 +273,14 @@ class MarmotInboundProcessor(
     private val convergence: MarmotConvergenceEngine = MarmotConvergenceEngine(groupManager),
 ) {
     private val processedIdsMutex = Mutex()
+
+    /**
+     * A local check of each joined state before it is installed: the post-quantum key pins, which
+     * throw [com.vitorpamplona.marmot.appComponents.accountIdentityProof.PeerPqKeyUnconfirmedException]
+     * to hold the Welcome. Null admits every Welcome the protocol accepts.
+     */
+    @Volatile
+    var welcomeAdmission: ((group: MlsGroup, nostrGroupId: HexKey) -> Unit)? = null
 
     /**
      * Where a Welcome's referenced ratchet tree is fetched from (`features/ratchet-tree-reference.md`).
@@ -646,7 +668,11 @@ class MarmotInboundProcessor(
         // there, after decoding, whatever its tags said.
         val nostrGroupId =
             try {
-                groupManager.processWelcome(welcomeBytes, bundle, hintNostrGroupId, ratchetTree).second
+                groupManager.processWelcome(welcomeBytes, bundle, hintNostrGroupId, ratchetTree, welcomeAdmission).second
+            } catch (e: PeerPqKeyUnconfirmedException) {
+                val groupId = e.alerts.firstNotNullOfOrNull { it.groupId } ?: hintNostrGroupId ?: ""
+                Log.w("MarmotInboundProcessor") { "Welcome to ${groupId.take(8)}… held: ${e.message}" }
+                return WelcomeResult.HeldForPqKeyConfirmation(groupId, e.alerts.map { it.account }.distinct(), e.alerts)
             } catch (e: MarmotAlreadyMemberException) {
                 Log.d("MarmotDbg") { "MarmotInboundProcessor.processWelcome: already a member of group=${e.nostrGroupId.take(8)}… — Welcome not applied" }
                 return WelcomeResult.AlreadyJoined(e.nostrGroupId)

@@ -22,10 +22,13 @@ package com.vitorpamplona.marmot.mip00KeyPackages
 
 import com.vitorpamplona.crypto.curve25519.Ed25519
 import com.vitorpamplona.crypto.curve25519.X25519
+import com.vitorpamplona.crypto.mldsa.MlDsaKeyPair
 import com.vitorpamplona.crypto.xwing.XWing
 import com.vitorpamplona.marmot.appComponents.AppComponentIds
 import com.vitorpamplona.marmot.appComponents.CurrentProfileGroupFactory
 import com.vitorpamplona.marmot.appComponents.NostrWelcomeWrapKeyV1
+import com.vitorpamplona.marmot.appComponents.accountIdentityProof.AccountIdentityProofV2
+import com.vitorpamplona.marmot.appComponents.accountIdentityProof.AccountIdentityProofs
 import com.vitorpamplona.marmot.groups.MarmotCapabilities
 import com.vitorpamplona.marmot.mip00KeyPackages.KeyPackageRotationManager.Companion.SNAPSHOT_VERSION
 import com.vitorpamplona.marmot.mip01Groups.MlsCiphersuite
@@ -107,6 +110,15 @@ class KeyPackageRotationManager(
      */
     @Volatile
     var supportedCiphersuites: List<Int> = listOf(MlsCiphersuite.DEFAULT.id)
+
+    /**
+     * The account's ML-DSA-44 keypair for the `0x8011` proof each minted KeyPackage carries
+     * (`account-identity-proof-v3.md`), or null to mint without one. It throws when the seed store
+     * cannot answer, and then no KeyPackage is minted: fail closed, never a silent v2-only one.
+     * [com.vitorpamplona.marmot.client.MarmotManager.pqIdentity] sets it.
+     */
+    @Volatile
+    var pqKeyPair: (suspend () -> MlDsaKeyPair)? = null
 
     private val mutex = Mutex()
     private val activeBundles = mutableMapOf<String, KeyPackageBundle>()
@@ -559,8 +571,9 @@ class KeyPackageRotationManager(
         // `nostr-welcome-wrap-key-v1.md` "Key generation and independence": a fresh random X-Wing
         // keypair for this KeyPackage alone, unrelated to the account key and the MLS keys.
         val wrapKey = if (AppComponentIds.NOSTR_WELCOME_WRAP_KEY_V1 in supportedComponents) XWing.generateKeyPair() else null
+        val pq = pqKeyPair?.invoke()
         val bundle =
-            CurrentProfileGroupFactory.createKeyPackage(signer, true, ciphersuite, supportedComponents, advertiseRatchetTreeReference, wrapKey, supportedCiphersuites) { key ->
+            CurrentProfileGroupFactory.createKeyPackage(signer, true, ciphersuite, supportedComponents, advertiseRatchetTreeReference, wrapKey, supportedCiphersuites, pq) { key ->
                 leafComponents?.invoke(key).orEmpty()
             }
         mutex.withLock {
@@ -983,6 +996,23 @@ class KeyPackageRotationManager(
                 .filter { (_, slot) -> slot !in activeBundles && slot !in pendingRotations }
                 .toMap()
         }
+
+    /**
+     * The slots whose active KeyPackage does not carry a verified `0x8011` for [pqPublicKey]: minted
+     * before post-quantum identities, or under a seed that was since lost or replaced. Empty when
+     * [pqPublicKey] is null.
+     */
+    suspend fun slotsWithStalePqKey(pqPublicKey: ByteArray?): Set<String> {
+        if (pqPublicKey == null) return emptySet()
+        return mutex.withLock {
+            activeBundles
+                .filterValues { bundle ->
+                    val leaf = bundle.keyPackage.leafNode
+                    val suite = AccountIdentityProofV2.ciphersuiteOf(bundle.keyPackage) ?: return@filterValues false
+                    AccountIdentityProofs.verifiedPqPubKey(leaf, suite)?.contentEquals(pqPublicKey) != true
+                }.keys
+        }
+    }
 
     /**
      * Check if there are any active (non-consumed) KeyPackage bundles.

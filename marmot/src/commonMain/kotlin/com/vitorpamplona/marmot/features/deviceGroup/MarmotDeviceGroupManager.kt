@@ -27,6 +27,7 @@ import com.vitorpamplona.marmot.WelcomeDelivery
 import com.vitorpamplona.marmot.WelcomeResult
 import com.vitorpamplona.marmot.appComponents.AccountDevicesV1
 import com.vitorpamplona.marmot.appComponents.AdminPolicyV1
+import com.vitorpamplona.marmot.appComponents.AppComponentIds
 import com.vitorpamplona.marmot.appComponents.CurrentProfileGroupFactory
 import com.vitorpamplona.marmot.appComponents.DeviceEntryV1
 import com.vitorpamplona.marmot.appComponents.DeviceRosterRules
@@ -42,6 +43,8 @@ import com.vitorpamplona.marmot.appComponents.NostrRoutingV1
 import com.vitorpamplona.marmot.appComponents.RejectedSlotV1
 import com.vitorpamplona.marmot.appComponents.RejectionReasonV1
 import com.vitorpamplona.marmot.appComponents.RosterOperationV1
+import com.vitorpamplona.marmot.appComponents.accountIdentityProof.AccountIdentityProofV2
+import com.vitorpamplona.marmot.appComponents.accountIdentityProof.AccountIdentityProofs
 import com.vitorpamplona.marmot.client.MarmotManager
 import com.vitorpamplona.marmot.features.accountSync.AccountSyncState
 import com.vitorpamplona.marmot.features.accountSync.AccountSyncStore
@@ -386,10 +389,12 @@ class MarmotDeviceGroupManager internal constructor(
                 val tagSeed = RandomInstance.bytes(32)
                 val leafTagKey = RandomInstance.bytes(32)
                 val ownSlotBytes = ownSlot.hexToByteArray()
+                // The founder's leaf carries the account's 0x8011 like every new group's.
+                val pqIdentity = manager?.pqKeyPairOrNull()
                 Founding(
                     groupId = RandomInstance.bytes(16),
                     leaf =
-                        CurrentProfileGroupFactory.newLeafIdentity(signer, ciphersuite, CurrentProfileGroupFactory.DEVICE_GROUP_SUPPORTED_COMPONENTS) { key ->
+                        CurrentProfileGroupFactory.newLeafIdentity(signer, ciphersuite, CurrentProfileGroupFactory.DEVICE_GROUP_SUPPORTED_COMPONENTS, pqIdentity) { key ->
                             listOf(ComponentData(DeviceTagV1.COMPONENT_ID, DeviceTagV1.produce(leafTagKey, ownSlotBytes, key, tagSeed, suite = checkNotNull(ciphersuite.engine)).encode()))
                         },
                     leafTagKey = leafTagKey,
@@ -461,13 +466,19 @@ class MarmotDeviceGroupManager internal constructor(
             )
         val update = DeviceRosterUpdateV1(listOf(RosterOperationV1.SetDevice(entry))).encode()
         val isFounding = group.epoch == 0L
+        val requireAccountDevices = isFounding && AccountDevicesV1.COMPONENT_ID in AccountDevicesV1.advertised(keyPackage.leafNode.extensions)
+        val requirePqIdentity = isFounding && foundingRequiresPqIdentity(group, keyPackage)
         val staged =
             groupManager.stageOwn(nostrId) { clone ->
                 clone.proposeAdd(keyPackage.toTlsBytes())
-                if (isFounding && AccountDevicesV1.COMPONENT_ID in AccountDevicesV1.advertised(keyPackage.leafNode.extensions)) {
+                if (requireAccountDevices || requirePqIdentity) {
                     // The ordinary creation rule (`protocol-core/group-setup.md`): every founder supports 0x800d.
                     val required = ComponentsList.supportedOrRequired(clone.appDataDictionary()).toMutableSet()
-                    required.add(AccountDevicesV1.COMPONENT_ID)
+                    if (requireAccountDevices) required.add(AccountDevicesV1.COMPONENT_ID)
+                    if (requirePqIdentity) {
+                        required.add(AppComponentIds.ACCOUNT_IDENTITY_PROOF_V3)
+                        required.remove(AppComponentIds.ACCOUNT_IDENTITY_PROOF_V2)
+                    }
                     clone.proposeAppDataUpdate(ComponentsList.APP_COMPONENTS_ID, ComponentsList.encode(required))
                 }
                 clone.proposeAppDataUpdate(DeviceRosterV1.COMPONENT_ID, update)
@@ -476,6 +487,24 @@ class MarmotDeviceGroupManager internal constructor(
         val approval = DeviceGroupTrust.Approval(newDeviceSlot, now, DeviceGroupTrust.Outcome.PENDING, keyPackage.leafNode.signatureKey.toHexKey())
         saveTrust(trust().let { it.copy(approvals = it.approvals.filterNot { a -> a.slot == newDeviceSlot } + approval) })
         return Staged(nostrId, staged, isFounding = isFounding, linkKeyPackageEventId = link.keyPackageEventId, linkKeyPackage = keyPackage)
+    }
+
+    /**
+     * Whether the founding Add of [group] makes the device group require `{0x8011}`: under
+     * [MarmotManager.NewGroupPqSelection.REQUIRE_PQ_WHEN_ALL_CARRY], when the founder's leaf and the
+     * new device's KeyPackage both carry a valid `0x8011` ("New group selection"). MDK founds a
+     * post-quantum device group on `{0x8011}` the same way.
+     */
+    private fun foundingRequiresPqIdentity(
+        group: MlsGroup,
+        keyPackage: MlsKeyPackage,
+    ): Boolean {
+        val m = manager ?: return false
+        if (m.pqIdentity == null || m.newGroupPqSelection != MarmotManager.NewGroupPqSelection.REQUIRE_PQ_WHEN_ALL_CARRY) return false
+        val suite = MlsCiphersuite.fromId(group.cipherSuite.id) ?: return false
+        if (group.members().any { !AccountIdentityProofs.carriesValidV3(it.second, suite) }) return false
+        val keyPackageSuite = AccountIdentityProofV2.ciphersuiteOf(keyPackage) ?: return false
+        return AccountIdentityProofs.carriesValidV3(keyPackage.leafNode, keyPackageSuite)
     }
 
     /** Where a device group made now lives: the provider's relays, else the configured ones. */
@@ -1426,8 +1455,13 @@ class MarmotDeviceGroupManager internal constructor(
         if (n <= 0) return emptyList()
         val issued = ArrayList<PrivateKeyPackages.Issued>()
         val messages = ArrayList<ByteArray>()
+        // A sibling's private KeyPackages carry the account's 0x8011 like the public ones.
+        val pqIdentity = m.pqKeyPairOrNull()
         repeat(n) {
-            val bundle = CurrentProfileGroupFactory.createKeyPackage(signer, false, ciphersuite, m.supportedComponents, false, null, m.supportedCiphersuites) { key -> ownTagComponents(key) }
+            val bundle =
+                CurrentProfileGroupFactory.createKeyPackage(signer, false, ciphersuite, m.supportedComponents, false, null, m.supportedCiphersuites, pqIdentity) { key ->
+                    ownTagComponents(key)
+                }
             check(DeviceTagV1.entryOf(bundle.keyPackage.leafNode) != null) { "a private KeyPackage carries the issuer's tag" }
             val lifetime = checkNotNull(bundle.keyPackage.leafNode.lifetime)
             issued.add(PrivateKeyPackages.Issued(toSlot, bundle.keyPackage.reference().toHexKey(), lifetime.notBefore, lifetime.notAfter, now, KeyPackageBundleCodec.encode(bundle)))

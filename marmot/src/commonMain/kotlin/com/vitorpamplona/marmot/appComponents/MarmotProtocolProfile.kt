@@ -31,7 +31,8 @@ import com.vitorpamplona.mls.tree.Extension
  * (`account_identity_proof.rs`, `protocol_profile_of_group`).
  *
  * - **current**: the `app_components` list requires
- *   `marmot.member.account-identity-proof.v2` (`0x8009`).
+ *   `marmot.member.account-identity-proof.v2` (`0x8009`), the hybrid
+ *   post-quantum `marmot.member.account-identity-proof.v3` (`0x8011`), or both.
  * - **legacy proof**: MLS `required_capabilities` requires the custom
  *   extension `0xf2f1` (`marmot.account-identity-proof.v1`).
  *
@@ -50,7 +51,12 @@ object MarmotProtocolProfile {
     fun isCurrent(extensions: List<Extension>): Boolean {
         val dictionary = AppDataDictionary.fromExtensionsOrEmpty(extensions)
         if (dictionary.contains(AppComponentIds.ACCOUNT_IDENTITY_PROOF_V2)) return false
-        if (AppComponentIds.ACCOUNT_IDENTITY_PROOF_V2 !in ComponentsList.supportedOrRequired(dictionary)) return false
+        val required = ComponentsList.supportedOrRequired(dictionary)
+        val v2 = AppComponentIds.ACCOUNT_IDENTITY_PROOF_V2 in required
+        val v3 = AppComponentIds.ACCOUNT_IDENTITY_PROOF_V3 in required
+        if (!v2 && !v3) return false
+        // `0x8011` data is leaf-only once the group requires it (`account-identity-proof-v3.md`).
+        if (v3 && dictionary.contains(AppComponentIds.ACCOUNT_IDENTITY_PROOF_V3)) return false
         return !requiresLegacyProof(extensions)
     }
 

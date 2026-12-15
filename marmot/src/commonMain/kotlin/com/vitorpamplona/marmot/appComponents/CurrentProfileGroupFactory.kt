@@ -21,8 +21,10 @@
 package com.vitorpamplona.marmot.appComponents
 
 import com.vitorpamplona.crypto.curve25519.Ed25519KeyPair
+import com.vitorpamplona.crypto.mldsa.MlDsaKeyPair
 import com.vitorpamplona.crypto.xwing.XWingKeyPair
 import com.vitorpamplona.marmot.appComponents.accountIdentityProof.AccountIdentityProofV2
+import com.vitorpamplona.marmot.appComponents.accountIdentityProof.AccountIdentityProofV3
 import com.vitorpamplona.marmot.appComponents.agentTextStream.AgentTextStreamQuicPolicyV1
 import com.vitorpamplona.marmot.groups.MarmotCapabilities
 import com.vitorpamplona.marmot.groups.MarmotGroupPolicy
@@ -161,20 +163,48 @@ object CurrentProfileGroupFactory {
         ciphersuite: MlsCiphersuite,
         supportedComponents: List<Int>,
         leafComponents: (signatureKey: ByteArray) -> List<ComponentData>,
+    ): LeafIdentity = newLeafIdentity(signer, ciphersuite, supportedComponents, null, leafComponents)
+
+    /**
+     * [newLeafIdentity] that also carries the hybrid post-quantum account proof `0x8011` under
+     * [pqIdentity], the account's ML-DSA-44 keypair (`account-identity-proof-v3.md`, "Coexistence"):
+     * the leaf carries and advertises both `0x8009` and `0x8011`. Without a keypair the leaf neither
+     * carries nor advertises `0x8011`, whatever [supportedComponents] says: rule 2 ties the
+     * advertisement to the entry.
+     */
+    suspend fun newLeafIdentity(
+        signer: NostrSigner,
+        ciphersuite: MlsCiphersuite,
+        supportedComponents: List<Int>,
+        pqIdentity: MlDsaKeyPair?,
+        leafComponents: (signatureKey: ByteArray) -> List<ComponentData>,
     ): LeafIdentity {
         val keyPair = ciphersuite.engineOrThrow().generateSignatureKeyPair()
         val proof = AccountIdentityProofV2.create(signer, ciphersuite, keyPair.publicKey)
+        val proofV3 = pqIdentity?.let { AccountIdentityProofV3.create(signer, it, ciphersuite, keyPair.publicKey) }
 
         val dictionary =
             AppDataDictionary(
-                listOf(
-                    ComponentData(ComponentsList.APP_COMPONENTS_ID, ComponentsList.encode(supportedComponents)),
+                listOfNotNull(
+                    ComponentData(ComponentsList.APP_COMPONENTS_ID, ComponentsList.encode(withPqAdvertisement(supportedComponents, proofV3 != null))),
                     ComponentData(ComponentsList.SAFE_AAD_ID, ComponentsList.encode(emptyList())),
                     ComponentData(AppComponentIds.ACCOUNT_IDENTITY_PROOF_V2, proof.encode()),
+                    proofV3?.let { ComponentData(AppComponentIds.ACCOUNT_IDENTITY_PROOF_V3, it.encode()) },
                 ) + leafComponents(keyPair.publicKey),
             )
         return LeafIdentity(keyPair, listOf(dictionary.toExtension()), ciphersuite)
     }
+
+    /** [components] advertising `0x8011` exactly when the leaf [carriesV3] (rule 2). */
+    fun withPqAdvertisement(
+        components: List<Int>,
+        carriesV3: Boolean,
+    ): List<Int> =
+        if (carriesV3) {
+            if (AppComponentIds.ACCOUNT_IDENTITY_PROOF_V3 in components) components else components + AppComponentIds.ACCOUNT_IDENTITY_PROOF_V3
+        } else {
+            components - AppComponentIds.ACCOUNT_IDENTITY_PROOF_V3
+        }
 
     /**
      * Publish-ready current-profile KeyPackage for [signer]'s account.
@@ -212,7 +242,7 @@ object CurrentProfileGroupFactory {
         supportedComponents: List<Int>,
         joinsFromTreeReference: Boolean,
         leafComponents: (signatureKey: ByteArray) -> List<ComponentData>,
-    ): KeyPackageBundle = createKeyPackage(signer, lastResort, ciphersuite, supportedComponents, joinsFromTreeReference, null, leafComponents = leafComponents)
+    ): KeyPackageBundle = createKeyPackage(signer, lastResort, ciphersuite, supportedComponents, joinsFromTreeReference, null, emptyList(), null, leafComponents)
 
     /**
      * [createKeyPackage] carrying [welcomeWrapKey]'s public half as its `0x8014` entry
@@ -232,6 +262,39 @@ object CurrentProfileGroupFactory {
         /** The other ciphersuites the device supports, listed in the leaf's capabilities. */
         supportedCiphersuites: Collection<Int> = emptyList(),
         leafComponents: (signatureKey: ByteArray) -> List<ComponentData>,
+    ): KeyPackageBundle = createKeyPackage(signer, lastResort, ciphersuite, supportedComponents, joinsFromTreeReference, welcomeWrapKey, supportedCiphersuites, null, leafComponents)
+
+    /**
+     * [createKeyPackage] whose leaf also carries the `0x8011` hybrid post-quantum account proof
+     * under [pqIdentity], listing only [ciphersuite] (and `0x0001`) in its capabilities.
+     */
+    suspend fun createKeyPackage(
+        signer: NostrSigner,
+        lastResort: Boolean,
+        ciphersuite: MlsCiphersuite,
+        supportedComponents: List<Int>,
+        joinsFromTreeReference: Boolean,
+        welcomeWrapKey: XWingKeyPair?,
+        pqIdentity: MlDsaKeyPair?,
+        leafComponents: (signatureKey: ByteArray) -> List<ComponentData>,
+    ): KeyPackageBundle = createKeyPackage(signer, lastResort, ciphersuite, supportedComponents, joinsFromTreeReference, welcomeWrapKey, emptyList(), pqIdentity, leafComponents)
+
+    /**
+     * [createKeyPackage] listing [supportedCiphersuites] in its leaf's capabilities, whose leaf also
+     * carries the `0x8011` hybrid post-quantum account proof under [pqIdentity] (see the
+     * [newLeafIdentity] overload that takes one). Every suite's KeyPackage carries it, the secondary
+     * slots' included: the proof binds the leaf key under that KeyPackage's own suite.
+     */
+    suspend fun createKeyPackage(
+        signer: NostrSigner,
+        lastResort: Boolean,
+        ciphersuite: MlsCiphersuite,
+        supportedComponents: List<Int>,
+        joinsFromTreeReference: Boolean,
+        welcomeWrapKey: XWingKeyPair?,
+        supportedCiphersuites: Collection<Int>,
+        pqIdentity: MlDsaKeyPair?,
+        leafComponents: (signatureKey: ByteArray) -> List<ComponentData>,
     ): KeyPackageBundle {
         val identity = signer.pubKey.hexToByteArray()
         val leafSupported =
@@ -242,7 +305,7 @@ object CurrentProfileGroupFactory {
             } else {
                 supportedComponents + AppComponentIds.NOSTR_WELCOME_WRAP_KEY_V1
             }
-        val leaf = newLeafIdentity(signer, ciphersuite, leafSupported, leafComponents)
+        val leaf = newLeafIdentity(signer, ciphersuite, leafSupported, pqIdentity, leafComponents)
 
         val keyPackageComponents =
             buildList {
@@ -274,7 +337,7 @@ object CurrentProfileGroupFactory {
         joinsFromTreeReference: Boolean,
         welcomeWrapKey: XWingKeyPair?,
         leafComponents: (signatureKey: ByteArray) -> List<ComponentData>,
-    ): KeyPackageBundle = createKeyPackage(signer, lastResort, ciphersuite, supportedComponents, joinsFromTreeReference, welcomeWrapKey, emptyList(), leafComponents)
+    ): KeyPackageBundle = createKeyPackage(signer, lastResort, ciphersuite, supportedComponents, joinsFromTreeReference, welcomeWrapKey, emptyList(), null, leafComponents)
 
     /** The signature before [createGroup] took the supported ciphersuites, kept so code compiled against it still links. */
     @Deprecated("Use the overload with supportedCiphersuites. Removed in 3.0.0.", level = DeprecationLevel.HIDDEN)
@@ -289,7 +352,7 @@ object CurrentProfileGroupFactory {
         ciphersuite: MlsCiphersuite,
         supportedComponents: List<Int>,
         leafComponents: (signatureKey: ByteArray) -> List<ComponentData>,
-    ): MlsGroup = createGroup(signer, nostrGroupId, relays, profile, additionalAdmins, retention, encryptedMedia, ciphersuite, supportedComponents, emptyList(), leafComponents)
+    ): MlsGroup = createGroup(signer, nostrGroupId, relays, profile, additionalAdmins, retention, encryptedMedia, ciphersuite, supportedComponents, emptyList(), null, leafComponents)
 
     /** The 2.x signature, kept so code compiled against it still links. */
     @Deprecated("Use the overload with supportedComponents. Removed in 3.0.0.", level = DeprecationLevel.HIDDEN)
@@ -364,9 +427,45 @@ object CurrentProfileGroupFactory {
         /** The other ciphersuites the device supports, listed in the creator leaf's capabilities. */
         supportedCiphersuites: Collection<Int> = emptyList(),
         leafComponents: (signatureKey: ByteArray) -> List<ComponentData>,
+    ): MlsGroup = createGroup(signer, nostrGroupId, relays, profile, additionalAdmins, retention, encryptedMedia, ciphersuite, supportedComponents, supportedCiphersuites, null, leafComponents)
+
+    /** [createGroup] whose creator leaf carries the `0x8011` proof under [pqIdentity], listing only [ciphersuite] (and `0x0001`). */
+    suspend fun createGroup(
+        signer: NostrSigner,
+        nostrGroupId: ByteArray,
+        relays: List<String>,
+        profile: GroupProfileV1?,
+        additionalAdmins: List<ByteArray>,
+        retention: MessageRetentionV1?,
+        encryptedMedia: EncryptedMediaPolicyV2?,
+        ciphersuite: MlsCiphersuite,
+        supportedComponents: List<Int>,
+        pqIdentity: MlDsaKeyPair?,
+        leafComponents: (signatureKey: ByteArray) -> List<ComponentData>,
+    ): MlsGroup = createGroup(signer, nostrGroupId, relays, profile, additionalAdmins, retention, encryptedMedia, ciphersuite, supportedComponents, emptyList(), pqIdentity, leafComponents)
+
+    /**
+     * [createGroup] whose creator leaf lists [supportedCiphersuites] and carries the `0x8011` proof
+     * under [pqIdentity]. Epoch 0 still requires `{0x8009}`: `0x8011` becomes required at the
+     * founding Add once every invitee carries a valid proof (`account-identity-proof-v3.md`, "New
+     * group selection"), or later by an admin.
+     */
+    suspend fun createGroup(
+        signer: NostrSigner,
+        nostrGroupId: ByteArray,
+        relays: List<String>,
+        profile: GroupProfileV1?,
+        additionalAdmins: List<ByteArray>,
+        retention: MessageRetentionV1?,
+        encryptedMedia: EncryptedMediaPolicyV2?,
+        ciphersuite: MlsCiphersuite,
+        supportedComponents: List<Int>,
+        supportedCiphersuites: Collection<Int>,
+        pqIdentity: MlDsaKeyPair?,
+        leafComponents: (signatureKey: ByteArray) -> List<ComponentData>,
     ): MlsGroup {
         val identity = signer.pubKey.hexToByteArray()
-        val leaf = newLeafIdentity(signer, ciphersuite, supportedComponents, leafComponents)
+        val leaf = newLeafIdentity(signer, ciphersuite, supportedComponents, pqIdentity, leafComponents)
 
         val dictionary =
             MarmotGroupState.buildDictionary(

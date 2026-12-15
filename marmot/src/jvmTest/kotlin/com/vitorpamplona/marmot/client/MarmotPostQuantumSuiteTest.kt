@@ -21,6 +21,10 @@
 package com.vitorpamplona.marmot.client
 
 import com.vitorpamplona.marmot.appComponents.GroupProfileV1
+import com.vitorpamplona.marmot.appComponents.accountIdentityProof.AccountIdentityProofV2
+import com.vitorpamplona.marmot.appComponents.accountIdentityProof.AccountIdentityProofs
+import com.vitorpamplona.marmot.appComponents.accountIdentityProof.AccountPqIdentity
+import com.vitorpamplona.marmot.appComponents.accountIdentityProof.InMemoryAccountPqSeedStore
 import com.vitorpamplona.marmot.mip00KeyPackages.KeyPackageSlots
 import com.vitorpamplona.marmot.mip00KeyPackages.KeyPackageUtils
 import com.vitorpamplona.marmot.mip01Groups.MlsCiphersuite
@@ -31,6 +35,7 @@ import com.vitorpamplona.quartz.utils.TimeUtils
 import kotlinx.coroutines.runBlocking
 import kotlin.io.encoding.Base64
 import kotlin.test.Test
+import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
@@ -49,9 +54,14 @@ class MarmotPostQuantumSuiteTest {
 
     private class Member(
         suites: List<Int>,
+        pqIdentity: Boolean = false,
     ) {
         val signer = NostrSignerInternal(KeyPair())
-        val manager = MarmotManager(signer, SnapshotStateStore(), SnapshotMessageStore(), SnapshotBundleStore(), publisher = ACCEPTING_RELAY).also { it.supportedCiphersuites = suites }
+        val manager =
+            MarmotManager(signer, SnapshotStateStore(), SnapshotMessageStore(), SnapshotBundleStore(), publisher = ACCEPTING_RELAY).also {
+                it.supportedCiphersuites = suites
+                if (pqIdentity) it.pqIdentity = AccountPqIdentity(InMemoryAccountPqSeedStore(), signer.pubKey)
+            }
         val pubKey get() = signer.pubKey
 
         /** The primary KeyPackage, then every secondary one. */
@@ -187,6 +197,57 @@ class MarmotPostQuantumSuiteTest {
             val rotated = bob.manager.rotateConsumedKeyPackages(emptyList())
             assertEquals(listOf(bobs[1].dTag()), rotated.map { it.dTag() })
             assertEquals("0x0020", rotated.single().mlsCiphersuite())
+        }
+
+    /** The `0x8011` key a KeyPackage's leaf carries, verified under its own suite. */
+    private fun KeyPackageEvent.pqKey(): ByteArray? {
+        val keyPackage = decoded()
+        return AccountIdentityProofs.verifiedPqPubKey(keyPackage.leafNode, checkNotNull(AccountIdentityProofV2.ciphersuiteOf(keyPackage)))
+    }
+
+    @Test
+    fun everySuitesKeyPackageCarriesTheAccountsPostQuantumProof() =
+        runBlocking<Unit> {
+            val bob = Member(listOf(1, pq.id), pqIdentity = true)
+            val (primary, secondary) = bob.publish()
+            val key = checkNotNull(bob.manager.pqIdentity).keyPair().publicKey
+            // The secondary slot's 0x0020 KeyPackage binds its ML-DSA-44 leaf key under 0x0020.
+            assertContentEquals(key, primary.pqKey(), "the 0x0001 primary carries 0x8011")
+            assertContentEquals(key, secondary.pqKey(), "the 0x0020 secondary carries 0x8011")
+            // Neither counts as stale, so nothing is minted again.
+            assertTrue(bob.manager.replaceStaleKeyPackages(emptyList()).isEmpty())
+        }
+
+    @Test
+    fun aPostQuantumGroupOfPostQuantumIdentitiesRequiresTheV3Proof() =
+        runBlocking<Unit> {
+            val alice = Member(listOf(1, pq.id), pqIdentity = true)
+            val bob = Member(listOf(1, pq.id), pqIdentity = true)
+            val bobs = bob.publish()
+            alice.manager.createCurrentProfileGroup(nostrGroupId, listOf("wss://relay.invalid"), GroupProfileV1("pq", ""), ciphersuite = pq)
+            val selected = KeyPackageUtils.selectAllForInvite(bobs, bob.pubKey, TimeUtils.now(), alice.manager.inviteCompatibility(nostrGroupId))
+            assertEquals(listOf(bobs[1].id), selected.map { it.id })
+            val (_, welcomes) = alice.manager.addMembers(nostrGroupId, selected, emptyList())
+            assertIs<MarmotIngestResult.JoinedGroup>(bob.manager.ingest(welcomes.single().giftWrapEvent))
+
+            // "New group selection": every leaf carries a valid 0x8011 under 0x0020, so {0x8011}.
+            for (member in listOf(alice, bob)) {
+                val status = checkNotNull(member.manager.pqGroupStatus(nostrGroupId))
+                assertTrue(status.required.v3 && !status.required.v2, "the founded 0x0020 group requires {0x8011}")
+                assertEquals(2, status.members.size)
+                assertTrue(status.members.all { it.pqPubKeyHash != null }, "every leaf's 0x8011 verifies under 0x0020")
+                assertTrue(status.activationBlockers.isEmpty())
+            }
+
+            val hello =
+                alice.manager
+                    .buildTextMessage(nostrGroupId, "post-quantum, both ways")
+                    .outbound.signedEvent
+            assertIs<MarmotIngestResult.Message>(bob.manager.ingest(hello))
+            // A self-update keeps bob's 0x8011 (the policy checks his new leaf under 0x0020).
+            val update = bob.manager.selfUpdate(nostrGroupId, emptyList())
+            assertIs<MarmotIngestResult.Commit>(alice.manager.ingest(update.signedEvent))
+            assertEquals(alice.manager.groupEpoch(nostrGroupId), bob.manager.groupEpoch(nostrGroupId))
         }
 
     @Test
