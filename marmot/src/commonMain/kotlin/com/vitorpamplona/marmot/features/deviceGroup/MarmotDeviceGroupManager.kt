@@ -21,6 +21,7 @@
 package com.vitorpamplona.marmot.features.deviceGroup
 
 import com.vitorpamplona.crypto.curve25519.Ed25519
+import com.vitorpamplona.crypto.mldsa.MlDsa44
 import com.vitorpamplona.crypto.random.RandomInstance
 import com.vitorpamplona.marmot.OutboundGroupEvent
 import com.vitorpamplona.marmot.WelcomeDelivery
@@ -44,7 +45,9 @@ import com.vitorpamplona.marmot.appComponents.RejectedSlotV1
 import com.vitorpamplona.marmot.appComponents.RejectionReasonV1
 import com.vitorpamplona.marmot.appComponents.RosterOperationV1
 import com.vitorpamplona.marmot.appComponents.accountIdentityProof.AccountIdentityProofV2
+import com.vitorpamplona.marmot.appComponents.accountIdentityProof.AccountIdentityProofV3
 import com.vitorpamplona.marmot.appComponents.accountIdentityProof.AccountIdentityProofs
+import com.vitorpamplona.marmot.appComponents.accountIdentityProof.AccountPqSeedUnavailableException
 import com.vitorpamplona.marmot.client.MarmotManager
 import com.vitorpamplona.marmot.features.accountSync.AccountSyncState
 import com.vitorpamplona.marmot.features.accountSync.AccountSyncStore
@@ -316,6 +319,19 @@ class MarmotDeviceGroupManager internal constructor(
     /** The ciphersuite of a private KeyPackage this device issued, from its bundle. */
     private fun PrivateKeyPackages.Issued.ciphersuite(): Int = runCatching { KeyPackageBundleCodec.decode(bundle).keyPackage.cipherSuite }.getOrDefault(MlsCiphersuite.DEFAULT.id)
 
+    /**
+     * Whether this issued private KeyPackage's leaf carries [key] in its `0x8011` (always, without a
+     * post-quantum identity): one under an earlier key, before a seed transfer or a lost seed, is stale.
+     */
+    private fun PrivateKeyPackages.Issued.carriesKey(key: ByteArray?): Boolean {
+        if (key == null) return true
+        // This device's own bundle: the key is read, not verified again.
+        return runCatching {
+            val leaf = KeyPackageBundleCodec.decode(bundle).keyPackage.leafNode
+            AccountIdentityProofV3.pqPubKeyOf(AppDataDictionary.fromExtensions(leaf.extensions)?.get(AppComponentIds.ACCOUNT_IDENTITY_PROOF_V3))?.contentEquals(key) == true
+        }.getOrDefault(true)
+    }
+
     /** The ciphersuite of a private KeyPackage a sibling handed this device. */
     private fun PrivateKeyPackages.Held.ciphersuite(): Int = runCatching { KeyPackageUtils.decodeKeyPackage(keyPackage).cipherSuite }.getOrDefault(MlsCiphersuite.DEFAULT.id)
 
@@ -363,11 +379,67 @@ class MarmotDeviceGroupManager internal constructor(
      * device group it is in runs the same one (`features/device-group.md`, "Before answering").
      * A request that fails this is one to end as `cannot_link` before answering it.
      */
-    suspend fun canLink(ciphersuite: MlsCiphersuite): Boolean {
-        if (ciphersuite.engine == null || ciphersuite.id !in supportedCiphersuites()) return false
-        val nostrId = trust().trustedNostrGroupId ?: return true
-        return groupManager.getGroup(nostrId)?.cipherSuite?.id == ciphersuite.id
+    suspend fun canLink(ciphersuite: MlsCiphersuite): Boolean = linkRefusal(ciphersuite) == null
+
+    /** Why a sign-in cannot be linked here, before answering it (MDK `ciphersuite_refusal`, mdk#4237). */
+    enum class LinkRefusal {
+        /** The KeyPackage is not at the device group's ciphersuite, or lacks what the device group requires: `cannot_link`. */
+        CANNOT_LINK,
+
+        /**
+         * No device group yet, and this device founds one only at its post-quantum suite, which the
+         * sign-in's KeyPackage is not at: the other device needs an update first.
+         */
+        UPDATE_NEW_DEVICE,
+
+        /** The sign-in's KeyPackage is at a post-quantum suite this device does not run: update this device. */
+        UPDATE_THIS_DEVICE,
     }
+
+    /**
+     * The ciphersuite of the device group a first link founds: this device's strongest, so `0x0020`
+     * once post-quantum is on, with no classical fallback (MDK `device_group_founding_ciphersuite`).
+     */
+    fun foundingCiphersuite(): Int = MlsCiphersuite.preferenceOrder(supportedCiphersuites()).first()
+
+    /**
+     * Null when this device can link a KeyPackage of [ciphersuite] (and, given, [keyPackage]): with a
+     * device group, it is at that group's suite; without one, at [foundingCiphersuite]. A post-quantum
+     * device group also needs the linked leaf to carry `0x800d` and a valid `0x8011`
+     * (MDK `device_group_founding_profile`). Otherwise the refusal to show; the new device hears
+     * each as `cannot_link`.
+     */
+    suspend fun linkRefusal(
+        ciphersuite: MlsCiphersuite,
+        keyPackage: MlsKeyPackage? = null,
+    ): LinkRefusal? {
+        val supported = supportedCiphersuites()
+        val existing =
+            trust()
+                .trustedNostrGroupId
+                ?.let { groupManager.getGroup(it) }
+                ?.cipherSuite
+                ?.id
+        val linkSuite = if (existing != null) existing.takeIf { it in supported } else foundingCiphersuite()
+        if (linkSuite == null || ciphersuite.id != linkSuite || ciphersuite.engine == null) {
+            if (existing != null) return LinkRefusal.CANNOT_LINK
+            return when {
+                ciphersuite.id !in supported && ciphersuite.isPostQuantum -> LinkRefusal.UPDATE_THIS_DEVICE
+                MlsCiphersuite.fromId(foundingCiphersuite())?.isPostQuantum == true -> LinkRefusal.UPDATE_NEW_DEVICE
+                else -> LinkRefusal.CANNOT_LINK
+            }
+        }
+        if (keyPackage != null && ciphersuite.isPostQuantum && manager?.pqIdentity != null && !carriesPqDeviceGroupProfile(keyPackage, ciphersuite)) return LinkRefusal.CANNOT_LINK
+        return null
+    }
+
+    /** A post-quantum device group's linked KeyPackage advertises `0x800d` and carries a valid `0x8011`. */
+    private fun carriesPqDeviceGroupProfile(
+        keyPackage: MlsKeyPackage,
+        ciphersuite: MlsCiphersuite,
+    ): Boolean =
+        AccountDevicesV1.COMPONENT_ID in AccountDevicesV1.advertised(keyPackage.leafNode.extensions) &&
+            AccountIdentityProofs.carriesValidV3(keyPackage.leafNode, ciphersuite)
 
     /**
      * [confirmTarget] for a link whose confirmed KeyPackage is of [ciphersuite]. A device group's
@@ -466,6 +538,11 @@ class MarmotDeviceGroupManager internal constructor(
             )
         val update = DeviceRosterUpdateV1(listOf(RosterOperationV1.SetDevice(entry))).encode()
         val isFounding = group.epoch == 0L
+        val groupSuite = MlsCiphersuite.fromId(group.cipherSuite.id)
+        // A post-quantum device group requires 0x800d and {0x8011} of every leaf (mdk#4237), so it
+        // takes only a KeyPackage that carries both. A manager with no account key (a bare test
+        // harness) founds without the requirement, so it does not ask it either.
+        if (groupSuite?.isPostQuantum == true && manager?.pqIdentity != null) check(carriesPqDeviceGroupProfile(keyPackage, groupSuite)) { "A post-quantum device group adds only a KeyPackage with 0x800d and a valid 0x8011" }
         val requireAccountDevices = isFounding && AccountDevicesV1.COMPONENT_ID in AccountDevicesV1.advertised(keyPackage.leafNode.extensions)
         val requirePqIdentity = isFounding && foundingRequiresPqIdentity(group, keyPackage)
         val staged =
@@ -500,8 +577,9 @@ class MarmotDeviceGroupManager internal constructor(
         keyPackage: MlsKeyPackage,
     ): Boolean {
         val m = manager ?: return false
-        if (m.pqIdentity == null || m.newGroupPqSelection != MarmotManager.NewGroupPqSelection.REQUIRE_PQ_WHEN_ALL_CARRY) return false
         val suite = MlsCiphersuite.fromId(group.cipherSuite.id) ?: return false
+        // A post-quantum device group requires {0x8011} by name, whatever the chat selection (mdk#4237).
+        if (m.pqIdentity == null || (!suite.isPostQuantum && m.newGroupPqSelection != MarmotManager.NewGroupPqSelection.REQUIRE_PQ_WHEN_ALL_CARRY)) return false
         if (group.members().any { !AccountIdentityProofs.carriesValidV3(it.second, suite) }) return false
         val keyPackageSuite = AccountIdentityProofV2.ciphersuiteOf(keyPackage) ?: return false
         return AccountIdentityProofs.carriesValidV3(keyPackage.leafNode, keyPackageSuite)
@@ -551,7 +629,7 @@ class MarmotDeviceGroupManager internal constructor(
                 platform = platform,
                 linkedAt = now,
                 tagSignatureKey = tagKey.toHexKey(),
-                historyKey = HistoryKeys.publicKeyHex(f.tagSeed),
+                historyKey = HistoryKeys.publicKeyHex(f.tagSeed, checkNotNull(f.leaf.ciphersuite.engine)),
             )
         val roster = DeviceRosterV1(f.leafTagKey.toHexKey(), listOf(ownEntry), ownRejectionsForRoster())
         val nostrId = RandomInstance.bytes(32)
@@ -695,7 +773,7 @@ class MarmotDeviceGroupManager internal constructor(
             check(entry.tagSignatureKey == null || entry.tagSignatureKey == tagPublic) { "The roster binds this device to another key" }
             val leaf = checkNotNull(view.leafNode(view.myLeafIndex))
             val tag = DeviceTagV1.produce(roster.leafTagKey.hexToByteArray(), ownSlot.hexToByteArray(), leaf.signatureKey, seed, suite = group.cipherSuite)
-            val updated = withOwnFields(entry, seed).copy(tagSignatureKey = tagPublic)
+            val updated = withOwnFields(entry, seed, group.cipherSuite).copy(tagSignatureKey = tagPublic)
             val update = if (updated != entry) DeviceRosterUpdateV1(listOf(RosterOperationV1.SetDevice(updated))).encode() else null
             val staged =
                 groupManager.stageOwn(nostrId) { clone ->
@@ -787,12 +865,14 @@ class MarmotDeviceGroupManager internal constructor(
     private suspend fun withOwnFields(
         entry: DeviceEntryV1,
         seed: ByteArray? = null,
+        /** The device group's ciphersuite, whose KEM the history key is under (`account-sync.md`). */
+        suite: MlsCipherSuite = tagSuite(),
     ): DeviceEntryV1 {
         val tagSeed = seed ?: trust().tagSigningSeed?.hexToByteArray()
         return entry.copy(
             client = client,
             platform = platform,
-            historyKey = tagSeed?.let { HistoryKeys.publicKeyHex(it) } ?: entry.historyKey,
+            historyKey = tagSeed?.let { HistoryKeys.publicKeyHex(it, suite) } ?: entry.historyKey,
         )
     }
 
@@ -1400,6 +1480,10 @@ class MarmotDeviceGroupManager internal constructor(
                     onHistoryDelivery(sender, event, now)
                 }
 
+                AccountPqSeedTransfer.KIND -> {
+                    onAccountPqSeed(sender, event, roster, now)
+                }
+
                 else -> {}
             }
         }
@@ -1450,7 +1534,8 @@ class MarmotDeviceGroupManager internal constructor(
         val m = checkNotNull(manager)
         val kps = keyPackages()
         // The cap is per (sibling, ciphersuite) ("Private KeyPackages").
-        val room = MAX_PRIVATE_PER_SIBLING - kps.issued.count { it.toSlot == toSlot && now < it.notAfter && it.ciphersuite() == ciphersuite.id }
+        val ownKey = ownPqKeyOrNull()
+        val room = MAX_PRIVATE_PER_SIBLING - kps.issued.count { it.toSlot == toSlot && now < it.notAfter && it.ciphersuite() == ciphersuite.id && it.carriesKey(ownKey) }
         val n = minOf(count, room)
         if (n <= 0) return emptyList()
         val issued = ArrayList<PrivateKeyPackages.Issued>()
@@ -1506,18 +1591,22 @@ class MarmotDeviceGroupManager internal constructor(
      */
     suspend fun topUpSiblings(now: Long): List<OutboundGroupEvent> {
         if (!ownLeafTagged()) return emptyList()
+        // Waiting for the linker's seed: issue nothing under a key about to change (MDK mdk#4174).
+        if (accountPqSeedHoldUntil(now) != null) return emptyList()
         val roster = roster() ?: return emptyList()
         val made = madeSlots()
         val out = ArrayList<OutboundGroupEvent>()
         val listed = leafCiphersuites()
         val supported = supportedCiphersuites()
+        val ownKey = ownPqKeyOrNull()
         for (device in roster.devices) {
             if (device.slot == ownSlot || device.slot !in made) continue
             // Stock per (sibling, ciphersuite): 0x0001 always, every other suite both leaves list.
             val suites = supported.filter { it == MlsCiphersuite.DEFAULT.id || it in listed[device.slot].orEmpty() }
             for (suiteId in suites) {
                 val suite = MlsCiphersuite.fromId(suiteId) ?: continue
-                val stock = keyPackages().issued.count { it.toSlot == device.slot && now < it.halfway && it.ciphersuite() == suiteId }
+                // One issued under a key this device no longer holds counts toward no stock: the sibling gets fresh ones.
+                val stock = keyPackages().issued.count { it.toSlot == device.slot && now < it.halfway && it.ciphersuite() == suiteId && it.carriesKey(ownKey) }
                 if (stock >= STOCK_LOW) continue
                 val packages = issue(device.slot, STOCK_TARGET - stock, now, suite)
                 if (packages.isNotEmpty()) out.addAll(handOff(device.slot, packages, now))
@@ -1533,6 +1622,8 @@ class MarmotDeviceGroupManager internal constructor(
     ) {
         val request = PrivateKeyPackageRequest.parse(event.content) ?: return
         if (request.to != ownSlot || request.from != sender) return
+        // Waiting for the linker's seed: not answered, so the sibling's next request is.
+        if (accountPqSeedHoldUntil(now) != null) return
         val kps = keyPackages()
         if (event.id in kps.answeredRequests) return
         keyPackageStore.save(kps.copy(answeredRequests = (kps.answeredRequests + event.id).takeLast(MAX_ANSWERED)))
@@ -2359,7 +2450,9 @@ class MarmotDeviceGroupManager internal constructor(
         now: Long,
     ): List<OutboundGroupEvent>? {
         val entry = roster.device(owed.slot)
-        val historyKey = entry?.historyKey?.takeIf { it.length == 64 }?.hexToByteArray()
+        // A key of another KEM than the device group's is no history key here: no history for it.
+        val suite = tagSuite()
+        val historyKey = entry?.historyKey?.takeIf { HistoryKeys.fits(it, suite) }?.hexToByteArray()
         val group = groupManager.getGroup(owed.chat)
         val chat = group?.groupId?.toHexKey()
         if (entry == null || !entry.bringHistory || historyKey == null || chat == null || !HistoryBundles.isChat(chat)) {
@@ -2368,12 +2461,12 @@ class MarmotDeviceGroupManager internal constructor(
         }
         val events = historyOf(owed.chat, now)
         Log.d(TAG) { "history of ${owed.chat.take(8)} for ${owed.slot.take(8)}: ${events.size} event(s)" }
-        val inline = HistoryBundles.split(chat, events)
+        val inline = HistoryBundles.split(chat, events, HistoryBundles.inlineMaxPlaintext(suite))
         val uploader = historyBlobUploader
         if (inline.size <= MAX_HISTORY_BUNDLES || uploader == null) {
             return inline.takeLast(MAX_HISTORY_BUNDLES).mapNotNull { plaintext ->
                 val (key, ciphertext) = HistoryBundles.encrypt(plaintext.encodeToByteArray())
-                val sealed = HistoryDelivery.seal(historyKey, ownSlot, owed.slot, chat, key, HistoryDelivery.hash(ciphertext))
+                val sealed = HistoryDelivery.seal(historyKey, ownSlot, owed.slot, chat, key, HistoryDelivery.hash(ciphertext), suite)
                 val content = HistoryDelivery(ownSlot, owed.slot, chat, sealed, ciphertext, null).content()
                 if (content.encodeToByteArray().size > HistoryDelivery.MAX_CONTENT_BYTES) null else deviceGroupEvent(HistoryDelivery.KIND, content, now)
             }
@@ -2394,7 +2487,7 @@ class MarmotDeviceGroupManager internal constructor(
                     ?.take(HistoryDelivery.MAX_SERVERS)
             // `Sending`: a bundle whose upload fails leaves the history owed, to be sent again.
             if (servers.isNullOrEmpty()) return null
-            val sealed = HistoryDelivery.seal(historyKey, ownSlot, owed.slot, chat, key, hash)
+            val sealed = HistoryDelivery.seal(historyKey, ownSlot, owed.slot, chat, key, hash, suite)
             out.add(deviceGroupEvent(HistoryDelivery.KIND, HistoryDelivery(ownSlot, owed.slot, chat, sealed, null, servers).content(), now))
         }
         return out
@@ -2452,7 +2545,8 @@ class MarmotDeviceGroupManager internal constructor(
         val delivery = HistoryDelivery.parse(event.content) ?: return
         if (delivery.to != ownSlot || delivery.from != sender) return
         val seed = trust().tagSigningSeed?.hexToByteArray() ?: return
-        val (key, hash) = HistoryDelivery.open(HistoryKeys.keyPair(seed).privateKey, delivery.from, delivery.to, delivery.chat, delivery.sealed) ?: return
+        val suite = tagSuite()
+        val (key, hash) = HistoryDelivery.open(HistoryKeys.keyPair(seed, suite).privateKey, delivery.from, delivery.to, delivery.chat, delivery.sealed, suite) ?: return
         if (keptDeliveries.any { it.content == event.content }) return
         if (keptDeliveries.size >= MAX_KEPT_DELIVERIES) keptDeliveries.removeAt(0)
         keptDeliveries.add(KeptDelivery(delivery, event.content, key, hash, now, delivery.bundle))
@@ -2665,6 +2759,289 @@ class MarmotDeviceGroupManager internal constructor(
         }
 
     // =================================================================================================
+    // The account's post-quantum seed (kind 478, `account-identity-proof-v3.md` "Account seed transfer")
+    // =================================================================================================
+
+    /**
+     * A seed this device sent and its recipient has not taken up: when to repeat it, the wait after,
+     * and the key the recipient's leaf proved when it went out. A leaf that later proves another key
+     * (the recipient lost its seed) starts over: due at once, the wait back at an hour.
+     */
+    private class SeedRepeat(
+        var due: Long,
+        var after: Long,
+        val leafKey: ByteArray?,
+    )
+
+    /** Repeats by (device group, recipient slot). Memory only, as MDK's: a restart sends again at once. */
+    private val seedRepeats = HashMap<Pair<HexKey, HexKey>, SeedRepeat>()
+
+    /** One kind 478 to publish in the device group, to [slot]. Tell [accountPqSeedSent] once a relay took it. */
+    class AccountPqSeedSend(
+        val slot: HexKey,
+        val event: OutboundGroupEvent,
+    )
+
+    /** Why a kind 478 was not taken, the reason codes MDK logs as `DeviceGroupRefused`. Never the content. */
+    enum class SeedRefusal(
+        val code: String,
+    ) {
+        MALFORMED("malformed_account_pq_seed"),
+        TAGGED("account_pq_seed_tags"),
+        CLASSICAL_DEVICE_GROUP("classical_device_group"),
+        FOUNDER_TAKES_NO_SEED("founder_takes_no_seed"),
+        UNKNOWN_SIBLING("unknown_sibling"),
+        SENDER_NOT_LINKER("sender_not_tagged"),
+        KEY_MISMATCH("account_pq_seed_key_mismatch"),
+        STORE_UNAVAILABLE("account_pq_seed_store_unavailable"),
+    }
+
+    /** The last kind 478 this device refused, for diagnostics and tests; null before any. */
+    @Volatile
+    var lastSeedRefusal: SeedRefusal? = null
+        private set
+
+    /** Whether the trusted device group runs a post-quantum ciphersuite, the only one a seed travels in. */
+    fun isPostQuantumDeviceGroup(): Boolean = deviceGroup()?.cipherSuite?.isPostQuantum == true
+
+    /** The verified `0x8011` key of each tagged leaf of the device group, by slot (null for a leaf without one). */
+    private fun deviceGroupLeafPqKeys(): Map<HexKey, ByteArray?> {
+        val group = deviceGroup() ?: return emptyMap()
+        val view = group.view()
+        val roster = DeviceRosterRules.rosterOf(view.extensions) ?: return emptyMap()
+        val suite = MlsCiphersuite.fromId(group.cipherSuite.id) ?: return emptyMap()
+        val out = HashMap<HexKey, ByteArray?>()
+        for (i in 0 until view.leafCount) {
+            val leaf = view.leafNode(i) ?: continue
+            if (view.memberIdentityHex(i) != signer.pubKey) continue
+            val slot = (DeviceTagV1.read(leaf, roster, tagSuite()) as? DeviceTagV1.Claim.Device)?.slot ?: continue
+            if (slot !in out) out[slot] = AccountIdentityProofs.verifiedPqPubKey(leaf, suite)
+        }
+        return out
+    }
+
+    /** The key this device signs `0x8011` proofs with, or null without a post-quantum identity or while its store cannot answer. */
+    private suspend fun ownPqKeyOrNull(): ByteArray? =
+        try {
+            manager?.pqKeyPairOrNull()?.publicKey
+        } catch (e: AccountPqSeedUnavailableException) {
+            null
+        }
+
+    /**
+     * MDK's `holds_account_key`: this device's own leaf carries [ownKey], and its linker, while it has
+     * a leaf with a key, carries the same one. Only such a device passes its key on: one still
+     * waiting for its own linker's seed would hand down a key it is about to give up.
+     */
+    private fun holdsAccountKey(
+        leaves: Map<HexKey, ByteArray?>,
+        ownKey: ByteArray,
+        roster: DeviceRosterV1,
+    ): Boolean {
+        fun carries(slot: HexKey) = leaves[slot]?.contentEquals(ownKey) == true
+        val linker = roster.device(ownSlot)?.linkedBy
+        return carries(ownSlot) && (linker == null || leaves[linker] == null || carries(linker))
+    }
+
+    /**
+     * The kind 478s due now (MDK `try_account_pq_seed_upkeep`): to every `active` device this one
+     * linked whose device-group leaf carries a `0x8011` for another key, while the device group is
+     * post-quantum, this device's leaf is tagged, it [holdsAccountKey] and its stored seed derives
+     * the key it signs with. Each goes out at once, then again an hour later, four times longer each
+     * time up to a day, until the recipient's leaf carries this device's key. Run it before the
+     * chat adds of a maintenance pass. Never logs the seed.
+     */
+    suspend fun accountPqSeedSendsDue(now: Long): List<AccountPqSeedSend> =
+        lock.withLock {
+            val m = manager ?: return@withLock emptyList()
+            val t = trust()
+            val nostrId = t.trustedNostrGroupId?.takeIf { !t.unlinked }
+            val group = nostrId?.let { groupManager.getGroup(it) }
+            if (nostrId == null || group == null || !group.isLocalMember()) {
+                seedRepeats.clear()
+                return@withLock emptyList()
+            }
+            if (!ownLeafTagged()) return@withLock emptyList()
+            if (!group.cipherSuite.isPostQuantum) {
+                seedRepeats.clear()
+                return@withLock emptyList()
+            }
+            val ownKey =
+                ownPqKeyOrNull() ?: run {
+                    seedRepeats.clear()
+                    return@withLock emptyList()
+                }
+            val roster = DeviceRosterRules.rosterOf(group.view().extensions) ?: return@withLock emptyList()
+            val leaves = deviceGroupLeafPqKeys()
+            if (!holdsAccountKey(leaves, ownKey, roster)) return@withLock emptyList()
+            val recipients =
+                roster.devices
+                    .filter { d ->
+                        val key = leaves[d.slot]
+                        d.slot != ownSlot && d.linkedBy == ownSlot && d.status == DeviceStatusV1.ACTIVE && key != null && !key.contentEquals(ownKey)
+                    }.map { it.slot }
+                    .toSet()
+            seedRepeats.keys.retainAll { (g, slot) -> g == nostrId && slot in recipients }
+            val due =
+                recipients
+                    .filter { slot ->
+                        val repeat = seedRepeats[nostrId to slot]
+                        repeat == null || now >= repeat.due || !leaves[slot].contentEquals(repeat.leafKey)
+                    }.sorted()
+            if (due.isEmpty()) return@withLock emptyList()
+            val seed =
+                try {
+                    m.pqIdentity?.seedForTransfer()
+                } catch (e: AccountPqSeedUnavailableException) {
+                    null
+                } ?: return@withLock emptyList()
+            try {
+                // The store and the signing key agree except after a switch that did not finish:
+                // send nothing until the next open finishes it.
+                if (!MlDsa44.keyPairFromSeed(seed).publicKey.contentEquals(ownKey)) return@withLock emptyList()
+                due.map { slot ->
+                    val transfer = AccountPqSeedTransfer(slot, seed.copyOf())
+                    val event =
+                        try {
+                            deviceGroupEvent(AccountPqSeedTransfer.KIND, transfer.content(), now)
+                        } finally {
+                            transfer.wipe()
+                        }
+                    AccountPqSeedSend(slot, event)
+                }
+            } finally {
+                seed.fill(0)
+            }
+        }
+
+    /** A relay accepted the kind 478 to [slot] sent at [sentAt]: the next one waits (1 h, then x4 up to 24 h). */
+    suspend fun accountPqSeedSent(
+        slot: HexKey,
+        sentAt: Long,
+    ) {
+        lock.withLock {
+            val nostrId = trust().trustedNostrGroupId ?: return@withLock
+            val leafKey = deviceGroupLeafPqKeys()[slot]
+            val repeat =
+                seedRepeats[nostrId to slot]?.takeIf { it.leafKey.contentEquals(leafKey) }
+                    ?: SeedRepeat(sentAt, SEED_REPEAT_SECS, leafKey).also { seedRepeats[nostrId to slot] = it }
+            repeat.due = sentAt + repeat.after
+            repeat.after = minOf(repeat.after * 4, SEED_MAX_REPEAT_SECS)
+        }
+    }
+
+    /** The slots whose kind 478 repeat is pending, with when each is due (for diagnostics). */
+    suspend fun accountPqSeedRepeats(): Map<HexKey, Long> =
+        lock.withLock {
+            val nostrId = trust().trustedNostrGroupId ?: return@withLock emptyMap()
+            seedRepeats.filterKeys { it.first == nostrId }.map { (k, v) -> k.second to v.due }.toMap()
+        }
+
+    private fun refuseSeed(reason: SeedRefusal) {
+        lastSeedRefusal = reason
+        Log.d(TAG) { "kind 478 refused: ${reason.code}" }
+    }
+
+    /**
+     * A kind 478 from [sender] (its leaf's slot in the epoch it was sent in). Taken only when it is
+     * addressed here, the device group is post-quantum, this device has a linker, the sender is that
+     * linker, and the seed derives the `0x8011` key the linker's leaf carries now. Then the seed is
+     * stored first ([AccountPqIdentity.replaceSeed]), and every proof, KeyPackage and leaf under the
+     * old key is stale: [MarmotManager] replaces them, state-driven, so a crash in between finishes
+     * on the next start. Anything else is dropped with its reason code; the linker repeats.
+     */
+    private suspend fun onAccountPqSeed(
+        sender: HexKey,
+        event: Event,
+        roster: DeviceRosterV1,
+        now: Long,
+    ) {
+        if (event.tags.isNotEmpty()) return refuseSeed(SeedRefusal.TAGGED)
+        val transfer = AccountPqSeedTransfer.parse(event.content) ?: return refuseSeed(SeedRefusal.MALFORMED)
+        try {
+            if (transfer.to != ownSlot) return
+            if (!isPostQuantumDeviceGroup()) return refuseSeed(SeedRefusal.CLASSICAL_DEVICE_GROUP)
+            val linker = roster.device(ownSlot)?.linkedBy ?: return refuseSeed(SeedRefusal.FOUNDER_TAKES_NO_SEED)
+            if (linker == ownSlot || roster.device(linker) == null) return refuseSeed(SeedRefusal.UNKNOWN_SIBLING)
+            if (sender != linker) return refuseSeed(SeedRefusal.SENDER_NOT_LINKER)
+            val key = MlDsa44.keyPairFromSeed(transfer.seed).publicKey
+            if (deviceGroupLeafPqKeys()[linker]?.contentEquals(key) != true) return refuseSeed(SeedRefusal.KEY_MISMATCH)
+            val m = manager ?: return
+            val identity = m.pqIdentity ?: return
+            val ownKey = ownPqKeyOrNull() ?: return refuseSeed(SeedRefusal.STORE_UNAVAILABLE)
+            if (ownKey.contentEquals(key)) return
+            try {
+                identity.replaceSeed(transfer.seed)
+            } catch (e: AccountPqSeedUnavailableException) {
+                return refuseSeed(SeedRefusal.STORE_UNAVAILABLE)
+            }
+            Log.i(TAG) { "took the account's post-quantum key from the linking device ${linker.take(8)}" }
+            m.onAccountPqKeyAdopted(now)
+        } finally {
+            transfer.wipe()
+        }
+    }
+
+    /**
+     * MDK's `account_pq_seed_hold_until`: while this newly linked device's linker carries another
+     * `0x8011` key than this device's, up to [SEED_HOLD_SECS] after its `linked_at`, it issues no
+     * private KeyPackage, so its linker cannot add it to chats under a key that pinning peers would
+     * see change. Null when no hold applies.
+     */
+    suspend fun accountPqSeedHoldUntil(now: Long): Long? {
+        val roster = roster() ?: return null
+        val entry = roster.device(ownSlot) ?: return null
+        val linker = entry.linkedBy ?: return null
+        val until = entry.linkedAt + SEED_HOLD_SECS
+        if (now >= until || !isPostQuantumDeviceGroup()) return null
+        val ownKey = ownPqKeyOrNull() ?: return null
+        val linkerKey = deviceGroupLeafPqKeys()[linker] ?: return null
+        return if (linkerKey.contentEquals(ownKey)) null else until
+    }
+
+    /** Where this device's post-quantum key stands among its linked devices, for a screen or `amy`. */
+    class AccountPqSeedStatus(
+        /** The trusted device group runs a post-quantum ciphersuite. */
+        val postQuantum: Boolean,
+        /** This device's roster entry names a linker (null: it founded the device group, or none is trusted). */
+        val linker: HexKey?,
+        /** The linker still has a leaf in the device group. */
+        val linkerPresent: Boolean,
+        /** This device's key equals its linker's leaf key (it took the account's key). */
+        val sharedByLinker: Boolean,
+        /** [holdsAccountKey]: this device passes its key to the devices it links. */
+        val holdsAccountKey: Boolean,
+        /** Until when this device holds back private KeyPackages waiting for its linker's seed. */
+        val holdUntil: Long?,
+        /** The SHA-256 of each tagged leaf's verified `0x8011` key, by slot (null for none). */
+        val leafKeyHashes: Map<HexKey, HexKey?>,
+        /** The slots with a kind 478 repeat pending. */
+        val pendingSends: List<HexKey>,
+    )
+
+    /** [AccountPqSeedStatus] now; null without a trusted device group this device is in. */
+    suspend fun accountPqSeedStatus(now: Long): AccountPqSeedStatus? {
+        val t = trust()
+        val nostrId = t.trustedNostrGroupId?.takeIf { !t.unlinked } ?: return null
+        val group = groupManager.getGroup(nostrId)?.takeIf { it.isLocalMember() } ?: return null
+        val roster = DeviceRosterRules.rosterOf(group.view().extensions) ?: return null
+        val leaves = deviceGroupLeafPqKeys()
+        val ownKey = ownPqKeyOrNull()
+        val linker = roster.device(ownSlot)?.linkedBy
+        val linkerKey = linker?.let { leaves[it] }
+        return AccountPqSeedStatus(
+            postQuantum = group.cipherSuite.isPostQuantum,
+            linker = linker,
+            linkerPresent = linker != null && roster.device(linker) != null && linker in leaves,
+            sharedByLinker = ownKey != null && linkerKey != null && linkerKey.contentEquals(ownKey),
+            holdsAccountKey = ownKey != null && group.cipherSuite.isPostQuantum && holdsAccountKey(leaves, ownKey, roster),
+            holdUntil = accountPqSeedHoldUntil(now),
+            leafKeyHashes = leaves.mapValues { (_, k) -> k?.let { AccountIdentityProofV3.pqPubKeyHash(it).toHexKey() } },
+            pendingSends = accountPqSeedRepeats().keys.sorted(),
+        )
+    }
+
+    // =================================================================================================
 
     private fun withTag(
         leafExtensions: List<Extension>,
@@ -2728,5 +3105,14 @@ class MarmotDeviceGroupManager internal constructor(
 
         /** How far ahead a removed device's clock may run, for the removed-slot sign-in cutoff. */
         const val DIRECTORY_SKEW_SECS = 600L
+
+        /** A kind 478 is sent again this long after the first send (MDK `REPEAT_SECS`). */
+        const val SEED_REPEAT_SECS = 3600L
+
+        /** The longest wait between kind 478 repeats (MDK `MAX_REPEAT_SECS`). */
+        const val SEED_MAX_REPEAT_SECS = 24 * 3600L
+
+        /** How long after `linked_at` a linked device waits for its linker's seed (MDK `SEED_HOLD_SECS`). */
+        const val SEED_HOLD_SECS = 3600L
     }
 }

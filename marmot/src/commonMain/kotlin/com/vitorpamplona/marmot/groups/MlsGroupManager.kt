@@ -1878,6 +1878,15 @@ class MarmotAlreadyMemberException(
 ) : IllegalStateException("Already a member of group $nostrGroupId; the Welcome was not applied")
 
 /**
+ * A ReInit was committed in [nostrGroupId], so it takes no more messages or Commits (RFC 9420
+ * section 11.2). marmot-kmp does not follow a ReInit into the successor group yet: the chat is
+ * read-only on this device until its members start a new one.
+ */
+class MarmotGroupReInitializedException(
+    val nostrGroupId: HexKey,
+) : IllegalStateException("Group $nostrGroupId was reinitialized; it takes no more messages")
+
+/**
  * The exporter secret alone: a former epoch's messages open through mls-kmp's own receiver data, so
  * the manager keeps nothing else of the epoch. The TLS layout is unchanged, with empty secrets.
  */

@@ -453,3 +453,61 @@ data class LinkChatInventory(
             }
     }
 }
+
+/**
+ * Kind 478, the account's post-quantum seed transfer (`app-components/account-identity-proof-v3.md`,
+ * "Account seed transfer", marmot#556): `{"v":1,"to":…,"seed":…}`, [to] the recipient's roster slot and
+ * [seed] the account's 32-byte FIPS 204 `ML-DSA.KeyGen` seed `ξ`, both 64 lowercase hex characters.
+ * Sent only in a post-quantum device group, by the device that linked the recipient, with no tags.
+ *
+ * [content] writes MDK's bytes exactly (`marmot-app` `account_pq_seed::encode`); [parse] takes only
+ * an object whose members are exactly `v` (the integer 1), `to` and `seed`, in any order, each once.
+ * The seed is the account's signing secret: [toString] never shows it, and the caller fills
+ * [seed] with zeros once it is done with it ([wipe]).
+ */
+class AccountPqSeedTransfer(
+    val to: HexKey,
+    val seed: ByteArray,
+) {
+    init {
+        require(isSlotHex(to)) { "to is a slot" }
+        require(seed.size == SEED_SIZE) { "a post-quantum seed is $SEED_SIZE bytes" }
+    }
+
+    fun content(): String = """{"v":1,"to":"$to","seed":"${seed.toHexKey()}"}"""
+
+    /** Fills [seed] with zeros. */
+    fun wipe() = seed.fill(0)
+
+    override fun toString(): String = "AccountPqSeedTransfer(to=${to.take(8)}…, seed=<redacted>)"
+
+    companion object {
+        const val KIND = MarmotDeviceGroupKinds.ACCOUNT_PQ_SEED
+        const val SEED_SIZE = 32
+
+        /** Far above the 143 bytes of the one valid shape; anything longer is not one. */
+        const val MAX_CONTENT_BYTES = 1024
+
+        private val MEMBERS = setOf("v", "to", "seed")
+
+        /** The transfer, or null unless [content] is exactly one (MDK's `decode`). */
+        fun parse(content: String): AccountPqSeedTransfer? =
+            try {
+                require(content.encodeToByteArray().size <= MAX_CONTENT_BYTES)
+                val obj = MarmotJson.parseObject(content)
+                require(obj.duplicateKeys.isEmpty() && obj.keys == MEMBERS)
+                val v = obj.element("v") as JsonPrimitive
+                // An unsigned integer 1: not "1", 1.0, 1e0 or 01.
+                require(!v.isString && v.content == "1")
+
+                fun hex(name: String): String {
+                    val p = obj.element(name) as JsonPrimitive
+                    require(p.isString && isSlotHex(p.content))
+                    return p.content
+                }
+                AccountPqSeedTransfer(hex("to"), hex("seed").hexToByteArray())
+            } catch (e: Exception) {
+                null
+            }
+    }
+}

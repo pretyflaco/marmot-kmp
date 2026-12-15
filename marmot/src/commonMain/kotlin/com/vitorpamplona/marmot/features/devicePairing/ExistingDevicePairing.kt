@@ -363,6 +363,24 @@ class ExistingDevicePairing(
         return PairingMessage.Cancel(sessionId, CancelReason.MISMATCHED_CODE)
     }
 
+    /**
+     * This device cannot link the request's KeyPackage (its ciphersuite is not the device group's,
+     * or not one this device runs: mdk#4237): ends the session and returns the `cannot_link` Cancel
+     * to send, answered or not, so the new device can tell its user which device to update.
+     */
+    fun refuse(sessionId: HexKey): PairingMessage.Cancel? {
+        val tracked = sessions[sessionId] ?: return null
+        when (tracked.state) {
+            State.Requested, is State.Answered, is State.Comparing -> {}
+
+            else -> {
+                return null
+            }
+        }
+        tracked.moveTo(State.Ended(PairingEndReason.Cancelled(CancelReason.CANNOT_LINK)))
+        return PairingMessage.Cancel(sessionId, CancelReason.CANNOT_LINK)
+    }
+
     /** The user dismisses the request: a Cancel to send if this device had answered. */
     fun cancel(sessionId: HexKey): PairingMessage.Cancel? {
         val tracked = sessions[sessionId] ?: return null

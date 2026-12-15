@@ -287,9 +287,11 @@ class MarmotPqIdentityTest {
             val before = bob.pins.pinFor(alice.pubKey)
             assertNotNull(before, "bob pins alice's key at the join")
 
-            // Alice's seed is lost: a fresh one is generated and her leaf refreshed at once.
+            // Alice's seed is lost: a fresh one is generated and her leaf refreshed within MDK's
+            // self-update jitter (here none, so at once).
             aliceSeeds.delete(alice.pubKey)
             alice.manager.pqIdentity = AccountPqIdentity(aliceSeeds, alice.pubKey)
+            alice.manager.pqKeyChangeRefreshWindowSecs = 0
             assertEquals(listOf(groupA), alice.manager.refreshStaleLeaves())
             val commit = assertNotNull(alice.lastCommit())
             assertIs<MarmotIngestResult.Commit>(bob.manager.ingest(commit))

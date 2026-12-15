@@ -191,6 +191,19 @@ class PairingSessionTest {
     }
 
     @Test
+    fun aRefusalBeforeTheAnswerTellsTheNewDeviceItCannotLink() {
+        val newDevice = NewDevicePairing.start(account, kpEvent, kpRef, t0)
+        val existing = ExistingDevicePairing(account, phoneSlot)
+        existing.receive(newDevice.requestMessage, t0, t0)
+        val cancel = assertIs<PairingMessage.Cancel>(existing.refuse(newDevice.sessionId))
+        assertEquals(CancelReason.CANNOT_LINK, cancel.reason)
+        assertNull(existing.refuse(newDevice.sessionId), "once")
+        val ended = assertIs<NewDevicePairing.Event.Ended>(newDevice.receive(cancel, t0))
+        assertEquals(PairingEndReason.Cancelled(CancelReason.CANNOT_LINK), ended.reason)
+        assertNull(existing.refuse("ee".repeat(32)))
+    }
+
+    @Test
     fun aCancelEndsTheSessionOnBothSidesAndALinkBeforeItsWelcome() {
         val p = comparing()
         val cancel = p.newDevice.cancel()!!

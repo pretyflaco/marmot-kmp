@@ -58,4 +58,29 @@ peer key pinning. Interop target: MDK master `c008da24` (`wn 0.24.0-dev`). MDK v
 
 - New-group selection default: the spec rule (current, `NewGroupPqSelection.DEFAULT`), MDK's
   `{0x8009}`, or `{0x8009, 0x8011}`.
-- Kind 478 seed transfer between an account's devices.
+- Kind 478 seed transfer: built, see below.
+
+## Kind 478: the account's seed between its devices
+
+`MarmotDeviceGroupManager` ("The account's post-quantum seed"), as MDK's `holds_account_key`:
+
+- Content `{"v":1,"to":<slot>,"seed":<64 hex>}`, no tags, decoded exactly (`AccountPqSeedTransfer`).
+  Sent only in a `0x0020` device group, by the linker, to each ACTIVE device it linked whose leaf
+  proves another key, and only while this device's own leaf proves the key the store holds.
+- Repeats: at once, then 1 h, x4 each time, capped at 24 h; memory only. A recipient leaf that
+  proves another key than when the seed went out starts over. `accountPqSeedSent` only after a
+  relay took the event.
+- Receiver: the store first (`replaceSeed`), then `MarmotManager.onAccountPqKeyAdopted`, which
+  makes KeyPackages and leaves stale. Leaves refresh after MDK's 0-15 min jitter
+  (`pqKeyChangeRefreshWindowSecs`). Refusals: `SeedRefusal`. A seed for another slot is ignored.
+- Hold: a new device whose linker proves another key issues no private KeyPackages (no 460, no
+  answer to a 459) until it adopted or `linked_at + 1 h`.
+- MDK #4237: with `0x0020` on and no device group, the device group is founded at `0x0020`;
+  `linkRefusal` gives `CANNOT_LINK` / `UPDATE_NEW_DEVICE` / `UPDATE_THIS_DEVICE`, and
+  `ExistingDevicePairing.refuse` tells the new device `cannot_link` before any answer.
+- ReInit: refused in a device group (`MarmotGroupPolicy`); a chat that took one is frozen
+  (`MarmotGroupReInitializedException`, `MarmotManager.isReInitialized`).
+
+Differences from MDK: the `0x0020` history key (X-Wing) is derived from the tag seed with its own
+label (`HistoryKeys.keyPair(seed, suite)`); MDK stores a random one. Not built: the `other_pq_key`
+sign-in flag (MDK #4241).

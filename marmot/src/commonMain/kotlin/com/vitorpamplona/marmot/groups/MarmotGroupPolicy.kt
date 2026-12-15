@@ -107,6 +107,11 @@ object MarmotGroupPolicy : MlsGroupPolicy {
         proposals: List<PendingProposal>,
         committerLeafIndex: Int,
     ) {
+        // `protocol-core/reinit.md`: a device group never reinitializes; it upgrades by reset and a
+        // fresh link (`features/device-group.md`). A ReInit there is refused as authorization_failed.
+        if (proposals.any { it.proposal is Proposal.ReInit } && DeviceRosterRules.rosterOf(group.extensions) != null) {
+            throw IllegalStateException("authorization_failed: a device group never takes a ReInit")
+        }
         AccountDevicesV1.validateProposals(group, proposals)
         rejectAdminSelfRemoves(group, proposals)
         enforceAuthorizedProposalSet(group, proposals, committerLeafIndex)

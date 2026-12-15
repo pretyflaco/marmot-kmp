@@ -80,6 +80,7 @@ import com.vitorpamplona.marmot.foundation.appEvents.MarmotSystemRowDiff
 import com.vitorpamplona.marmot.groups.MarmotCapabilities
 import com.vitorpamplona.marmot.groups.MarmotEpochMovedException
 import com.vitorpamplona.marmot.groups.MarmotGroupPolicy
+import com.vitorpamplona.marmot.groups.MarmotGroupReInitializedException
 import com.vitorpamplona.marmot.groups.MarmotMessageStore
 import com.vitorpamplona.marmot.groups.MlsGroupManager
 import com.vitorpamplona.marmot.groups.MlsGroupStateStore
@@ -2142,6 +2143,7 @@ class MarmotManager(
         what: String,
         ignoringGate: LocalOutboundGate? = null,
     ) {
+        if (isReInitialized(nostrGroupId)) throw MarmotGroupReInitializedException(nostrGroupId)
         when (val state = lifecycle(nostrGroupId)) {
             GroupLifecycleState.DISBANDED -> {
                 throw IllegalStateException("Group $nostrGroupId is disbanded; cannot $what")
@@ -4480,6 +4482,43 @@ class MarmotManager(
 
     /** Group → when this client replaces its stale leaf there, Unix seconds. */
     private val staleLeafDeadlines = mutableMapOf<HexKey, Long>()
+
+    /** Group → when this client replaces its leaf there that carries an earlier `0x8011` key. */
+    private val pqKeyChangeDeadlines = mutableMapOf<HexKey, Long>()
+
+    /**
+     * The window of the random delay before a leaf whose `0x8011` carries another key than the
+     * current one is refreshed (the account's key was taken from the linking device, or the seed was
+     * lost): MDK's self-update contention jitter, up to 15 minutes. Memory only, like the deadline it
+     * draws. A front end that runs one process per command (`amy`) sets 0, since its next run draws a
+     * fresh delay anyway.
+     */
+    @Volatile
+    var pqKeyChangeRefreshWindowSecs: Long = PQ_KEY_CHANGE_REFRESH_WINDOW_SECS
+
+    private val accountPqKeyAdoptedAtFlow = MutableStateFlow(0L)
+
+    /**
+     * When this device last took the account's post-quantum key from the device that linked it (kind
+     * 478), Unix seconds; 0 for never in this run. The KeyPackages and leaves under the old key are
+     * stale from then on ([replaceStaleKeyPackages], [refreshStaleLeaves]); an app collects this to
+     * run both now rather than at its next timer. They are state-driven, so a restart finishes them.
+     */
+    val accountPqKeyAdoptedAt: StateFlow<Long> = accountPqKeyAdoptedAtFlow.asStateFlow()
+
+    /** The device group took a kind 478 seed: everything under the old key is stale now. */
+    internal fun onAccountPqKeyAdopted(now: Long) {
+        accountPqKeyAdoptedAtFlow.value = now
+    }
+
+    /**
+     * Whether a ReInit was committed in [nostrGroupId] (RFC 9420 section 11.2): the group is frozen,
+     * nothing more is sent or committed in it, and marmot-kmp does not follow a ReInit into its
+     * successor yet, so the chat is read-only. [MarmotGroupReInitializedException] is what a send
+     * there throws.
+     */
+    fun isReInitialized(nostrGroupId: HexKey): Boolean = groupManager.getGroup(nostrGroupId)?.reInitPending != null
+
     private val staleLeafLock = Mutex()
 
     /**
@@ -4512,14 +4551,18 @@ class MarmotManager(
         }
         staleLeafLock.withLock {
             for (groupId in groupManager.activeGroupIds()) {
-                if (groupManager.ownLeafMissingComponents(groupId).isEmpty() && !ownLeafPqStale(groupId)) {
+                // A reinitialized group takes no Commit (RFC 9420 section 11.2): nothing to refresh there.
+                if (isReInitialized(groupId) || (groupManager.ownLeafMissingComponents(groupId).isEmpty() && !ownLeafPqStale(groupId))) {
                     staleLeafDeadlines.remove(groupId)
+                    pqKeyChangeDeadlines.remove(groupId)
                     continue
                 }
-                // A leaf carrying a lost or replaced key is refreshed at once: peers already pinned it.
+                // A leaf carrying a lost or replaced key (a seed taken from the linking device, kind 478)
+                // goes after a short random delay, MDK's self-update jitter, so the devices of a group do
+                // not all commit at once; a leaf that only lacks a component waits its longer window.
                 val deadline =
                     if (ownLeafPqKeyChanged(groupId)) {
-                        now
+                        pqKeyChangeDeadlines.getOrPut(groupId) { now + random.nextLong(0, pqKeyChangeRefreshWindowSecs.coerceAtLeast(0) + 1) }
                     } else {
                         staleLeafDeadlines.getOrPut(groupId) { now + random.nextLong(0, LEAF_REFRESH_WINDOW_SECS + 1) }
                     }
@@ -4532,7 +4575,10 @@ class MarmotManager(
             try {
                 val proof = if (ownLeafPqStale(groupId)) ownLeafProofV3IfStale(groupId) else null
                 commitAndPublish(groupId, groupRelays(groupId)) { groupManager.stageLeafRefresh(groupId, proof) }
-                staleLeafLock.withLock { staleLeafDeadlines.remove(groupId) }
+                staleLeafLock.withLock {
+                    staleLeafDeadlines.remove(groupId)
+                    pqKeyChangeDeadlines.remove(groupId)
+                }
                 refreshed.add(groupId)
             } catch (e: Exception) {
                 currentCoroutineContext().ensureActive()
@@ -4717,6 +4763,9 @@ class MarmotManager(
          * `app-components/README.md` asks for "at least several hours".
          */
         const val LEAF_REFRESH_WINDOW_SECS: Long = 12L * 60 * 60
+
+        /** [pqKeyChangeRefreshWindowSecs]'s default: MDK's `POST_JOIN_CONTENTION_JITTER_MAX_MS`, 15 minutes. */
+        const val PQ_KEY_CHANGE_REFRESH_WINDOW_SECS: Long = 15L * 60
 
         /** Verified `0x8011` results kept, so a group scan does not verify a leaf's proofs again. */
         private const val VERIFIED_PQ_CACHE_SIZE = 4096

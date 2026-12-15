@@ -142,8 +142,10 @@ class AccountPqIdentity(
     fun loadedPublicKey(): ByteArray? = cached?.publicKey
 
     /**
-     * Replaces the seed with [seed] (a 32-byte `ξ` another device of the account sent). The old seed
-     * is restored when the new one does not read back. Returns the new keypair.
+     * Replaces the seed with [seed] (a 32-byte `ξ` another device of the account sent, kind 478). The
+     * old seed is restored when the new one does not read back. Returns the new keypair. A store that
+     * already holds [seed] is not written to (MDK `AccountHome::replace_pq_identity_seed`). Throws
+     * [AccountPqSeedUnavailableException] when the store cannot answer: nothing changes then.
      */
     suspend fun replaceSeed(seed: ByteArray): MlDsaKeyPair =
         mutex.withLock {
@@ -154,7 +156,36 @@ class AccountPqIdentity(
                 } catch (e: Exception) {
                     fail("The post-quantum key store could not be read", e)
                 }
-            MlDsa44.keyPairFromSeed(writeVerified(seed, previous)).also { activate(it, generatedNow = false) }
+            try {
+                if (previous != null && previous.contentEquals(seed)) {
+                    val current = cached
+                    if (current != null && current.publicKey.contentEquals(MlDsa44.keyPairFromSeed(seed).publicKey)) return@withLock current
+                    return@withLock MlDsa44.keyPairFromSeed(seed).also { activate(it, generatedNow = false) }
+                }
+                MlDsa44.keyPairFromSeed(writeVerified(seed, previous)).also { activate(it, generatedNow = false) }
+            } finally {
+                previous?.fill(0)
+            }
+        }
+
+    /**
+     * A copy of the stored seed, for sending it to a device this one linked (kind 478): the caller
+     * fills it with zeros once encoded. Null when the store confirms it holds none; throws
+     * [AccountPqSeedUnavailableException] when it cannot answer. Never logged, never cached.
+     */
+    suspend fun seedForTransfer(): ByteArray? =
+        mutex.withLock {
+            val loaded =
+                try {
+                    store.load(account)
+                } catch (e: Exception) {
+                    fail("The post-quantum key store could not be read", e)
+                }
+            if (loaded != null && loaded.size != MlDsa44.SEED_SIZE) {
+                loaded.fill(0)
+                fail("The stored post-quantum seed is not ${MlDsa44.SEED_SIZE} bytes")
+            }
+            loaded
         }
 
     /** Deletes the seed (the account is being removed from this device). */
