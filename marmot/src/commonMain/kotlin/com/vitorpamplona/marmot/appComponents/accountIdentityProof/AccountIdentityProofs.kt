@@ -130,7 +130,10 @@ object AccountIdentityProofs {
         }
         if (v2 != null && AppComponentIds.ACCOUNT_IDENTITY_PROOF_V2 !in advertised) return fail("the leaf does not advertise 0x8009")
         if (v2 == null && v3 == null) return fail("the leaf carries no account identity proof (0x8009 or 0x8011)")
-        if (AppComponentIds.ACCOUNT_IDENTITY_PROOF_V2 in advertised && v2 == null && leaf.leafNodeSource == LeafNodeSource.KEY_PACKAGE) {
+        // A tree leaf whose source is a KeyPackage need not be one (a ReInit creator's first leaf), so
+        // shared validation does not infer it from the source, as MDK no longer does (mdk#4295); an
+        // actual KeyPackage meets [keyPackageProblem] instead.
+        if (scope == Scope.LOCAL && AppComponentIds.ACCOUNT_IDENTITY_PROOF_V2 in advertised && v2 == null && leaf.leafNodeSource == LeafNodeSource.KEY_PACKAGE) {
             return fail("the KeyPackage advertises 0x8009 without carrying it")
         }
         if (v2 != null) {
@@ -146,6 +149,25 @@ object AccountIdentityProofs {
         if (required.v3 && v3 == null) return fail("the leaf lacks the required 0x8011 account identity proof")
         if (required.v2 && v2 == null) return fail("the leaf lacks the required 0x8009 account identity proof")
         return LeafVerdict(null, carried, pqPubKey)
+    }
+
+    /**
+     * Why [leaf], the leaf of an actual KeyPackage, may not be added or invited: [verdict] under
+     * [required], plus `account-identity-proof-v2.md`, "Negotiation and presence" (marmot#564,
+     * mdk#4295): every current-profile KeyPackage advertises `0x8009` and carries a valid v2 proof,
+     * even for a group that requires only `0x8011`. Null when it may.
+     */
+    fun keyPackageProblem(
+        leaf: LeafNode,
+        ciphersuite: MlsCiphersuite,
+        required: ProofSet,
+        scope: Scope = Scope.SHARED,
+    ): String? {
+        val dictionary = AppDataDictionary.fromExtensions(leaf.extensions)
+        val advertised = dictionary?.let { ComponentsList.supportedOrRequired(it) }.orEmpty()
+        if (AppComponentIds.ACCOUNT_IDENTITY_PROOF_V2 !in advertised) return "the KeyPackage does not advertise the v2 account proof 0x8009"
+        if (dictionary?.get(AppComponentIds.ACCOUNT_IDENTITY_PROOF_V2) == null) return "the KeyPackage carries no v2 account proof 0x8009"
+        return verdict(leaf, ciphersuite, required.copy(v2 = true), scope).problem
     }
 
     /** [verdict]'s problem alone. */

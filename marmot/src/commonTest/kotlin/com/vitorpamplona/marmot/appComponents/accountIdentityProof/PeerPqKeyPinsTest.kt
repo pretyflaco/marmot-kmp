@@ -34,6 +34,7 @@ class PeerPqKeyPinsTest {
     private val group = "9".repeat(64)
     private val k1 = "1".repeat(64)
     private val k2 = "2".repeat(64)
+    private val k3 = "3".repeat(64)
 
     @Test
     fun firstContactPinsAndAConflictAlertsUntilConfirmed() =
@@ -82,6 +83,87 @@ class PeerPqKeyPinsTest {
             assertEquals(k1, pins.pinFor(bob)!!.pqPubKeyHash)
             pins.forgetGroup(group)
             assertTrue(pins.alertsFor(group).isEmpty())
+        }
+
+    @Test
+    fun firstContactPinsEveryKeyOneSelectionShows() =
+        runTest {
+            val store = InMemoryPeerPqKeyPinStore()
+            val pins = PeerPqKeyPins(store, me).also { it.restore() }
+            // Two devices of bob that have not shared the account's key yet: both are pinned.
+            assertTrue(pins.checkKeyPackages(bob, listOf(k1, k2)).isEmpty())
+            assertEquals(setOf(k1, k2), pins.pinFor(bob)!!.pqPubKeyHashes)
+            assertTrue(pins.checkKeyPackages(bob, listOf(k2)).isEmpty())
+            assertTrue(pins.checkKeyPackages(bob, listOf(k1)).isEmpty())
+            // A key outside the set still alerts and refuses.
+            assertEquals(k3, pins.checkKeyPackages(bob, listOf(k1, k3)).single().observedHash)
+            assertEquals(1, pins.alerts.value.size)
+            // A later selection that admits every key it shows clears the account's KeyPackage alerts.
+            assertTrue(pins.checkKeyPackages(bob, listOf(k1, k2)).isEmpty())
+            assertTrue(pins.alerts.value.isEmpty())
+
+            // The whole set survives a restart.
+            val again = PeerPqKeyPins(store, me).also { it.restore() }
+            assertEquals(setOf(k1, k2), again.pinFor(bob)!!.pqPubKeyHashes)
+            assertNull(again.checkKeyPackage(bob, k1))
+            assertNull(again.checkKeyPackage(bob, k2))
+        }
+
+    @Test
+    fun confirmingAddsTheKeyToTheSet() =
+        runTest {
+            val pins = PeerPqKeyPins(null, me)
+            assertNull(pins.checkKeyPackage(bob, k1))
+            assertNotNull(pins.checkKeyPackage(bob, k2))
+            pins.confirm(bob, k2)
+            assertEquals(setOf(k1, k2), pins.pinFor(bob)!!.pqPubKeyHashes)
+            assertNull(pins.checkKeyPackage(bob, k1), "the first key stays pinned")
+            assertNull(pins.checkKeyPackage(bob, k2))
+            // Confirming no key clears the set.
+            pins.confirm(bob, null)
+            assertNull(pins.pinFor(bob))
+        }
+
+    @Test
+    fun aLeafMovingBetweenPinnedKeysRaisesNothingAndTheOldKeyGoes() =
+        runTest {
+            val pins = PeerPqKeyPins(null, me)
+            // One scan shows two devices of bob with their own keys: both are pinned.
+            val first =
+                pins.scanGroup(
+                    group,
+                    listOf(PeerPqKeyPins.LeafObservation(1, bob, k1), PeerPqKeyPins.LeafObservation(2, bob, k2)),
+                    PeerPqKeyPins.AlertSource.COMMIT,
+                )
+            assertTrue(first.isEmpty())
+            assertEquals(setOf(k1, k2), pins.pinFor(bob)!!.pqPubKeyHashes)
+            // The second device takes the account's key (kind 478): no alert, and k2 leaves the set.
+            val moved =
+                pins.scanGroup(
+                    group,
+                    listOf(PeerPqKeyPins.LeafObservation(1, bob, k1), PeerPqKeyPins.LeafObservation(2, bob, k1)),
+                    PeerPqKeyPins.AlertSource.COMMIT,
+                )
+            assertTrue(moved.isEmpty())
+            assertEquals(setOf(k1), pins.pinFor(bob)!!.pqPubKeyHashes)
+            assertNotNull(pins.checkKeyPackage(bob, k2), "the key the device left is not pinned any more")
+            // A key outside the set in a leaf still alerts.
+            val swapped =
+                pins.scanGroup(group, listOf(PeerPqKeyPins.LeafObservation(1, bob, k3), PeerPqKeyPins.LeafObservation(2, bob, k1)), PeerPqKeyPins.AlertSource.COMMIT)
+            assertEquals(k3, swapped.single().observedHash)
+        }
+
+    @Test
+    fun aSupersededKeyStaysWhileAnotherLeafCarriesIt() =
+        runTest {
+            val pins = PeerPqKeyPins(null, me)
+            val other = "7".repeat(64)
+            pins.scanGroup(group, listOf(PeerPqKeyPins.LeafObservation(1, bob, k1), PeerPqKeyPins.LeafObservation(2, bob, k2)), PeerPqKeyPins.AlertSource.COMMIT)
+            pins.scanGroup(other, listOf(PeerPqKeyPins.LeafObservation(4, bob, k2)), PeerPqKeyPins.AlertSource.COMMIT)
+            pins.scanGroup(group, listOf(PeerPqKeyPins.LeafObservation(1, bob, k1), PeerPqKeyPins.LeafObservation(2, bob, k1)), PeerPqKeyPins.AlertSource.COMMIT)
+            assertEquals(setOf(k1, k2), pins.pinFor(bob)!!.pqPubKeyHashes, "another group's leaf still shows k2")
+            pins.scanGroup(other, listOf(PeerPqKeyPins.LeafObservation(4, bob, k1)), PeerPqKeyPins.AlertSource.COMMIT)
+            assertEquals(setOf(k1), pins.pinFor(bob)!!.pqPubKeyHashes)
         }
 
     @Test

@@ -219,7 +219,7 @@ object MarmotGroupPolicy : MlsGroupPolicy {
                 is Proposal.Add -> {
                     val keyPackage = proposal.keyPackage
                     val ciphersuite = AccountIdentityProofV2.ciphersuiteOf(keyPackage) ?: throw IllegalStateException("An added KeyPackage uses an unknown ciphersuite")
-                    AccountIdentityProofs.leafProblem(keyPackage.leafNode, ciphersuite, required)?.let { throw IllegalStateException("Add proposal: $it") }
+                    AccountIdentityProofs.keyPackageProblem(keyPackage.leafNode, ciphersuite, required)?.let { throw IllegalStateException("Add proposal: $it") }
                 }
 
                 is Proposal.Update -> {

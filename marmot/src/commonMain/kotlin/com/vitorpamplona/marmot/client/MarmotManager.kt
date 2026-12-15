@@ -1245,10 +1245,13 @@ class MarmotManager(
                     throw IllegalArgumentException("KeyPackage rejected: ${it.reason}")
                 }
                 // `account-identity-proof-v3.md`, local scope: every proof a KeyPackage this device
-                // invites carries must verify, a 0x8011 included.
-                if (AppDataDictionary.fromExtensions(kp.leafNode.extensions)?.contains(AppComponentIds.ACCOUNT_IDENTITY_PROOF_V3) == true) {
-                    val suite = AccountIdentityProofV2.ciphersuiteOf(kp) ?: throw IllegalArgumentException("KeyPackage rejected: unknown ciphersuite")
-                    AccountIdentityProofs.leafProblem(kp.leafNode, suite, AccountIdentityProofs.ProofSet.NONE, AccountIdentityProofs.Scope.LOCAL)?.let {
+                // invites carries must verify, a 0x8011 included; and a current-profile KeyPackage
+                // carries the v2 proof 0x8009 whatever the group requires (marmot#564).
+                val suite = AccountIdentityProofV2.ciphersuiteOf(kp) ?: throw IllegalArgumentException("KeyPackage rejected: unknown ciphersuite")
+                val dictionary = AppDataDictionary.fromExtensions(kp.leafNode.extensions)
+                val currentProfile = dictionary?.let { ComponentsList.supportedOrRequired(it) }.orEmpty().let { AppComponentIds.ACCOUNT_IDENTITY_PROOF_V2 in it || AppComponentIds.ACCOUNT_IDENTITY_PROOF_V3 in it }
+                if (currentProfile) {
+                    AccountIdentityProofs.keyPackageProblem(kp.leafNode, suite, AccountIdentityProofs.ProofSet.NONE, AccountIdentityProofs.Scope.LOCAL)?.let {
                         throw IllegalArgumentException("KeyPackage rejected: $it")
                     }
                 }
@@ -1257,13 +1260,14 @@ class MarmotManager(
 
         // Post-quantum key pins: a KeyPackage whose key differs from the pin, or that dropped
         // 0x8011 while pinned, is refused until the user confirms the new key.
+        // One selection per account: first contact pins every key its devices show (marmot#562).
         peerPqKeyPins?.let { pins ->
-            val conflicts =
-                decoded.mapNotNull { kp ->
-                    val account = (kp.leafNode.credential as Credential.Basic).identity.toHexKey()
+            val byAccount =
+                decoded.groupBy({ kp -> (kp.leafNode.credential as Credential.Basic).identity.toHexKey() }) { kp ->
                     val suite = AccountIdentityProofV2.ciphersuiteOf(kp) ?: throw IllegalArgumentException("KeyPackage rejected: unknown ciphersuite")
-                    pins.checkKeyPackage(account, verifiedPqHash(kp.leafNode, suite))
+                    verifiedPqHash(kp.leafNode, suite)
                 }
+            val conflicts = byAccount.flatMap { (account, hashes) -> pins.checkKeyPackages(account, hashes) }
             if (conflicts.isNotEmpty()) throw PeerPqKeyUnconfirmedException(conflicts)
         }
 
@@ -4228,7 +4232,7 @@ class MarmotManager(
         /** Open alerts about this account in this group. */
         val alerts: List<PeerPqKeyPins.Alert>,
     ) {
-        val matchesPin: Boolean get() = pin == null || pin.pqPubKeyHash == pqPubKeyHash
+        val matchesPin: Boolean get() = pin == null || pqPubKeyHash in pin
     }
 
     /** A group's post-quantum standing. */
@@ -4466,8 +4470,8 @@ class MarmotManager(
     }
 
     /**
-     * The user confirmed that [account]'s post-quantum key is now [observedHash] (null clears its
-     * pin): its alerts go, and every held Welcome is tried again.
+     * The user confirmed [observedHash] as one of [account]'s post-quantum keys (null clears its
+     * pins): it joins the account's pinned set, its alerts go, and every held Welcome is tried again.
      */
     suspend fun confirmPeerPqKey(
         account: HexKey,

@@ -60,21 +60,26 @@ class PeerPqKeyUnconfirmedException(
 
 /**
  * Trust on first use for peers' post-quantum account keys (`account-identity-proof-v3.md`,
- * "Post-quantum key pinning"), as MDK's `peer_pq_keys` does it.
+ * "Post-quantum key pinning"), as MDK's `peer_pq_keys` does it (marmot#562, mdk#4306).
  *
- * A pin maps a peer account to SHA-256 of the `pq_pubkey` its first verified `0x8011` carried,
- * whether this device saw it in a KeyPackage it invited or in a group leaf. Afterwards:
+ * An account's devices share one key only once the seed reaches them over a post-quantum device
+ * group (kind 478); until then each shows its own, and nothing a peer sees tells a sibling's key
+ * from a substituted one. So a pin maps a peer account to a SET of SHA-256 hashes of `pq_pubkey`s:
+ * every key its verified `0x8011`s carried in this device's first observation of it (one
+ * KeyPackage selection, [checkKeyPackages], or one group's leaves, [scanGroup]). Afterwards:
  *
- * - a KeyPackage of that account with another key, or with none, is refused until the user confirms
- *   ([checkKeyPackage], source [AlertSource.KEY_PACKAGE]);
- * - a Welcome whose tree holds a leaf of that account with another key is held, not joined
- *   ([welcomeConflicts], source [AlertSource.WELCOME]);
+ * - a KeyPackage of that account with a key outside the set, or with none, is refused until the
+ *   user confirms ([checkKeyPackages], source [AlertSource.KEY_PACKAGE]);
+ * - a Welcome whose tree holds a leaf of that account with a key outside the set is held, not
+ *   joined ([welcomeConflicts], source [AlertSource.WELCOME]);
  * - a Commit that leaves such a leaf, or takes `0x8011` off a leaf that carried it, still applies
  *   (every member must agree on the epoch), and raises an alert ([scanGroup], source
  *   [AlertSource.COMMIT]).
  *
- * [confirm] re-pins an account to the key it now shows; [dismiss] drops an alert and keeps the pin.
- * The own account is never pinned. Alerts are capped at [MAX_ALERTS], oldest dropped first.
+ * A leaf that moves from one pinned key to another (a device taking its account's key) raises
+ * nothing; the key it left is superseded and leaves the set once no scanned leaf carries it.
+ * [confirm] adds the key an account now shows to its set; [dismiss] drops an alert and keeps the
+ * set. The own account is never pinned. Alerts are capped at [MAX_ALERTS], oldest dropped first.
  */
 class PeerPqKeyPins(
     private val store: PeerPqKeyPinStore?,
@@ -82,11 +87,27 @@ class PeerPqKeyPins(
 ) {
     class Pin(
         val account: HexKey,
+        /** The key most recently pinned for the account; one of [pqPubKeyHashes]. */
         val pqPubKeyHash: HexKey,
         val pinnedAt: Long,
-        /** True when the user confirmed this key after a change, false for a first-use pin. */
+        /** True when the user confirmed [pqPubKeyHash] after a change, false for a first-use pin. */
         val confirmed: Boolean,
-    )
+        /** Every key pinned for the account: one per device seen at first contact, and each confirmed. */
+        val pqPubKeyHashes: Set<HexKey> = setOf(pqPubKeyHash),
+        /** Keys of [pqPubKeyHashes] a leaf moved off to another pinned key; dropped once no leaf carries them. */
+        val superseded: Set<HexKey> = emptySet(),
+    ) {
+        /** The 3.x constructor, from before an account pinned a set of keys. */
+        constructor(account: HexKey, pqPubKeyHash: HexKey, pinnedAt: Long, confirmed: Boolean) :
+            this(account, pqPubKeyHash, pinnedAt, confirmed, setOf(pqPubKeyHash), emptySet())
+
+        operator fun contains(hash: HexKey?): Boolean = hash != null && hash in pqPubKeyHashes
+
+        internal fun copy(
+            pqPubKeyHashes: Set<HexKey> = this.pqPubKeyHashes,
+            superseded: Set<HexKey> = this.superseded,
+        ) = Pin(account, pqPubKeyHash, pinnedAt, confirmed, pqPubKeyHashes, superseded)
+    }
 
     enum class AlertKind {
         /** The account presents a post-quantum key other than its pin: a possible key substitution. */
@@ -171,41 +192,52 @@ class PeerPqKeyPins(
 
     /**
      * Whether this device may invite [account]'s KeyPackage that shows [observedHash] (null: no
-     * verified `0x8011`). First contact pins the key and returns null; a match returns null; a
-     * conflict raises a [AlertSource.KEY_PACKAGE] alert and returns it, and the caller refuses.
+     * verified `0x8011`): [checkKeyPackages] of that one KeyPackage.
      */
     suspend fun checkKeyPackage(
         account: HexKey,
         observedHash: HexKey?,
         now: Long = TimeUtils.now(),
-    ): Alert? =
+    ): Alert? = checkKeyPackages(account, listOf(observedHash), now).firstOrNull()
+
+    /**
+     * Whether this device may invite [account]'s KeyPackages of one selection, which show
+     * [observedHashes] (null: no verified `0x8011`). First contact pins every key shown and returns
+     * nothing; a key of the set passes, and once every one passes the account's KeyPackage alerts
+     * go; each key outside the set (or a KeyPackage without one while pinned) raises a
+     * [AlertSource.KEY_PACKAGE] alert, returned, and the caller refuses.
+     */
+    suspend fun checkKeyPackages(
+        account: HexKey,
+        observedHashes: List<HexKey?>,
+        now: Long = TimeUtils.now(),
+    ): List<Alert> =
         mutex.withLock {
             requireAvailable()
-            if (account == ownAccount) return@withLock null
+            if (account == ownAccount) return@withLock emptyList()
             val pin = pinsFlow.value[account]
-            when {
-                pin == null && observedHash == null -> {
-                    null
-                }
-
-                pin == null -> {
-                    pinUnlocked(account, observedHash!!, now, confirmed = false)
+            if (pin == null) {
+                val shown = observedHashes.filterNotNull().distinct()
+                if (shown.isNotEmpty()) {
+                    pinAllUnlocked(account, shown, now)
                     persistUnlocked()
-                    null
                 }
-
-                pin.pqPubKeyHash == observedHash -> {
-                    null
-                }
-
-                else -> {
-                    val kind = if (observedHash == null) AlertKind.DOWNGRADE else AlertKind.KEY_CHANGED
-                    val alert = Alert(account, kind, AlertSource.KEY_PACKAGE, null, pin.pqPubKeyHash, observedHash, now)
-                    raiseUnlocked(alert)
-                    persistUnlocked()
-                    alert
-                }
+                return@withLock emptyList()
             }
+            val conflicts =
+                observedHashes.distinct().filterNot { it in pin }.map { observed ->
+                    val kind = if (observed == null) AlertKind.DOWNGRADE else AlertKind.KEY_CHANGED
+                    Alert(account, kind, AlertSource.KEY_PACKAGE, null, pin.pqPubKeyHash, observed, now)
+                }
+            if (conflicts.isEmpty()) {
+                val before = alertsFlow.value
+                alertsFlow.value = before.filterNot { it.account == account && it.source == AlertSource.KEY_PACKAGE }
+                if (alertsFlow.value.size != before.size) persistUnlocked()
+                return@withLock emptyList()
+            }
+            conflicts.forEach { raiseUnlocked(it) }
+            persistUnlocked()
+            conflicts
         }
 
     /** The leaves of a Welcome's tree whose key conflicts with a pin: non-empty means hold the Welcome. */
@@ -220,7 +252,7 @@ class PeerPqKeyPins(
             .mapNotNull { leaf ->
                 if (leaf.account == ownAccount) return@mapNotNull null
                 val pin = pins[leaf.account] ?: return@mapNotNull null
-                if (leaf.pqPubKeyHash == null || leaf.pqPubKeyHash == pin.pqPubKeyHash) return@mapNotNull null
+                if (leaf.pqPubKeyHash == null || leaf.pqPubKeyHash in pin) return@mapNotNull null
                 Alert(leaf.account, AlertKind.KEY_CHANGED, AlertSource.WELCOME, groupId, pin.pqPubKeyHash, leaf.pqPubKeyHash, now)
             }.distinctBy { it.key }
     }
@@ -251,22 +283,31 @@ class PeerPqKeyPins(
             val previous = this.leaves[groupId]
             val raised = ArrayList<Alert>()
             val next = HashMap<Int, LeafState>()
+            // First contact pins every key the account shows in this one observation.
+            leaves
+                .filter { it.account != ownAccount && it.pqPubKeyHash != null && pinsFlow.value[it.account] == null }
+                .groupBy { it.account }
+                .forEach { (account, shown) -> pinAllUnlocked(account, shown.mapNotNull { it.pqPubKeyHash }.distinct(), now) }
             for (leaf in leaves) {
                 val before = previous?.get(leaf.leafIndex)?.takeIf { it.account == leaf.account }
                 next[leaf.leafIndex] = LeafState(leaf.account, leaf.pqPubKeyHash, (before?.carried == true) || leaf.pqPubKeyHash != null)
                 if (leaf.account == ownAccount) continue
                 val pin = pinsFlow.value[leaf.account]
                 if (leaf.pqPubKeyHash != null) {
-                    if (pin == null) {
-                        pinUnlocked(leaf.account, leaf.pqPubKeyHash, now, confirmed = false)
-                    } else if (pin.pqPubKeyHash != leaf.pqPubKeyHash) {
+                    if (pin != null && leaf.pqPubKeyHash !in pin) {
                         raised += Alert(leaf.account, AlertKind.KEY_CHANGED, source, groupId, pin.pqPubKeyHash, leaf.pqPubKeyHash, now)
+                    } else if (pin != null && before?.pqPubKeyHash != null && before.pqPubKeyHash != leaf.pqPubKeyHash && before.pqPubKeyHash in pin) {
+                        // Moved between two pinned keys: the new one is the latest, and the old one goes
+                        // once no leaf carries it.
+                        val moved = Pin(leaf.account, leaf.pqPubKeyHash, pin.pinnedAt, pin.confirmed, pin.pqPubKeyHashes, pin.superseded - leaf.pqPubKeyHash + before.pqPubKeyHash)
+                        pinsFlow.value = pinsFlow.value + (leaf.account to moved)
                     }
                 } else if (raiseDowngrades && previous != null && before?.carried == true) {
                     raised += Alert(leaf.account, AlertKind.DOWNGRADE, source, groupId, pin?.pqPubKeyHash, null, now)
                 }
             }
             this.leaves = this.leaves + (groupId to next)
+            pruneSupersededUnlocked()
             val fresh = raised.filter { r -> alertsFlow.value.none { it.key == r.key } }
             fresh.forEach { raiseUnlocked(it) }
             persistUnlocked()
@@ -274,8 +315,9 @@ class PeerPqKeyPins(
         }
 
     /**
-     * The user confirmed that [account]'s key is now [observedHash] (null clears the pin). Its alerts
-     * for that key go away; leaves of the account elsewhere that show yet another key raise new ones.
+     * The user confirmed [observedHash] as one of [account]'s keys: it joins the account's set (null
+     * clears the set). Its alerts for that key go away; leaves of the account elsewhere that show a
+     * key still outside the set raise new ones.
      */
     suspend fun confirm(
         account: HexKey,
@@ -288,13 +330,27 @@ class PeerPqKeyPins(
         if (observedHash == null) {
             pinsFlow.value = pinsFlow.value - account
         } else {
-            pinUnlocked(account, observedHash, now, confirmed = true)
+            val pin = pinsFlow.value[account]
+            pinsFlow.value = pinsFlow.value +
+                (
+                    account to
+                        Pin(
+                            account,
+                            observedHash,
+                            now,
+                            confirmed = true,
+                            pqPubKeyHashes = pin?.pqPubKeyHashes.orEmpty() + observedHash,
+                            superseded = pin?.superseded.orEmpty() - observedHash,
+                        )
+                )
         }
         alertsFlow.value = alertsFlow.value.filterNot { it.account == account && (it.observedHash == observedHash || it.kind == AlertKind.DOWNGRADE) }
-        if (observedHash != null) {
+        val pin = pinsFlow.value[account]
+        if (pin != null) {
+            // Leaves of the account elsewhere that show a key still outside the set keep alerting.
             for ((groupId, byLeaf) in leaves) {
                 for (leaf in byLeaf.values) {
-                    if (leaf.account != account || leaf.pqPubKeyHash == null || leaf.pqPubKeyHash == observedHash) continue
+                    if (leaf.account != account || leaf.pqPubKeyHash == null || leaf.pqPubKeyHash in pin) continue
                     val alert = Alert(account, AlertKind.KEY_CHANGED, AlertSource.COMMIT, groupId, observedHash, leaf.pqPubKeyHash, now)
                     if (alertsFlow.value.none { it.key == alert.key }) raiseUnlocked(alert)
                 }
@@ -319,13 +375,23 @@ class PeerPqKeyPins(
             persistUnlocked()
         }
 
-    private fun pinUnlocked(
+    /** First contact: [hashes], every key the account showed in one observation, become its set. */
+    private fun pinAllUnlocked(
         account: HexKey,
-        hash: HexKey,
+        hashes: List<HexKey>,
         now: Long,
-        confirmed: Boolean,
     ) {
-        pinsFlow.value = pinsFlow.value + (account to Pin(account, hash, now, confirmed))
+        pinsFlow.value = pinsFlow.value + (account to Pin(account, hashes.last(), now, confirmed = false, pqPubKeyHashes = hashes.toSet()))
+    }
+
+    /** Drops each superseded key no scanned leaf carries any more; the latest key always stays. */
+    private fun pruneSupersededUnlocked() {
+        val carried = leaves.values.flatMap { byLeaf -> byLeaf.values.mapNotNull { it.pqPubKeyHash } }.toSet()
+        pinsFlow.value =
+            pinsFlow.value.mapValues { (_, pin) ->
+                val gone = pin.superseded.filter { it !in carried && it != pin.pqPubKeyHash }.toSet()
+                if (gone.isEmpty()) pin else pin.copy(pqPubKeyHashes = pin.pqPubKeyHashes - gone, superseded = pin.superseded - gone)
+            }
     }
 
     private fun raiseUnlocked(alert: Alert) {
@@ -357,6 +423,16 @@ class PeerPqKeyPins(
                     .append('\t')
                     .append(if (pin.confirmed) 1 else 0)
                     .append('\n')
+                // The rest of the set, on lines a release that pinned one key skips.
+                for (other in pin.pqPubKeyHashes - pin.pqPubKeyHash) {
+                    append("K\t")
+                        .append(pin.account)
+                        .append('\t')
+                        .append(other)
+                        .append('\t')
+                        .append(if (other in pin.superseded) 1 else 0)
+                        .append('\n')
+                }
             }
             for (a in alertsFlow.value) {
                 append("A\t")
@@ -398,6 +474,7 @@ class PeerPqKeyPins(
         val pins = HashMap<HexKey, Pin>()
         val alerts = ArrayList<Alert>()
         val leaves = HashMap<HexKey, HashMap<Int, LeafState>>()
+        val others = ArrayList<List<String>>()
 
         fun opt(s: String) = if (s == "-") null else s
         for (line in lines.drop(1)) {
@@ -407,10 +484,15 @@ class PeerPqKeyPins(
                     "P" -> pins[f[1]] = Pin(f[1], f[2], f[3].toLong(), f[4] == "1")
                     "A" -> alerts += Alert(f[1], AlertKind.valueOf(f[2]), AlertSource.valueOf(f[3]), opt(f[4]), opt(f[5]), opt(f[6]), f[7].toLong())
                     "L" -> leaves.getOrPut(f[1]) { HashMap() }[f[2].toInt()] = LeafState(f[3], opt(f[4]), f[5] == "1")
+                    "K" -> others += listOf(f[1], f[2], f[3])
                 }
             } catch (e: Exception) {
                 // A line this release does not understand is skipped.
             }
+        }
+        for ((account, hash, superseded) in others) {
+            val pin = pins[account] ?: continue
+            pins[account] = pin.copy(pqPubKeyHashes = pin.pqPubKeyHashes + hash, superseded = if (superseded == "1") pin.superseded + hash else pin.superseded)
         }
         pinsFlow.value = pins
         alertsFlow.value = alerts.takeLast(MAX_ALERTS)
