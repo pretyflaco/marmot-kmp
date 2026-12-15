@@ -110,6 +110,7 @@ class MarmotPushCoordinator(
         relayHint: String = "",
         ownerTsMillis: Long = TimeUtils.nowMillis(),
     ): Event? {
+        if (forbidsV1(nostrGroupId)) return null
         val entry =
             signOwnRecord(nostrGroupId, platform, deviceToken, serverPubKeyHex, relayHint, ownerTsMillis)
                 ?: return null
@@ -135,6 +136,7 @@ class MarmotPushCoordinator(
      * responder is a convenience path and the owners will re-announce.
      */
     suspend fun buildTokenList(nostrGroupId: HexKey): Event? {
+        if (forbidsV1(nostrGroupId)) return null
         val records = mutex.withLock { storeFor(nostrGroupId)?.active().orEmpty() }
         if (records.isEmpty()) return null
         return rumor(TokenListEvent.build(records.take(PushGossip.MAX_ENTRIES)))
@@ -155,6 +157,7 @@ class MarmotPushCoordinator(
         serverPubKeyHex: HexKey,
         ownerTsMillis: Long = TimeUtils.nowMillis(),
     ): Event? {
+        if (forbidsV1(nostrGroupId)) return null
         val groupIdHex = manager.mlsGroupIdHex(nostrGroupId) ?: return null
         val leafIndex = manager.leafIndexOf(nostrGroupId, manager.signer.pubKey) ?: return null
         val fingerprint = PushSignedRecord.fingerprintOf(platform, deviceToken)
@@ -201,6 +204,7 @@ class MarmotPushCoordinator(
         serverPubKeyHex: HexKey,
         padding: Int = 0,
     ): Event? {
+        if (forbidsV1(nostrGroupId)) return null
         val chunks =
             mutex
                 .withLock { storeFor(nostrGroupId)?.active().orEmpty() }
@@ -236,6 +240,9 @@ class MarmotPushCoordinator(
         innerEvent: Event,
     ): Boolean =
         try {
+            // `push-notifications.md`, "Coexistence": a group that requires 0x8011 uses push v2 only,
+            // and v1 gossip arriving there is advisory-invalid.
+            if (forbidsV1(nostrGroupId)) return false
             when (innerEvent.kind) {
                 TokenRequestEvent.KIND, TokenListEvent.KIND -> {
                     applyChange(nostrGroupId) { store, now, isMember ->
@@ -302,6 +309,12 @@ class MarmotPushCoordinator(
             if (changed.isNotEmpty()) persist(nostrGroupId, store)
             changed.isNotEmpty()
         }
+
+    /**
+     * Whether [nostrGroupId] requires `0x8011`, which forbids `marmot-push-v1` there
+     * (`account-identity-proof-v3.md`, "Push-notification readiness note").
+     */
+    fun forbidsV1(nostrGroupId: HexKey): Boolean = manager.groupState(nostrGroupId)?.requiresAccountIdentityProofV3 == true
 
     /**
      * Membership is read from the MLS tree, never from the carrying event's

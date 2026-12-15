@@ -32,8 +32,8 @@ import kotlin.test.assertTrue
 /**
  * The ML-DSA-44 half of `app-components/account-identity-proof-v3.md` (`0x8011`), "Test vectors",
  * Fixture 1: the fixture seed derives the fixture key, and deterministic pure FIPS 204 signing of
- * the fixture TBS under the proof's context gives the fixture signature. Amethyst does not yet
- * produce or require `0x8011`; this pins the primitive it will use to MDK's.
+ * the fixture TBS under the proof's context gives the fixture signature. This pins the primitive
+ * to MDK's; `AccountIdentityProofV3Fixture1Test` checks the whole component.
  */
 class AccountIdentityProofV3FixtureTest {
     private val context = "marmot.account-identity-proof.v3".encodeToByteArray()

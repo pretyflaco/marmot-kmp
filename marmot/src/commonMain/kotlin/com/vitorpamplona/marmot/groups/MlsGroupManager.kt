@@ -22,14 +22,17 @@ package com.vitorpamplona.marmot.groups
 
 import com.vitorpamplona.marmot.appComponents.AccountDevicesV1
 import com.vitorpamplona.marmot.appComponents.AdminPolicyV1
+import com.vitorpamplona.marmot.appComponents.AppComponentIds
 import com.vitorpamplona.marmot.appComponents.CurrentProfileGroupFactory
 import com.vitorpamplona.marmot.appComponents.GroupLifecycleV1
 import com.vitorpamplona.marmot.appComponents.MarmotProtocolProfile
+import com.vitorpamplona.marmot.appComponents.accountIdentityProof.AccountIdentityProofs
 import com.vitorpamplona.marmot.appComponents.agentTextStream.AgentTextStreamQuicPolicyV1
 import com.vitorpamplona.marmot.groups.MlsGroupManager.Companion.EPOCH_RETENTION_WINDOW
 import com.vitorpamplona.marmot.groups.currentAdminIdentities
 import com.vitorpamplona.marmot.groups.currentNostrGroupId
 import com.vitorpamplona.marmot.groups.isLocalAdmin
+import com.vitorpamplona.marmot.mip01Groups.MlsCiphersuite
 import com.vitorpamplona.mls.codec.TlsReader
 import com.vitorpamplona.mls.codec.TlsWriter
 import com.vitorpamplona.mls.components.AppDataDictionary
@@ -464,6 +467,11 @@ class MlsGroupManager(
          * (`features/ratchet-tree-reference.md`); null for an inline Welcome.
          */
         ratchetTree: ByteArray? = null,
+        /**
+         * A local check of the joined state before it is installed (the post-quantum key pins): it
+         * throws to refuse the join, which then leaves nothing behind.
+         */
+        admit: ((group: MlsGroup, nostrGroupId: HexKey) -> Unit)? = null,
     ): Pair<MlsGroup, HexKey> =
         mutex.withLock {
             val group = MlsGroup.processWelcome(welcomeBytes, bundle, MarmotGroupPolicy, ratchetTree)
@@ -488,6 +496,7 @@ class MlsGroupManager(
             // device was removed from is no live member state, so a re-invite
             // still joins.
             if (groups[derivedId]?.isLocalMember() == true) throw MarmotAlreadyMemberException(derivedId)
+            admit?.invoke(group, derivedId)
 
             putGroup(derivedId, group)
 
@@ -658,12 +667,21 @@ class MlsGroupManager(
         requireAccountDevices: Boolean,
         /** Leave the tree out of the Welcome, for joiners that take it by reference. */
         treeByReference: Boolean = false,
+        /**
+         * Make the founded group require `{0x8011}` in place of `{0x8009}` ("New group selection"):
+         * only when the creator's leaf and every invitee carry a valid `0x8011`.
+         */
+        requirePqIdentity: Boolean = false,
     ): StagedCommit =
         stage(nostrGroupId) { clone ->
             keyPackagesBytes.forEach { clone.proposeAdd(it) }
-            if (requireAccountDevices) {
+            if (requireAccountDevices || requirePqIdentity) {
                 val required = ComponentsList.supportedOrRequired(clone.appDataDictionary()).toMutableSet()
-                required.add(AccountDevicesV1.COMPONENT_ID)
+                if (requireAccountDevices) required.add(AccountDevicesV1.COMPONENT_ID)
+                if (requirePqIdentity) {
+                    required.add(AppComponentIds.ACCOUNT_IDENTITY_PROOF_V3)
+                    required.remove(AppComponentIds.ACCOUNT_IDENTITY_PROOF_V2)
+                }
                 clone.proposeAppDataUpdate(ComponentsList.APP_COMPONENTS_ID, ComponentsList.encode(required))
             }
             clone.commit(includeRatchetTreeInWelcome = !treeByReference)
@@ -922,24 +940,114 @@ class MlsGroupManager(
      * included, is kept: the proof is bound to the leaf's signature key, which
      * this commit does not rotate.
      */
-    suspend fun stageLeafRefresh(nostrGroupId: HexKey): StagedCommit =
+    suspend fun stageLeafRefresh(nostrGroupId: HexKey): StagedCommit = stageLeafRefresh(nostrGroupId, null)
+
+    /**
+     * [stageLeafRefresh] that also puts [accountProofV3] (an encoded `0x8011` proof over this leaf's
+     * signature key, [ownLeafSignatureKey]) on the leaf, adding or replacing its entry and advertising
+     * `0x8011` (`account-identity-proof-v3.md`, rule 2). Null keeps the leaf's `0x8011` as it is.
+     */
+    suspend fun stageLeafRefresh(
+        nostrGroupId: HexKey,
+        accountProofV3: ByteArray?,
+    ): StagedCommit =
         stage(nostrGroupId) { clone ->
-            val mine =
-                clone.members().firstOrNull { it.first == clone.leafIndex }?.second
-                    ?: throw IllegalStateException("Group $nostrGroupId has no local leaf")
-            val dictionary = AppDataDictionary.fromExtensionsOrEmpty(mine.extensions)
-            // Added to what the leaf already advertises, as MDK's refresh does: a refresh must never
-            // withdraw support the group may require, or the downgrade check refuses it every time.
-            val refreshed =
-                dictionary.with(
-                    ComponentsList.APP_COMPONENTS_ID,
-                    ComponentsList.encode((leafSupportedComponents(mine) + supportedComponents).toList()),
-                )
-            val extensions =
-                mine.extensions.filterNot { it.extensionType == AppDataDictionary.EXTENSION_TYPE } + refreshed.toExtension()
-            clone.advertiseInNextCommit(MarmotCapabilities.currentProfileLeaf(), extensions)
+            refreshOwnLeaf(clone, nostrGroupId, accountProofV3)
             clone.commit()
         }
+
+    /**
+     * Put this device's refreshed leaf into [clone]'s next Commit: every component this client
+     * supports, plus [accountProofV3] when given.
+     */
+    private fun refreshOwnLeaf(
+        clone: MlsGroup,
+        nostrGroupId: HexKey,
+        accountProofV3: ByteArray?,
+    ) {
+        val mine =
+            clone.members().firstOrNull { it.first == clone.leafIndex }?.second
+                ?: throw IllegalStateException("Group $nostrGroupId has no local leaf")
+        var dictionary = AppDataDictionary.fromExtensionsOrEmpty(mine.extensions)
+        if (accountProofV3 != null) dictionary = dictionary.with(AppComponentIds.ACCOUNT_IDENTITY_PROOF_V3, accountProofV3)
+        val carriesV3 = dictionary.contains(AppComponentIds.ACCOUNT_IDENTITY_PROOF_V3)
+        // Added to what the leaf already advertises, as MDK's refresh does: a refresh must never
+        // withdraw support the group may require, or the downgrade check refuses it every time.
+        // `0x8011` is advertised exactly when the leaf carries its entry.
+        val advertised = (leafSupportedComponents(mine) + supportedComponents).toList()
+        val refreshed =
+            dictionary.with(
+                ComponentsList.APP_COMPONENTS_ID,
+                ComponentsList.encode(CurrentProfileGroupFactory.withPqAdvertisement(advertised, carriesV3)),
+            )
+        val extensions =
+            mine.extensions.filterNot { it.extensionType == AppDataDictionary.EXTENSION_TYPE } + refreshed.toExtension()
+        clone.advertiseInNextCommit(MarmotCapabilities.currentProfileLeaf(), extensions)
+    }
+
+    /**
+     * The accounts whose leaf in [nostrGroupId] does not both advertise and carry a valid `0x8011`
+     * (MDK's `app_component_support_blockers` for it): while any remains the group cannot require
+     * `0x8011`. [exceptOwnLeaf] skips this device's leaf, which the activation Commit refreshes.
+     */
+    fun pqActivationBlockers(
+        nostrGroupId: HexKey,
+        exceptOwnLeaf: Boolean = false,
+    ): List<HexKey> {
+        val group = requireGroup(nostrGroupId)
+        val blockers = LinkedHashSet<HexKey>()
+        for ((leafIndex, leaf) in group.members()) {
+            if (exceptOwnLeaf && leafIndex == group.leafIndex) continue
+            if (!AccountIdentityProofs.carriesValidV3(leaf, MlsCiphersuite.DEFAULT)) group.memberIdentityHex(leafIndex)?.let { blockers.add(it) }
+        }
+        return blockers.toList()
+    }
+
+    /**
+     * Stage the Commit that makes [nostrGroupId] require `0x8011` (`account-identity-proof-v3.md`,
+     * "Enabling in an existing group"): `0x8011` added to the required list, `0x8009` removed too when
+     * [dropV2], a stray GroupContext `0x8011` entry removed, and, with [ownProofV3], this device's leaf
+     * refreshed to carry it in the same Commit. Admin only; refused while [pqActivationBlockers] names
+     * an account. Nothing from the pending pool rides along.
+     */
+    suspend fun stageRequireAccountIdentityProofV3(
+        nostrGroupId: HexKey,
+        dropV2: Boolean,
+        ownProofV3: ByteArray?,
+    ): StagedCommit {
+        val live = requireGroup(nostrGroupId)
+        requireAdminForExtensionChange(live)
+        check(MarmotProtocolProfile.isCurrent(live.extensions)) { "Only a current-profile group can require 0x8011" }
+        val required0 = AccountIdentityProofs.requiredBy(live.extensions)
+        check(!required0.v3 || (dropV2 && required0.v2)) { "The group already requires 0x8011" }
+        val blockers = pqActivationBlockers(nostrGroupId, exceptOwnLeaf = ownProofV3 != null)
+        check(blockers.isEmpty()) { "Cannot require 0x8011: ${blockers.size} member(s) carry no valid post-quantum proof" }
+        return stage(nostrGroupId, sweepPool = false) { clone ->
+            if (ownProofV3 != null) refreshOwnLeaf(clone, nostrGroupId, ownProofV3)
+            val required = ComponentsList.supportedOrRequired(clone.appDataDictionary()).toMutableSet()
+            required.add(AppComponentIds.ACCOUNT_IDENTITY_PROOF_V3)
+            if (dropV2) required.remove(AppComponentIds.ACCOUNT_IDENTITY_PROOF_V2)
+            clone.proposeAppDataUpdate(ComponentsList.APP_COMPONENTS_ID, ComponentsList.encode(required))
+            if (clone.appDataDictionary().contains(AppComponentIds.ACCOUNT_IDENTITY_PROOF_V3)) clone.proposeAppDataRemoval(AppComponentIds.ACCOUNT_IDENTITY_PROOF_V3)
+            clone.commit()
+        }
+    }
+
+    /** This device's leaf signature key in [nostrGroupId], which a `0x8011` proof for the leaf covers. */
+    fun ownLeafSignatureKey(nostrGroupId: HexKey): ByteArray? {
+        val group = groups[nostrGroupId] ?: return null
+        return group
+            .members()
+            .firstOrNull { it.first == group.leafIndex }
+            ?.second
+            ?.signatureKey
+    }
+
+    /** This device's leaf in [nostrGroupId]. */
+    fun ownLeaf(nostrGroupId: HexKey): LeafNode? {
+        val group = groups[nostrGroupId] ?: return null
+        return group.members().firstOrNull { it.first == group.leafIndex }?.second
+    }
 
     private fun leafSupportedComponents(leaf: LeafNode): Set<Int> =
         AppDataDictionary

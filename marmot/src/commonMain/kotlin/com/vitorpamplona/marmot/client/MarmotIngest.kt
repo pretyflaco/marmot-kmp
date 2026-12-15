@@ -99,6 +99,15 @@ sealed class MarmotIngestResult {
         val reason: String,
     ) : MarmotIngestResult()
 
+    /**
+     * A Welcome held until the user confirms a member's new post-quantum key
+     * ([WelcomeResult.HeldForPqKeyConfirmation]); [MarmotManager.confirmPeerPqKey] tries it again.
+     */
+    data class HeldWelcome(
+        val nostrGroupId: HexKey,
+        val accounts: List<HexKey>,
+    ) : MarmotIngestResult()
+
     /** Something blew up. Callers log. */
     data class Failure(
         val message: String,
@@ -257,12 +266,15 @@ private suspend fun MarmotManager.joinFromPqWelcome(rumor: Event): MarmotIngestR
             }
         }
     }
-    return afterJoin(processPqWelcome(rumor))
+    return afterJoin(processPqWelcome(rumor)) { joinFromPqWelcome(rumor) }
 }
 
-private suspend fun MarmotManager.joinFromOrdinaryWelcome(welcome: WelcomeEvent): MarmotIngestResult = afterJoin(processWelcome(welcome, welcome.nostrGroupId()))
+private suspend fun MarmotManager.joinFromOrdinaryWelcome(welcome: WelcomeEvent): MarmotIngestResult = afterJoin(processWelcome(welcome, welcome.nostrGroupId())) { joinFromOrdinaryWelcome(welcome) }
 
-private suspend fun MarmotManager.afterJoin(result: WelcomeResult): MarmotIngestResult =
+private suspend fun MarmotManager.afterJoin(
+    result: WelcomeResult,
+    retry: suspend () -> MarmotIngestResult,
+): MarmotIngestResult =
     when (result) {
         is WelcomeResult.Joined -> {
             // Establish the baseline for this group's system rows without
@@ -280,6 +292,12 @@ private suspend fun MarmotManager.afterJoin(result: WelcomeResult): MarmotIngest
 
         is WelcomeResult.AlreadyJoined -> {
             MarmotIngestResult.AlreadyInGroup(result.nostrGroupId)
+        }
+
+        is WelcomeResult.HeldForPqKeyConfirmation -> {
+            peerPqKeyPins?.raise(result.alerts)
+            holdWelcome(result.nostrGroupId, retry)
+            MarmotIngestResult.HeldWelcome(result.nostrGroupId, result.accounts)
         }
 
         is WelcomeResult.Error -> {

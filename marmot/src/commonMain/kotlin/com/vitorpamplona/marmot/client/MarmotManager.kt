@@ -20,6 +20,7 @@
  */
 package com.vitorpamplona.marmot.client
 
+import com.vitorpamplona.crypto.mldsa.MlDsaKeyPair
 import com.vitorpamplona.crypto.sha2.sha256
 import com.vitorpamplona.marmot.GroupEventResult
 import com.vitorpamplona.marmot.MarmotInboundProcessor
@@ -32,6 +33,7 @@ import com.vitorpamplona.marmot.WelcomeDelivery
 import com.vitorpamplona.marmot.WelcomeResult
 import com.vitorpamplona.marmot.appComponents.AccountDevicesV1
 import com.vitorpamplona.marmot.appComponents.AdminPolicyV1
+import com.vitorpamplona.marmot.appComponents.AppComponentIds
 import com.vitorpamplona.marmot.appComponents.CurrentProfileGroupFactory
 import com.vitorpamplona.marmot.appComponents.EncryptedMediaPolicyV2
 import com.vitorpamplona.marmot.appComponents.EncryptedMediaReferenceV2
@@ -45,6 +47,13 @@ import com.vitorpamplona.marmot.appComponents.MarmotGroupState
 import com.vitorpamplona.marmot.appComponents.MarmotProtocolProfile
 import com.vitorpamplona.marmot.appComponents.MessageRetentionV1
 import com.vitorpamplona.marmot.appComponents.NostrWelcomeWrapKeyV1
+import com.vitorpamplona.marmot.appComponents.accountIdentityProof.AccountIdentityProofV2
+import com.vitorpamplona.marmot.appComponents.accountIdentityProof.AccountIdentityProofV3
+import com.vitorpamplona.marmot.appComponents.accountIdentityProof.AccountIdentityProofs
+import com.vitorpamplona.marmot.appComponents.accountIdentityProof.AccountPqIdentity
+import com.vitorpamplona.marmot.appComponents.accountIdentityProof.AccountPqSeedUnavailableException
+import com.vitorpamplona.marmot.appComponents.accountIdentityProof.PeerPqKeyPins
+import com.vitorpamplona.marmot.appComponents.accountIdentityProof.PeerPqKeyUnconfirmedException
 import com.vitorpamplona.marmot.client.MarmotGroupImage
 import com.vitorpamplona.marmot.features.deviceGroup.MarmotDeviceGroupConfig
 import com.vitorpamplona.marmot.features.deviceGroup.MarmotDeviceGroupKinds
@@ -90,6 +99,7 @@ import com.vitorpamplona.marmot.protocolCore.MarmotPublishGate
 import com.vitorpamplona.marmot.protocolCore.MarmotPublishObligation
 import com.vitorpamplona.marmot.protocolCore.MarmotPublishObligationStore
 import com.vitorpamplona.marmot.protocolCore.PublishOutcome
+import com.vitorpamplona.mls.components.AppDataDictionary
 import com.vitorpamplona.mls.components.ComponentsList
 import com.vitorpamplona.mls.group.MlsGroup
 import com.vitorpamplona.mls.group.MlsGroupState
@@ -97,6 +107,7 @@ import com.vitorpamplona.mls.messages.CommitResult
 import com.vitorpamplona.mls.messages.KeyPackageBundle
 import com.vitorpamplona.mls.messages.MlsKeyPackage
 import com.vitorpamplona.mls.tree.Credential
+import com.vitorpamplona.mls.tree.LeafNode
 import com.vitorpamplona.quartz.marmot.mip00KeyPackages.KeyPackageEvent
 import com.vitorpamplona.quartz.marmot.mip00KeyPackages.PublishedKeyPackage
 import com.vitorpamplona.quartz.marmot.mip02Welcome.WelcomeEvent
@@ -129,6 +140,8 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -299,6 +312,7 @@ class MarmotManager(
     suspend fun restoreAll() {
         Log.d("MarmotManager") { "restoreAll(): begin for ${signer.pubKey.take(8)}…" }
         try {
+            peerPqKeyPins?.restore()
             groupManager.restoreAll()
             val activeIds = groupManager.activeGroupIds()
             // Register restored groups with a seeded `since` BEFORE
@@ -1206,8 +1220,27 @@ class MarmotManager(
                 (NostrWelcomeWrapKeyV1.presenceIn(kp) as? NostrWelcomeWrapKeyV1.Presence.Invalid)?.let {
                     throw IllegalArgumentException("KeyPackage rejected: ${it.reason}")
                 }
+                // `account-identity-proof-v3.md`, local scope: every proof a KeyPackage this device
+                // invites carries must verify, a 0x8011 included.
+                if (AppDataDictionary.fromExtensions(kp.leafNode.extensions)?.contains(AppComponentIds.ACCOUNT_IDENTITY_PROOF_V3) == true) {
+                    val suite = AccountIdentityProofV2.ciphersuiteOf(kp) ?: throw IllegalArgumentException("KeyPackage rejected: unknown ciphersuite")
+                    AccountIdentityProofs.leafProblem(kp.leafNode, suite, AccountIdentityProofs.ProofSet.NONE, AccountIdentityProofs.Scope.LOCAL)?.let {
+                        throw IllegalArgumentException("KeyPackage rejected: $it")
+                    }
+                }
                 kp
             }
+
+        // Post-quantum key pins: a KeyPackage whose key differs from the pin, or that dropped
+        // 0x8011 while pinned, is refused until the user confirms the new key.
+        peerPqKeyPins?.let { pins ->
+            val conflicts =
+                decoded.mapNotNull { kp ->
+                    val account = (kp.leafNode.credential as Credential.Basic).identity.toHexKey()
+                    pins.checkKeyPackage(account, verifiedPqHash(kp.leafNode))
+                }
+            if (conflicts.isNotEmpty()) throw PeerPqKeyUnconfirmedException(conflicts)
+        }
 
         // The BARE KeyPackages, not the bytes as published. Transport framing
         // is the Marmot layer's business; MLS takes the struct.
@@ -1461,9 +1494,11 @@ class MarmotManager(
     ): Pair<OutboundGroupEvent?, List<WelcomeDelivery>> {
         requireOutboundAllowed(nostrGroupId, "add the founding members")
         val requireAccountDevices = foundingRequiresAccountDevices(nostrGroupId, keyPackages)
+        val requirePq = foundingRequiresPqIdentity(nostrGroupId, keyPackages)
         Log.d("MarmotManager") {
             "commitFoundingAdd($nostrGroupId): ${invites.size} founding invitee(s), merging locally" +
-                if (requireAccountDevices) ", requiring account-devices" else ""
+                (if (requireAccountDevices) ", requiring account-devices" else "") +
+                if (requirePq) ", requiring 0x8011" else ""
         }
 
         // A founding creation uploads its tree before its canonical write, and uses the inline source
@@ -1471,11 +1506,11 @@ class MarmotManager(
         var uploaded: UploadedTree? = null
         var byReference: MlsGroupManager.StagedCommit? = null
         if (wantsTreeByReference(nostrGroupId, keyPackages, keyPackageBytes)) {
-            val candidate = groupManager.stageFoundingAdd(nostrGroupId, keyPackageBytes, requireAccountDevices, treeByReference = true)
+            val candidate = groupManager.stageFoundingAdd(nostrGroupId, keyPackageBytes, requireAccountDevices, treeByReference = true, requirePqIdentity = requirePq)
             uploaded = uploadTree(nostrGroupId, candidate)
             if (uploaded != null) byReference = candidate
         }
-        val staged = byReference ?: groupManager.stageFoundingAdd(nostrGroupId, keyPackageBytes, requireAccountDevices)
+        val staged = byReference ?: groupManager.stageFoundingAdd(nostrGroupId, keyPackageBytes, requireAccountDevices, requirePqIdentity = requirePq)
 
         // Straight to canonical. No obligation is prepared, so there is no
         // record that could later be retried or resolved — which is the point:
@@ -1661,6 +1696,26 @@ class MarmotManager(
     }
 
     /**
+     * `account-identity-proof-v3.md`, "New group selection": the founded group requires `{0x8011}`
+     * when the creator's leaf and every founding invitee carry a valid `0x8011`, unless
+     * [newGroupPqSelection] keeps new groups on `{0x8009}`.
+     */
+    private fun foundingRequiresPqIdentity(
+        nostrGroupId: HexKey,
+        keyPackages: List<MlsKeyPackage>,
+    ): Boolean {
+        if (newGroupPqSelection != NewGroupPqSelection.REQUIRE_PQ_WHEN_ALL_CARRY || pqIdentity == null) return false
+        val group = groupManager.getGroup(nostrGroupId) ?: return false
+        if (!MarmotProtocolProfile.isCurrent(group.extensions)) return false
+        if (AccountIdentityProofs.requiredBy(group.extensions).v3) return false
+        if (group.members().any { !AccountIdentityProofs.carriesValidV3(it.second, MlsCiphersuite.DEFAULT) }) return false
+        return keyPackages.all { kp ->
+            val suite = AccountIdentityProofV2.ciphersuiteOf(kp) ?: return@all false
+            AccountIdentityProofs.carriesValidV3(kp.leafNode, suite)
+        }
+    }
+
+    /**
      * `protocol-core/group-setup.md`: a creator that supports
 
      * `marmot.group.account-devices.v1` MUST require it when its own leaf and
@@ -1752,6 +1807,7 @@ class MarmotManager(
                 encryptedMedia = null,
                 ciphersuite = MlsCiphersuite.DEFAULT,
                 supportedComponents = supportedComponents,
+                pqIdentity = pqKeyPairOrNull(),
                 leafComponents = { key -> deviceGroups?.ownTagComponents(key).orEmpty() },
             )
         groupManager.adoptGroup(nostrGroupId, group)
@@ -2218,6 +2274,7 @@ class MarmotManager(
             moderationVerdicts.remove(nostrGroupId)
         }
         staleLeafLock.withLock { staleLeafDeadlines.remove(nostrGroupId) }
+        peerPqKeyPins?.forgetGroup(nostrGroupId)
         try {
             messageStore?.delete(nostrGroupId)
         } catch (e: Exception) {
@@ -2672,6 +2729,13 @@ class MarmotManager(
         /** Accounts the commit removed under their own SelfRemove ([selfRemoveSenders]): they left. */
         leavers: Set<HexKey> = emptySet(),
     ): List<MarmotSystemEvent> {
+        // Every state change ends here, so the post-quantum pins are scanned here too.
+        try {
+            scanPqPins(nostrGroupId, PeerPqKeyPins.AlertSource.COMMIT)
+        } catch (e: Exception) {
+            currentCoroutineContext().ensureActive()
+            Log.w("MarmotManager", "Could not scan post-quantum keys in $nostrGroupId", e)
+        }
         val store = messageStore ?: return emptyList()
         val current = groupSnapshot(nostrGroupId) ?: return emptyList()
         return try {
@@ -3939,10 +4003,273 @@ class MarmotManager(
      * KeyPackage goes into the same slot, so it supersedes the old publication;
      * the old bundle stays retained (it was never consumed) until `not_after`.
      */
-    suspend fun replaceStaleKeyPackages(relays: List<NormalizedRelayUrl>): List<KeyPackageEvent> =
-        keyPackageRotationManager
-            .slotsAdvertisingLessThan(supportedComponents)
-            .map { slot -> mintKeyPackageEventForSlot(slot, relays, currentProfile = true) }
+    suspend fun replaceStaleKeyPackages(relays: List<NormalizedRelayUrl>): List<KeyPackageEvent> {
+        // A KeyPackage without the account's current post-quantum key is stale too (first run of a
+        // release that carries 0x8011, or a lost seed). While the seed store cannot answer nothing
+        // can be minted, so nothing is replaced.
+        val pqKey =
+            try {
+                pqKeyPairOrNull()?.publicKey
+            } catch (e: AccountPqSeedUnavailableException) {
+                Log.w("MarmotManager", "KeyPackages not replaced: ${e.message}", e)
+                return emptyList()
+            }
+        val stale = keyPackageRotationManager.slotsAdvertisingLessThan(advertisedComponents) + keyPackageRotationManager.slotsWithStalePqKey(pqKey)
+        return stale.map { slot -> mintKeyPackageEventForSlot(slot, relays, currentProfile = true) }
+    }
+
+    // ── Post-quantum account identity (`account-identity-proof-v3.md`) ──
+
+    /**
+     * The account's post-quantum identity. Set, it is on: every KeyPackage, new group and refreshed
+     * leaf carries a `0x8011` proof beside `0x8009`, and a founding Add whose invitees all carry one
+     * makes the group require `0x8011` ([newGroupPqSelection]). The seed store fails closed: while it
+     * cannot answer, nothing is minted (see [AccountPqIdentity]). Set it before the first KeyPackage.
+     */
+    var pqIdentity: AccountPqIdentity? = null
+        set(value) {
+            field = value
+            keyPackageRotationManager.pqKeyPair = value?.let { id -> suspend { id.keyPair() } }
+        }
+
+    /**
+     * Pins of peers' post-quantum keys ([PeerPqKeyPins]): KeyPackages and Welcomes that conflict
+     * with a pin are refused or held, and Commits that change or drop a pinned key raise alerts.
+     * Null pins nothing. Call its `restore()` before setting it.
+     */
+    var peerPqKeyPins: PeerPqKeyPins? = null
+        set(value) {
+            field = value
+            inboundProcessor.welcomeAdmission = value?.let { pins -> { group, groupId -> admitWelcome(pins, group, groupId) } }
+        }
+
+    /** What a founding Add requires when every invitee carries a valid `0x8011`. */
+    enum class NewGroupPqSelection {
+        /** `{0x8011}`, the spec's SHOULD ("New group selection"): push v1 is then off in the group. */
+        REQUIRE_PQ_WHEN_ALL_CARRY,
+
+        /** `{0x8009}`, as MDK's app does for classical suites until push v2 is everywhere. */
+        KEEP_V2,
+    }
+
+    @Volatile
+    var newGroupPqSelection: NewGroupPqSelection = NewGroupPqSelection.REQUIRE_PQ_WHEN_ALL_CARRY
+
+    /** The ids this client's leaves and KeyPackages advertise, `0x8011` included when [pqIdentity] is set. */
+    val advertisedComponents: List<Int>
+        get() = CurrentProfileGroupFactory.withPqAdvertisement(supportedComponents, pqIdentity != null)
+
+    /** The keypair, or null with no [pqIdentity]; throws [AccountPqSeedUnavailableException] while the store cannot answer. */
+    internal suspend fun pqKeyPairOrNull(): MlDsaKeyPair? = pqIdentity?.keyPair()
+
+    private fun admitWelcome(
+        pins: PeerPqKeyPins,
+        group: MlsGroup,
+        nostrGroupId: HexKey,
+    ) {
+        val leaves =
+            group.members().mapNotNull { (index, leaf) ->
+                val account = group.memberIdentityHex(index) ?: return@mapNotNull null
+                PeerPqKeyPins.LeafObservation(index, account, verifiedPqHash(leaf))
+            }
+        val conflicts = pins.welcomeConflicts(nostrGroupId, leaves)
+        if (conflicts.isNotEmpty()) throw PeerPqKeyUnconfirmedException(conflicts)
+    }
+
+    /** Leaf signature key + `0x8011` bytes → its verified key hash ("" for none), so a scan verifies each proof once. */
+    private val verifiedPqCache = LinkedHashMap<String, String>()
+    private val verifiedPqCacheLock = PlatformLock()
+
+    private fun verifiedPqHash(leaf: LeafNode): HexKey? {
+        val entry = AppDataDictionary.fromExtensions(leaf.extensions)?.get(AppComponentIds.ACCOUNT_IDENTITY_PROOF_V3) ?: return null
+        val key = leaf.signatureKey.toHexKey() + ":" + sha256(entry).toHexKey()
+        verifiedPqCacheLock.withLock { verifiedPqCache[key] }?.let { return it.ifEmpty { null } }
+        val hash = AccountIdentityProofs.verifiedPqPubKey(leaf, MlsCiphersuite.DEFAULT)?.let { AccountIdentityProofV3.pqPubKeyHash(it).toHexKey() }
+        verifiedPqCacheLock.withLock {
+            verifiedPqCache[key] = hash ?: ""
+            if (verifiedPqCache.size > VERIFIED_PQ_CACHE_SIZE) verifiedPqCache.remove(verifiedPqCache.keys.first())
+        }
+        return hash
+    }
+
+    /** One member leaf's post-quantum standing, for group info. */
+    class PqMemberStatus(
+        val leafIndex: Int,
+        val account: HexKey,
+        /** SHA-256 of the leaf's verified `pq_pubkey`, null when it carries no valid `0x8011`. */
+        val pqPubKeyHash: HexKey?,
+        /** This device's pin for the account; null for none (and always for the own account). */
+        val pin: PeerPqKeyPins.Pin?,
+        /** Open alerts about this account in this group. */
+        val alerts: List<PeerPqKeyPins.Alert>,
+    ) {
+        val matchesPin: Boolean get() = pin == null || pin.pqPubKeyHash == pqPubKeyHash
+    }
+
+    /** A group's post-quantum standing. */
+    class PqGroupStatus(
+        /** The proofs the group requires: `{0x8009}`, `{0x8009, 0x8011}` or `{0x8011}`. */
+        val required: AccountIdentityProofs.ProofSet,
+        val members: List<PqMemberStatus>,
+        /** Accounts holding the group back from requiring `0x8011` (this device's own leaf excepted: the activation refreshes it). */
+        val activationBlockers: List<HexKey>,
+        /** Whether this device's account may require `0x8011` here. */
+        val isAdmin: Boolean,
+    )
+
+    /** [nostrGroupId]'s post-quantum standing, null for a group this device is not in. */
+    fun pqGroupStatus(nostrGroupId: HexKey): PqGroupStatus? {
+        val group = groupManager.getGroup(nostrGroupId) ?: return null
+        val pins = peerPqKeyPins
+        val groupAlerts = pins?.alertsFor(nostrGroupId).orEmpty()
+        val members =
+            group.members().mapNotNull { (index, leaf) ->
+                val account = group.memberIdentityHex(index) ?: return@mapNotNull null
+                PqMemberStatus(
+                    leafIndex = index,
+                    account = account,
+                    pqPubKeyHash = verifiedPqHash(leaf),
+                    pin = if (account == signer.pubKey) null else pins?.pinFor(account),
+                    alerts = groupAlerts.filter { it.account == account },
+                )
+            }
+        val blockers =
+            if (MarmotProtocolProfile.isCurrent(group.extensions)) {
+                groupManager.pqActivationBlockers(nostrGroupId, exceptOwnLeaf = pqIdentity != null)
+            } else {
+                emptyList()
+            }
+        return PqGroupStatus(AccountIdentityProofs.requiredBy(group.extensions), members, blockers, isGroupAdmin(nostrGroupId))
+    }
+
+    /** Pins and alerts for [nostrGroupId]'s current leaves; called after every change of its state. */
+    private suspend fun scanPqPins(
+        nostrGroupId: HexKey,
+        source: PeerPqKeyPins.AlertSource,
+    ) {
+        val pins = peerPqKeyPins ?: return
+        val group = groupManager.getGroup(nostrGroupId) ?: return
+        val leaves =
+            group.members().mapNotNull { (index, leaf) ->
+                val account = group.memberIdentityHex(index) ?: return@mapNotNull null
+                PeerPqKeyPins.LeafObservation(index, account, verifiedPqHash(leaf))
+            }
+        val raised = pins.scanGroup(nostrGroupId, leaves, source)
+        raised.forEach { Log.w("MarmotManager") { "post-quantum key ${it.kind} for ${it.account.take(8)}… in ${nostrGroupId.take(8)}…" } }
+    }
+
+    /**
+     * Why [nostrGroupId] cannot require `0x8011` now, or null when it can: not an admin, not a
+     * current-profile group, already required, no post-quantum identity here, or members whose leaf
+     * carries no valid `0x8011` ([PqGroupStatus.activationBlockers]).
+     */
+    fun pqActivationBlocker(nostrGroupId: HexKey): String? {
+        val group = groupManager.getGroup(nostrGroupId) ?: return "not a member"
+        if (!isGroupAdmin(nostrGroupId)) return "only an admin can require post-quantum identities"
+        if (!MarmotProtocolProfile.isCurrent(group.extensions)) return "the group is not on the current profile"
+        if (AccountIdentityProofs.requiredBy(group.extensions).v3) return "the group already requires 0x8011"
+        if (pqIdentity == null) return "this device has no post-quantum identity"
+        val blockers = groupManager.pqActivationBlockers(nostrGroupId, exceptOwnLeaf = true)
+        if (blockers.isNotEmpty()) return "${blockers.size} member(s) carry no valid post-quantum proof"
+        return null
+    }
+
+    /**
+     * Make [nostrGroupId] require `0x8011` (`account-identity-proof-v3.md`, "Enabling in an existing
+     * group"), and drop `0x8009` from it too when [dropV2]. This device's leaf gets a fresh `0x8011`
+     * in the same Commit when it does not already carry one for the current key. Admin only, and
+     * refused with nothing published while [pqActivationBlocker] names a reason. Requiring `0x8011`
+     * stops push v1 in the group: [MarmotPushCoordinator.forbidsV1].
+     */
+    suspend fun requirePostQuantumIdentity(
+        nostrGroupId: HexKey,
+        dropV2: Boolean = false,
+        relays: List<NormalizedRelayUrl> = groupRelays(nostrGroupId),
+    ): OutboundGroupEvent {
+        val required = groupManager.getGroup(nostrGroupId)?.let { AccountIdentityProofs.requiredBy(it.extensions) }
+        if (!(required?.v3 == true && dropV2 && required.v2)) {
+            pqActivationBlocker(nostrGroupId)?.let { throw IllegalStateException("Cannot require post-quantum identities: $it") }
+        }
+        val ownProof = ownLeafProofV3IfStale(nostrGroupId)
+        return commitAndPublish(nostrGroupId, relays) {
+            groupManager.stageRequireAccountIdentityProofV3(nostrGroupId, dropV2, ownProof)
+        }.event
+    }
+
+    /** A fresh `0x8011` for this device's leaf in [nostrGroupId] when it lacks one for the current key; null otherwise. */
+    private suspend fun ownLeafProofV3IfStale(nostrGroupId: HexKey): ByteArray? {
+        val keyPair = pqKeyPairOrNull() ?: return null
+        val leaf = groupManager.ownLeaf(nostrGroupId) ?: return null
+        val current = AccountIdentityProofs.verifiedPqPubKey(leaf, MlsCiphersuite.DEFAULT)
+        if (current != null && current.contentEquals(keyPair.publicKey)) return null
+        return AccountIdentityProofV3.create(signer, keyPair, MlsCiphersuite.DEFAULT, leaf.signatureKey).encode()
+    }
+
+    /**
+     * Whether this device's leaf in [nostrGroupId] should get a new `0x8011`: it carries none, or
+     * one for another key (the seed was lost or replaced). Uses only a key already loaded.
+     */
+    private fun ownLeafPqStale(nostrGroupId: HexKey): Boolean {
+        val identity = pqIdentity ?: return false
+        val key = identity.loadedPublicKey() ?: return false
+        val group = groupManager.getGroup(nostrGroupId) ?: return false
+        if (!MarmotProtocolProfile.isCurrent(group.extensions)) return false
+        val leaf = groupManager.ownLeaf(nostrGroupId) ?: return false
+        return AccountIdentityProofs.verifiedPqPubKey(leaf, MlsCiphersuite.DEFAULT)?.contentEquals(key) != true
+    }
+
+    /** Whether this device's leaf carries a `0x8011` for another key than the current one. */
+    private fun ownLeafPqKeyChanged(nostrGroupId: HexKey): Boolean {
+        val key = pqIdentity?.loadedPublicKey() ?: return false
+        val leaf = groupManager.ownLeaf(nostrGroupId) ?: return false
+        val carried = AccountIdentityProofs.verifiedPqPubKey(leaf, MlsCiphersuite.DEFAULT) ?: return false
+        return !carried.contentEquals(key)
+    }
+
+    // Held Welcomes: joined once the user confirms the new keys their trees show.
+    private val heldWelcomes = LinkedHashMap<HexKey, suspend () -> MarmotIngestResult>()
+    private val heldWelcomesLock = Mutex()
+
+    private val heldWelcomeGroupsFlow = MutableStateFlow<Set<HexKey>>(emptySet())
+
+    /** [heldWelcomeGroups] as a flow, for a screen. Kept in memory: a restart re-reads the Welcome. */
+    val heldWelcomeGroupIds: StateFlow<Set<HexKey>> = heldWelcomeGroupsFlow.asStateFlow()
+
+    internal suspend fun holdWelcome(
+        nostrGroupId: HexKey,
+        retry: suspend () -> MarmotIngestResult,
+    ) = heldWelcomesLock.withLock {
+        heldWelcomes[nostrGroupId] = retry
+        heldWelcomeGroupsFlow.value = heldWelcomes.keys.toSet()
+    }
+
+    /** Groups whose Welcome waits for the user to confirm a member's new post-quantum key. */
+    suspend fun heldWelcomeGroups(): Set<HexKey> = heldWelcomesLock.withLock { heldWelcomes.keys.toSet() }
+
+    /** Try every held Welcome again; returns what each did. Those still conflicting stay held. */
+    suspend fun retryHeldWelcomes(): Map<HexKey, MarmotIngestResult> {
+        val pending =
+            heldWelcomesLock.withLock {
+                heldWelcomes.toMap().also {
+                    heldWelcomes.clear()
+                    heldWelcomeGroupsFlow.value = emptySet()
+                }
+            }
+        return pending.mapValues { (_, retry) -> retry() }
+    }
+
+    /**
+     * The user confirmed that [account]'s post-quantum key is now [observedHash] (null clears its
+     * pin): its alerts go, and every held Welcome is tried again.
+     */
+    suspend fun confirmPeerPqKey(
+        account: HexKey,
+        observedHash: HexKey?,
+    ): Map<HexKey, MarmotIngestResult> {
+        val pins = checkNotNull(peerPqKeyPins) { "post-quantum key pinning is off" }
+        pins.confirm(account, observedHash)
+        return retryHeldWelcomes()
+    }
 
     // ── Stale own leaves (`app-components/README.md`, "Advertising support") ──
 
@@ -3972,21 +4299,34 @@ class MarmotManager(
         // out: nothing else runs on a long-lived client between two rotations.
         keyPackageRotationManager.pruneExpired()
         val due = mutableListOf<HexKey>()
+        // Loads the post-quantum key, so a leaf without it counts as stale; unavailable, it does not.
+        try {
+            pqKeyPairOrNull()
+        } catch (e: AccountPqSeedUnavailableException) {
+            Log.w("MarmotManager", "Leaves not checked for post-quantum proofs: ${e.message}", e)
+        }
         staleLeafLock.withLock {
             for (groupId in groupManager.activeGroupIds()) {
-                if (groupManager.ownLeafMissingComponents(groupId).isEmpty()) {
+                if (groupManager.ownLeafMissingComponents(groupId).isEmpty() && !ownLeafPqStale(groupId)) {
                     staleLeafDeadlines.remove(groupId)
                     continue
                 }
-                val deadline = staleLeafDeadlines.getOrPut(groupId) { now + random.nextLong(0, LEAF_REFRESH_WINDOW_SECS + 1) }
+                // A leaf carrying a lost or replaced key is refreshed at once: peers already pinned it.
+                val deadline =
+                    if (ownLeafPqKeyChanged(groupId)) {
+                        now
+                    } else {
+                        staleLeafDeadlines.getOrPut(groupId) { now + random.nextLong(0, LEAF_REFRESH_WINDOW_SECS + 1) }
+                    }
                 if (now >= deadline) due.add(groupId)
             }
         }
         val refreshed = mutableListOf<HexKey>()
         for (groupId in due) {
-            if (groupManager.ownLeafMissingComponents(groupId).isEmpty()) continue
+            if (groupManager.ownLeafMissingComponents(groupId).isEmpty() && !ownLeafPqStale(groupId)) continue
             try {
-                commitAndPublish(groupId, groupRelays(groupId)) { groupManager.stageLeafRefresh(groupId) }
+                val proof = if (ownLeafPqStale(groupId)) ownLeafProofV3IfStale(groupId) else null
+                commitAndPublish(groupId, groupRelays(groupId)) { groupManager.stageLeafRefresh(groupId, proof) }
                 staleLeafLock.withLock { staleLeafDeadlines.remove(groupId) }
                 refreshed.add(groupId)
             } catch (e: Exception) {
@@ -4172,6 +4512,9 @@ class MarmotManager(
          * `app-components/README.md` asks for "at least several hours".
          */
         const val LEAF_REFRESH_WINDOW_SECS: Long = 12L * 60 * 60
+
+        /** Verified `0x8011` results kept, so a group scan does not verify a leaf's proofs again. */
+        private const val VERIFIED_PQ_CACHE_SIZE = 4096
 
         /**
          * Overlap window (seconds) subtracted from the newest persisted

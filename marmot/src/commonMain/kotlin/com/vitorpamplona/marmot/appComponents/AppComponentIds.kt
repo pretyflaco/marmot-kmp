@@ -126,7 +126,8 @@ object AppComponentIds {
 
     /**
      * `marmot.member.account-identity-proof.v3` — leaf-only; the hybrid secp256k1 + ML-DSA-44
-     * account proof. Validated (see `AccountIdentityProofV3`), not yet produced by this client.
+     * account proof. Produced beside `0x8009` on every KeyPackage and leaf once the manager has a
+     * post-quantum identity, and validated (see `AccountIdentityProofV3`, `AccountIdentityProofs`).
      */
     const val ACCOUNT_IDENTITY_PROOF_V3 = 0x8011
 

@@ -27,9 +27,11 @@ import com.vitorpamplona.marmot.appComponents.DeviceRosterRules
 import com.vitorpamplona.marmot.appComponents.GroupContextComponents
 import com.vitorpamplona.marmot.appComponents.MarmotProtocolProfile
 import com.vitorpamplona.marmot.appComponents.accountIdentityProof.AccountIdentityProofV2
+import com.vitorpamplona.marmot.appComponents.accountIdentityProof.AccountIdentityProofs
 import com.vitorpamplona.marmot.appComponents.agentTextStream.AgentTextStreamQuicPolicyV1
 import com.vitorpamplona.marmot.groups.MarmotCapabilities
 import com.vitorpamplona.marmot.mip01Groups.MarmotGroupData
+import com.vitorpamplona.marmot.mip01Groups.MlsCiphersuite
 import com.vitorpamplona.mls.components.AppDataDictionary
 import com.vitorpamplona.mls.components.ComponentsList
 import com.vitorpamplona.mls.group.GroupView
@@ -187,24 +189,40 @@ object MarmotGroupPolicy : MlsGroupPolicy {
         resulting: GroupView,
     ) {
         if (!MarmotProtocolProfile.isCurrent(parentExtensions)) return
-        check(MarmotProtocolProfile.isCurrent(resulting.extensions)) { "A commit may not take a group off the current profile" }
+        check(MarmotProtocolProfile.isCurrent(resulting.extensions)) {
+            AccountIdentityProofs.groupContextProblem(resulting.extensions)?.let { "A commit may not take a group off the current profile: $it" }
+                ?: "A commit may not take a group off the current profile"
+        }
+        val parentRequired = AccountIdentityProofs.requiredBy(parentExtensions)
+        val required = AccountIdentityProofs.requiredBy(resulting.extensions)
+        // `account-identity-proof-v3.md`, "Anti-downgrade": once required, 0x8011 is never un-required.
+        check(!parentRequired.v3 || required.v3) { "authorization_failed: a commit may not stop requiring 0x8011" }
+        val suite = MlsCiphersuite.DEFAULT
+        if ((required.v3 && !parentRequired.v3) || (required.v2 && !parentRequired.v2)) {
+            // A newly required proof binds every member: the activation precondition, checked on
+            // the resulting tree so the commit's own Adds and Updates count.
+            for (i in 0 until resulting.leafCount) {
+                val leaf = resulting.leafNode(i) ?: continue
+                AccountIdentityProofs.leafProblem(leaf, suite, required)?.let { throw IllegalStateException("Activation, leaf $i: $it") }
+            }
+        }
         for (pending in proposals) {
             when (val proposal = pending.proposal) {
                 is Proposal.Add -> {
                     val keyPackage = proposal.keyPackage
                     val ciphersuite = AccountIdentityProofV2.ciphersuiteOf(keyPackage) ?: throw IllegalStateException("An added KeyPackage uses an unknown ciphersuite")
-                    AccountIdentityProofV2.leafProblem(keyPackage.leafNode, ciphersuite)?.let { throw IllegalStateException("Add proposal: $it") }
+                    AccountIdentityProofs.leafProblem(keyPackage.leafNode, ciphersuite, required)?.let { throw IllegalStateException("Add proposal: $it") }
                 }
 
                 is Proposal.Update -> {
-                    AccountIdentityProofV2.leafProblem(proposal.leafNode)?.let { throw IllegalStateException("Update proposal: $it") }
+                    AccountIdentityProofs.leafProblem(proposal.leafNode, suite, required)?.let { throw IllegalStateException("Update proposal: $it") }
                 }
 
                 else -> {}
             }
         }
         val committerLeaf = resulting.leafNode(committerLeafIndex) ?: throw IllegalStateException("The committer holds no leaf in the resulting state")
-        AccountIdentityProofV2.leafProblem(committerLeaf)?.let { throw IllegalStateException("Committer leaf: $it") }
+        AccountIdentityProofs.leafProblem(committerLeaf, suite, required)?.let { throw IllegalStateException("Committer leaf: $it") }
     }
 
     /**
@@ -334,9 +352,10 @@ object MarmotGroupPolicy : MlsGroupPolicy {
         AccountDevicesV1.validateJoinedState(group, groupInfoExtensions)
         rejectNeverRequired(group.extensions)
         if (MarmotProtocolProfile.isCurrent(group.extensions)) {
+            val required = AccountIdentityProofs.requiredBy(group.extensions)
             for (i in 0 until group.leafCount) {
                 val leaf = group.leafNode(i) ?: continue
-                AccountIdentityProofV2.leafProblem(leaf)?.let { throw IllegalStateException("Joined tree, leaf $i: $it") }
+                AccountIdentityProofs.leafProblem(leaf, MlsCiphersuite.DEFAULT, required)?.let { throw IllegalStateException("Joined tree, leaf $i: $it") }
             }
             validateAdminLeafCoupling(group.extensions, group)
         }
@@ -356,10 +375,7 @@ object MarmotGroupPolicy : MlsGroupPolicy {
     }
 
     /** Whether [extensions] are a MIP-era GroupContext: on neither the current nor the legacy-proof profile. */
-    private fun isMipEra(extensions: List<Extension>): Boolean {
-        val dictionary = AppDataDictionary.fromExtensionsOrEmpty(extensions)
-        return AppComponentIds.ACCOUNT_IDENTITY_PROOF_V2 !in ComponentsList.supportedOrRequired(dictionary) && !MarmotProtocolProfile.requiresLegacyProof(extensions)
-    }
+    private fun isMipEra(extensions: List<Extension>): Boolean = !AccountIdentityProofs.requiredBy(extensions).any && !MarmotProtocolProfile.requiresLegacyProof(extensions)
 
     /**
      * The admin set named by [extensions], preferring the current profile.

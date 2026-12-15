@@ -22,7 +22,7 @@ package com.vitorpamplona.marmot.mip00KeyPackages
 
 import com.vitorpamplona.marmot.appComponents.AppComponentIds
 import com.vitorpamplona.marmot.appComponents.NostrWelcomeWrapKeyV1
-import com.vitorpamplona.marmot.appComponents.accountIdentityProof.AccountIdentityProofV2
+import com.vitorpamplona.marmot.appComponents.accountIdentityProof.AccountIdentityProofs
 import com.vitorpamplona.marmot.mip00KeyPackages.KeyPackageUtils.isCryptographicallyValid
 import com.vitorpamplona.marmot.mip00KeyPackages.KeyPackageUtils.isValid
 import com.vitorpamplona.marmot.mip01Groups.MlsCiphersuite
@@ -472,8 +472,10 @@ object KeyPackageUtils {
     }
 
     /**
-     * Validate the LeafNode's `marmot.member.account-identity-proof.v2`
-     * component against that same leaf's credential and signature key.
+     * Validate the LeafNode's account identity proofs against that same leaf's credential and
+     * signature key, in local scope (`account-identity-proof-v3.md`): the leaf advertises `0x8009`,
+     * carries it, and every proof it carries verifies, so a KeyPackage with a malformed `0x8011` or
+     * one advertised without its entry is refused before this device invites it.
      */
     fun hasValidAccountIdentityProof(
         keyPackage: MlsKeyPackage,
@@ -485,12 +487,14 @@ object KeyPackageUtils {
         if (!supported.contains(AppComponentIds.ACCOUNT_IDENTITY_PROOF_V2)) return false
 
         val ciphersuite = MlsCiphersuite.fromCode(MlsCiphersuiteTag.DEFAULT_CIPHERSUITE) ?: return false
-        return AccountIdentityProofV2.isValid(
-            componentData = dictionary[AppComponentIds.ACCOUNT_IDENTITY_PROOF_V2],
-            credentialIdentity = credentialIdentity,
-            mlsSignatureKey = keyPackage.leafNode.signatureKey,
-            ciphersuite = ciphersuite,
-        )
+        val identity = (keyPackage.leafNode.credential as? Credential.Basic)?.identity ?: return false
+        if (!identity.contentEquals(credentialIdentity)) return false
+        return AccountIdentityProofs.leafProblem(
+            keyPackage.leafNode,
+            ciphersuite,
+            AccountIdentityProofs.ProofSet.V2_ONLY,
+            AccountIdentityProofs.Scope.LOCAL,
+        ) == null
     }
 
     private fun Char.isHexChar(): Boolean = this in '0'..'9' || this in 'a'..'f' || this in 'A'..'F'

@@ -1350,8 +1350,13 @@ class MarmotDeviceGroupManager internal constructor(
         if (n <= 0) return emptyList()
         val issued = ArrayList<PrivateKeyPackages.Issued>()
         val messages = ArrayList<ByteArray>()
+        // A sibling's private KeyPackages carry the account's 0x8011 like the public ones.
+        val pqIdentity = m.pqKeyPairOrNull()
         repeat(n) {
-            val bundle = CurrentProfileGroupFactory.createKeyPackage(signer, false, MlsCiphersuite.DEFAULT, m.supportedComponents) { key -> ownTagComponents(key) }
+            val bundle =
+                CurrentProfileGroupFactory.createKeyPackage(signer, false, MlsCiphersuite.DEFAULT, m.supportedComponents, false, null, pqIdentity) { key ->
+                    ownTagComponents(key)
+                }
             check(DeviceTagV1.entryOf(bundle.keyPackage.leafNode) != null) { "a private KeyPackage carries the issuer's tag" }
             val lifetime = checkNotNull(bundle.keyPackage.leafNode.lifetime)
             issued.add(PrivateKeyPackages.Issued(toSlot, bundle.keyPackage.reference().toHexKey(), lifetime.notBefore, lifetime.notAfter, now, KeyPackageBundleCodec.encode(bundle)))
