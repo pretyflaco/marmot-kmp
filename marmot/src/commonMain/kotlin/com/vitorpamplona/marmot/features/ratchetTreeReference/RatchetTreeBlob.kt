@@ -23,6 +23,7 @@ package com.vitorpamplona.marmot.features.ratchetTreeReference
 import com.vitorpamplona.crypto.chacha.ChaCha20Poly1305
 import com.vitorpamplona.crypto.random.RandomInstance
 import com.vitorpamplona.crypto.sha2.sha256
+import com.vitorpamplona.mls.crypto.MlsCipherSuite
 import com.vitorpamplona.mls.group.MlsGroup
 import com.vitorpamplona.mls.schedule.KeySchedule
 import com.vitorpamplona.quartz.nip01Core.core.toHexKey
@@ -50,8 +51,14 @@ object RatchetTreeBlob {
     /** `tree_key` of the epoch [group] is at: the resulting epoch of the Commit whose Welcomes name the blob. */
     fun treeKey(group: MlsGroup): ByteArray = group.exporterSecret(EXPORTER_LABEL, TREE_KEY_CONTEXT, TREE_KEY_LENGTH)
 
-    /** `tree_key` from an epoch's exporter secret, for a joiner that has not built the group yet. */
-    fun treeKeyFromExporterSecret(exporterSecret: ByteArray): ByteArray = KeySchedule.mlsExporter(exporterSecret, EXPORTER_LABEL, TREE_KEY_CONTEXT, TREE_KEY_LENGTH)
+    /**
+     * `tree_key` from an epoch's exporter secret, for a joiner that has not built the group yet. The
+     * exporter runs on the group's [suite] (its hash and `Nh`), even though the blob cipher stays fixed.
+     */
+    fun treeKeyFromExporterSecret(
+        exporterSecret: ByteArray,
+        suite: MlsCipherSuite = MlsCipherSuite.DEFAULT,
+    ): ByteArray = KeySchedule.mlsExporter(exporterSecret, EXPORTER_LABEL, TREE_KEY_CONTEXT, TREE_KEY_LENGTH, suite)
 
     /**
      * NIP-44's `calc_padded_len` without its 65,535-byte cap: 32 up to 32 bytes, else the next multiple of

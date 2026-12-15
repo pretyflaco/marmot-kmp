@@ -30,6 +30,7 @@ import com.vitorpamplona.marmot.groups.MlsGroupManager.Companion.EPOCH_RETENTION
 import com.vitorpamplona.marmot.groups.currentAdminIdentities
 import com.vitorpamplona.marmot.groups.currentNostrGroupId
 import com.vitorpamplona.marmot.groups.isLocalAdmin
+import com.vitorpamplona.marmot.mip01Groups.MlsCiphersuite
 import com.vitorpamplona.mls.codec.TlsReader
 import com.vitorpamplona.mls.codec.TlsWriter
 import com.vitorpamplona.mls.components.AppDataDictionary
@@ -142,6 +143,14 @@ class MlsGroupManager(
     constructor(store: MlsGroupStateStore) : this(store, CurrentProfileGroupFactory.SUPPORTED_COMPONENTS)
 
     private val mutex = Mutex()
+
+    /**
+     * The ciphersuite ids this client runs, which a refreshed leaf lists in its
+     * `capabilities.ciphersuites` beside what it listed before. Set by
+     * [com.vitorpamplona.marmot.client.MarmotManager.supportedCiphersuites].
+     */
+    @Volatile
+    var supportedCiphersuites: List<Int> = listOf(MlsCiphersuite.DEFAULT.id)
 
     /**
      * Groups by nostr group id. Replaced, never mutated, and only under [mutex]:
@@ -916,6 +925,16 @@ class MlsGroupManager(
     }
 
     /**
+     * The ciphersuites this client runs that its own leaf in [nostrGroupId] does
+     * not list in `capabilities.ciphersuites`; empty when it is not a member.
+     */
+    fun ownLeafMissingCiphersuites(nostrGroupId: HexKey): Set<Int> {
+        val group = groups[nostrGroupId] ?: return emptySet()
+        val mine = group.members().firstOrNull { it.first == group.leafIndex }?.second ?: return emptySet()
+        return supportedCiphersuites.filterNot { it in mine.capabilities.ciphersuites }.toSet()
+    }
+
+    /**
      * Stage a self-update Commit whose UpdatePath leaf advertises every
      * component this client supports (`app-components/README.md`, "Advertising
      * support"). Everything else on the leaf, the account identity proof
@@ -937,7 +956,11 @@ class MlsGroupManager(
                 )
             val extensions =
                 mine.extensions.filterNot { it.extensionType == AppDataDictionary.EXTENSION_TYPE } + refreshed.toExtension()
-            clone.advertiseInNextCommit(MarmotCapabilities.currentProfileLeaf(), extensions)
+            // Ciphersuites too: never withdrawn, and every suite this client now runs added
+            // (`features/device-group.md`, "Slot announcements": a device-group leaf lists a suite
+            // before its device publishes a KeyPackage of it).
+            val ciphersuites = (listOf(MlsCiphersuite.DEFAULT.id, clone.cipherSuite.id) + mine.capabilities.ciphersuites + supportedCiphersuites).distinct()
+            clone.advertiseInNextCommit(MarmotCapabilities.currentProfileLeaf(ciphersuites), extensions)
             clone.commit()
         }
 
@@ -1480,12 +1503,14 @@ class MlsGroupManager(
         val retained = retainedEpochs[nostrGroupId]
         val withExporter = retained.orEmpty().filter { it.exporterSecret.isNotEmpty() }
         val retainedMedia = LinkedHashMap<Long, ByteArray>()
+        // A group never changes suite (a ReInit founds a new group), so its retained epochs share it.
+        val suite = group.cipherSuite
         // Oldest first, first one kept: after a same-epoch rewind the list holds
         // two records of one epoch number, and the older is the one this
         // device's own messages of that epoch used.
         for (epochSecrets in withExporter) {
             if (epochSecrets.epoch !in retainedMedia) {
-                retainedMedia[epochSecrets.epoch] = KeySchedule.mlsExporter(epochSecrets.exporterSecret, "marmot", MEDIA_LABEL, 32)
+                retainedMedia[epochSecrets.epoch] = KeySchedule.mlsExporter(epochSecrets.exporterSecret, "marmot", MEDIA_LABEL, 32, suite)
             }
         }
         val leafCount = group.view().leafCount
@@ -1498,7 +1523,7 @@ class MlsGroupManager(
             retainedGroupEventKeys =
                 withExporter
                     .sortedByDescending { it.epoch }
-                    .map { KeySchedule.mlsExporter(it.exporterSecret, "marmot", GROUP_EVENT_LABEL, 32) },
+                    .map { KeySchedule.mlsExporter(it.exporterSecret, "marmot", GROUP_EVENT_LABEL, 32, suite) },
             retainedMediaKeys = retainedMedia,
             identities = Array(leafCount) { group.memberIdentityHex(it) },
         )

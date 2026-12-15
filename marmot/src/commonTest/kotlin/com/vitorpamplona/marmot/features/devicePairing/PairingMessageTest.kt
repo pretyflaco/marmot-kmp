@@ -24,7 +24,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 
-/** "Messages": exact members, types and lengths, lowercase hex, `v` read first, 1024 bytes. */
+/** "Messages": exact members, types and lengths, lowercase hex, `v` read first, 10,240 bytes. */
 class PairingMessageTest {
     private val s = "01".repeat(32)
     private val mac = "05".repeat(32)
@@ -43,6 +43,10 @@ class PairingMessageTest {
                 PairingMessage.Reveal(s, "06".repeat(32), "08".repeat(32)),
                 PairingMessage.Confirm(s, false, null, null, mac),
                 PairingMessage.Confirm(s, true, "09".repeat(16), "0a".repeat(32), mac),
+                // Post-quantum leaf keys: ML-DSA-44's 1,312 bytes and the 4,096-byte limit, with a 48-byte ref.
+                PairingMessage.Confirm(s, true, "09".repeat(16), "0a".repeat(1_312), mac),
+                PairingMessage.Confirm(s, true, "09".repeat(255), "0a".repeat(4_096), mac),
+                PairingMessage.Request(s, "02".repeat(32), "03".repeat(48), "04".repeat(32)),
                 PairingMessage.Cancel(s, CancelReason.CANNOT_LINK),
                 PairingMessage.Cancel(s, CancelReason.parse("future_reason_2")!!),
             )
@@ -59,7 +63,7 @@ class PairingMessageTest {
     @Test
     fun malformedContentIsRejected() {
         assertEquals(PairingMessageError.UNKNOWN_KIND, error(457, """{"v":1}"""))
-        assertEquals(PairingMessageError.TOO_LARGE, error(456, """{"v":1,"session":"$s","reason":"${"a".repeat(1024)}"}"""))
+        assertEquals(PairingMessageError.TOO_LARGE, error(456, """{"v":1,"session":"$s","reason":"${"a".repeat(10_240)}"}"""))
         assertEquals(PairingMessageError.MALFORMED, error(456, "[1]"))
         assertEquals(PairingMessageError.MALFORMED, error(456, """{"v":1,"session":"$s","reason":"user","extra":1}"""))
         assertEquals(PairingMessageError.MALFORMED, error(456, """{"v":1,"session":"$s","session":"$s","reason":"user"}"""))
@@ -74,7 +78,7 @@ class PairingMessageTest {
         assertEquals(PairingMessageError.MALFORMED, error(455, """{"v":1,"session":"$s","from":"existing_device","mac":"$mac"}"""))
         assertEquals(PairingMessageError.MALFORMED, error(455, """{"v":1,"session":"$s","from":"existing_device","device_group":null,"signature_key":"0a0a","mac":"$mac"}"""))
         assertEquals(PairingMessageError.MALFORMED, error(455, """{"v":1,"session":"$s","from":"existing_device","device_group":"","signature_key":"0a0a","mac":"$mac"}"""))
-        assertEquals(PairingMessageError.MALFORMED, error(455, """{"v":1,"session":"$s","from":"existing_device","device_group":"09","signature_key":"${"0a".repeat(134)}","mac":"$mac"}"""))
+        assertEquals(PairingMessageError.MALFORMED, error(455, """{"v":1,"session":"$s","from":"existing_device","device_group":"09","signature_key":"${"0a".repeat(4_097)}","mac":"$mac"}"""))
         assertEquals(PairingMessageError.MALFORMED, error(455, """{"v":1,"session":"$s","from":"someone","mac":"$mac"}"""))
         assertEquals(PairingMessageError.MALFORMED, error(452, """{"v":1,"session":"$s","key_package_event":"$s","key_package_ref":"${"03".repeat(65)}","commitment":"$s"}"""))
     }

@@ -23,6 +23,7 @@ package com.vitorpamplona.marmot.features.deviceGroup
 import com.vitorpamplona.crypto.sha2.sha256
 import com.vitorpamplona.marmot.appComponents.NostrRoutingV1
 import com.vitorpamplona.marmot.foundation.appEvents.MarmotJson
+import com.vitorpamplona.marmot.mip01Groups.MlsCiphersuite
 import com.vitorpamplona.mls.codec.TlsReader
 import com.vitorpamplona.mls.codec.TlsWriter
 import com.vitorpamplona.mls.framing.WireFormat
@@ -95,18 +96,34 @@ data class GapFillClaim(
     }
 }
 
-/** Kind 459: `{"v":1,"from":…,"to":…,"want":N}`, N from 1 to 100, decoded exactly. */
+/**
+ * Kind 459, decoded exactly: version 1 `{"v":1,"from":…,"to":…,"want":N}` asks for `0x0001`, version 2
+ * `{"v":2,"from":…,"to":…,"want":N,"ciphersuite":"0x0020"}` for [ciphersuite]; N from 1 to 100.
+ * [content] writes version 1 for `0x0001` and version 2 for every other suite, as the spec asks.
+ */
 data class PrivateKeyPackageRequest(
     val from: HexKey,
     val to: HexKey,
     val want: Int,
+    /** The ciphersuite of the private KeyPackages asked for. */
+    val ciphersuite: Int = MlsCiphersuite.DEFAULT.id,
 ) {
+    /** The version-1 shape, kept so code compiled against it still links. */
+    @Deprecated("Use the constructor with ciphersuite. Removed in 3.0.0.", level = DeprecationLevel.HIDDEN)
+    constructor(from: HexKey, to: HexKey, want: Int) : this(from, to, want, MlsCiphersuite.DEFAULT.id)
+
     init {
         require(isSlotHex(from) && isSlotHex(to)) { "a private KeyPackage request names two slots" }
         require(want in 1..MAX_WANT) { "want must be 1 to $MAX_WANT" }
+        require(ciphersuite in 0..0xFFFF) { "a ciphersuite id is 16 bits" }
     }
 
-    fun content(): String = """{"v":1,"from":"$from","to":"$to","want":$want}"""
+    fun content(): String =
+        if (ciphersuite == MlsCiphersuite.DEFAULT.id) {
+            """{"v":1,"from":"$from","to":"$to","want":$want}"""
+        } else {
+            """{"v":2,"from":"$from","to":"$to","want":$want,"ciphersuite":"0x${ciphersuite.toString(16).padStart(4, '0')}"}"""
+        }
 
     companion object {
         const val KIND = MarmotDeviceGroupKinds.PRIVATE_KEY_PACKAGE_REQUEST
@@ -116,12 +133,18 @@ data class PrivateKeyPackageRequest(
         const val RETRY_SECS = 3600L
 
         private val SHAPE = Regex("""^\{"v":1,"from":"([0-9a-f]{64})","to":"([0-9a-f]{64})","want":([1-9][0-9]{0,2})\}$""")
+        private val SHAPE_V2 = Regex("""^\{"v":2,"from":"([0-9a-f]{64})","to":"([0-9a-f]{64})","want":([1-9][0-9]{0,2}),"ciphersuite":"0x([0-9a-f]{4})"\}$""")
 
         fun parse(content: String): PrivateKeyPackageRequest? {
-            val m = SHAPE.matchEntire(content) ?: return null
-            val (from, to, want) = m.destructured
+            SHAPE.matchEntire(content)?.let { m ->
+                val (from, to, want) = m.destructured
+                val n = want.toInt()
+                return if (n in 1..MAX_WANT) PrivateKeyPackageRequest(from, to, n) else null
+            }
+            val m = SHAPE_V2.matchEntire(content) ?: return null
+            val (from, to, want, suite) = m.destructured
             val n = want.toInt()
-            return if (n in 1..MAX_WANT) PrivateKeyPackageRequest(from, to, n) else null
+            return if (n in 1..MAX_WANT) PrivateKeyPackageRequest(from, to, n, suite.toInt(16)) else null
         }
     }
 }

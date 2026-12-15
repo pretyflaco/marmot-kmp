@@ -30,6 +30,7 @@ import com.vitorpamplona.marmot.appComponents.accountIdentityProof.AccountIdenti
 import com.vitorpamplona.marmot.appComponents.agentTextStream.AgentTextStreamQuicPolicyV1
 import com.vitorpamplona.marmot.groups.MarmotCapabilities
 import com.vitorpamplona.marmot.mip01Groups.MarmotGroupData
+import com.vitorpamplona.marmot.mip01Groups.MlsCiphersuite
 import com.vitorpamplona.mls.components.AppDataDictionary
 import com.vitorpamplona.mls.components.ComponentsList
 import com.vitorpamplona.mls.group.GroupView
@@ -154,6 +155,9 @@ object MarmotGroupPolicy : MlsGroupPolicy {
         check(AppComponentIds.LEAF_INSTANCE_V1 !in required) { "A GroupContext may not require 0x8013" }
     }
 
+    /** The group's ciphersuite, which a leaf's account proof names (`foundation/identity.md`). */
+    private fun suiteOf(group: GroupView): MlsCiphersuite = MlsCiphersuite.fromId(group.cipherSuite) ?: throw IllegalStateException("The group uses an unknown ciphersuite ${group.cipherSuite}")
+
     /**
      * `agent-text-stream-quic-v1.md`, "What clients keep doing": a client that
      * advertises `0x8006` validates its state on every Commit, so an older
@@ -197,14 +201,14 @@ object MarmotGroupPolicy : MlsGroupPolicy {
                 }
 
                 is Proposal.Update -> {
-                    AccountIdentityProofV2.leafProblem(proposal.leafNode)?.let { throw IllegalStateException("Update proposal: $it") }
+                    AccountIdentityProofV2.leafProblem(proposal.leafNode, suiteOf(resulting))?.let { throw IllegalStateException("Update proposal: $it") }
                 }
 
                 else -> {}
             }
         }
         val committerLeaf = resulting.leafNode(committerLeafIndex) ?: throw IllegalStateException("The committer holds no leaf in the resulting state")
-        AccountIdentityProofV2.leafProblem(committerLeaf)?.let { throw IllegalStateException("Committer leaf: $it") }
+        AccountIdentityProofV2.leafProblem(committerLeaf, suiteOf(resulting))?.let { throw IllegalStateException("Committer leaf: $it") }
     }
 
     /**
@@ -336,7 +340,7 @@ object MarmotGroupPolicy : MlsGroupPolicy {
         if (MarmotProtocolProfile.isCurrent(group.extensions)) {
             for (i in 0 until group.leafCount) {
                 val leaf = group.leafNode(i) ?: continue
-                AccountIdentityProofV2.leafProblem(leaf)?.let { throw IllegalStateException("Joined tree, leaf $i: $it") }
+                AccountIdentityProofV2.leafProblem(leaf, suiteOf(group))?.let { throw IllegalStateException("Joined tree, leaf $i: $it") }
             }
             validateAdminLeafCoupling(group.extensions, group)
         }

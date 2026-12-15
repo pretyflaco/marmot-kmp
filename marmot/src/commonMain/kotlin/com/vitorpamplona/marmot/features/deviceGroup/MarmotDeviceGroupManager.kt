@@ -66,6 +66,7 @@ import com.vitorpamplona.mls.codec.TlsWriter
 import com.vitorpamplona.mls.components.AppDataDictionary
 import com.vitorpamplona.mls.components.ComponentData
 import com.vitorpamplona.mls.components.ComponentsList
+import com.vitorpamplona.mls.crypto.MlsCipherSuite
 import com.vitorpamplona.mls.framing.MlsMessage
 import com.vitorpamplona.mls.framing.WireFormat
 import com.vitorpamplona.mls.group.GroupView
@@ -215,6 +216,18 @@ class MarmotDeviceGroupManager internal constructor(
 
     private fun deviceGroup(): MlsGroup? = cached?.trustedNostrGroupId?.let { groupManager.getGroup(it) }
 
+    /**
+     * The ciphersuite whose signature scheme this account's device tags are under: the trusted device
+     * group's (`device-tag-v1.md`), `0x0001` before there is one.
+     */
+    private fun tagSuite(): MlsCipherSuite = deviceGroup()?.cipherSuite ?: MlsCipherSuite.DEFAULT
+
+    /** The public `tag_signature_key` of a tag signing [seed] under [suite]. `0x0001` is Ed25519, as it always was. */
+    private fun tagPublicKey(
+        seed: ByteArray,
+        suite: MlsCipherSuite,
+    ): ByteArray = if (suite.id == MlsCipherSuite.DEFAULT.id) Ed25519.keyPairFromSeed(seed).publicKey else suite.signatureKeyPair(seed).publicKey
+
     suspend fun roster(): DeviceRosterV1? = trust().trustedNostrGroupId?.let { groupManager.getGroup(it) }?.let { DeviceRosterRules.rosterOf(it.view().extensions) }
 
     /** The answers queued for inbound traffic (hand-offs for requests): publish them in the device group. */
@@ -235,10 +248,10 @@ class MarmotDeviceGroupManager internal constructor(
         val view = deviceGroup()?.view() ?: return emptyList()
         val roster = DeviceRosterRules.rosterOf(view.extensions) ?: return emptyList()
         val tagKey = roster.device(t.ownSlot)?.tagSignatureKey ?: return emptyList()
-        if (tagKey != Ed25519.keyPairFromSeed(seed.hexToByteArray()).publicKey.toHexKey()) return emptyList()
+        if (tagKey != tagPublicKey(seed.hexToByteArray(), tagSuite()).toHexKey()) return emptyList()
         val ownLeaf = view.leafNode(view.myLeafIndex) ?: return emptyList()
-        if (DeviceTagV1.read(ownLeaf, roster) != DeviceTagV1.Claim.Device(t.ownSlot)) return emptyList()
-        val tag = DeviceTagV1.produce(roster.leafTagKey.hexToByteArray(), t.ownSlot.hexToByteArray(), signatureKey, seed.hexToByteArray())
+        if (DeviceTagV1.read(ownLeaf, roster, tagSuite()) != DeviceTagV1.Claim.Device(t.ownSlot)) return emptyList()
+        val tag = DeviceTagV1.produce(roster.leafTagKey.hexToByteArray(), t.ownSlot.hexToByteArray(), signatureKey, seed.hexToByteArray(), suite = tagSuite())
         return listOf(ComponentData(DeviceTagV1.COMPONENT_ID, tag.encode()))
     }
 
@@ -250,7 +263,7 @@ class MarmotDeviceGroupManager internal constructor(
         val view = groupManager.getGroup(nostrGroupId)?.view() ?: return emptyList()
         return (0 until view.leafCount).mapNotNull { i ->
             val leaf = view.leafNode(i) ?: return@mapNotNull null
-            if (view.memberIdentityHex(i) != signer.pubKey) null else i to DeviceTagV1.read(leaf, roster)
+            if (view.memberIdentityHex(i) != signer.pubKey) null else i to DeviceTagV1.read(leaf, roster, tagSuite())
         }
     }
 
@@ -263,10 +276,45 @@ class MarmotDeviceGroupManager internal constructor(
     private fun madeSlots(
         view: GroupView,
         roster: DeviceRosterV1,
+        suite: MlsCipherSuite = tagSuite(),
     ): Set<HexKey> =
         (0 until view.leafCount).mapNotNullTo(HashSet()) { i ->
-            view.leafNode(i)?.let { (DeviceTagV1.read(it, roster) as? DeviceTagV1.Claim.Device)?.slot }
+            view.leafNode(i)?.let { (DeviceTagV1.read(it, roster, suite) as? DeviceTagV1.Claim.Device)?.slot }
         }
+
+    /**
+     * The ciphersuites each made device's leaf in the trusted device group lists in
+     * `capabilities.ciphersuites`, by slot (`features/device-group.md`, "Private KeyPackages": the
+     * suites a sibling's stock is tracked for).
+     */
+    private suspend fun leafCiphersuites(): Map<HexKey, List<Int>> {
+        val roster = roster() ?: return emptyMap()
+        val view = deviceGroup()?.view() ?: return emptyMap()
+        val out = HashMap<HexKey, List<Int>>()
+        for (i in 0 until view.leafCount) {
+            val leaf = view.leafNode(i) ?: continue
+            val slot = (DeviceTagV1.read(leaf, roster, tagSuite()) as? DeviceTagV1.Claim.Device)?.slot ?: continue
+            out[slot] = leaf.capabilities.ciphersuites
+        }
+        return out
+    }
+
+    /**
+     * The ciphersuites a chat this device creates may run on: each of [supportedCiphersuites] that every
+     * `active` or `inactive` sibling leaf in the trusted device group lists ("Creating chats"), so an
+     * un-upgraded sibling is never stranded. `0x0001` always.
+     */
+    suspend fun chatCiphersuites(): List<Int> {
+        val listed = leafCiphersuites()
+        val siblings = eligibleSiblings(requireAddToAll = false).map { listed[it.slot].orEmpty() }
+        return supportedCiphersuites().filter { cs -> cs == MlsCiphersuite.DEFAULT.id || siblings.all { cs in it } }
+    }
+
+    /** The ciphersuite of a private KeyPackage this device issued, from its bundle. */
+    private fun PrivateKeyPackages.Issued.ciphersuite(): Int = runCatching { KeyPackageBundleCodec.decode(bundle).keyPackage.cipherSuite }.getOrDefault(MlsCiphersuite.DEFAULT.id)
+
+    /** The ciphersuite of a private KeyPackage a sibling handed this device. */
+    private fun PrivateKeyPackages.Held.ciphersuite(): Int = runCatching { KeyPackageUtils.decodeKeyPackage(keyPackage).cipherSuite }.getOrDefault(MlsCiphersuite.DEFAULT.id)
 
     /** [madeSlots] of the trusted device group; empty without one. */
     private suspend fun madeSlots(): Set<HexKey> {
@@ -295,6 +343,9 @@ class MarmotDeviceGroupManager internal constructor(
         val tagSeed: ByteArray,
     )
 
+    /** The ciphersuites this device runs: its manager's, else what its group manager lists. */
+    private fun supportedCiphersuites(): List<Int> = manager?.supportedCiphersuites ?: groupManager.supportedCiphersuites
+
     /** Memory only: a restart between the Confirm and the founding Add abandons the link. */
     private var founding: Founding? = null
 
@@ -302,30 +353,51 @@ class MarmotDeviceGroupManager internal constructor(
      * What this device's Confirm names: the trusted device group and its own leaf's signature key
      * there, or a fresh 16-byte group id and the key it will create the group with.
      */
-    suspend fun confirmTarget(): Pair<HexKey, HexKey> {
+    suspend fun confirmTarget(): Pair<HexKey, HexKey> = confirmTarget(MlsCiphersuite.DEFAULT)
+
+    /**
+     * Whether this device can link a KeyPackage of [ciphersuite]: it runs the suite, and a trusted
+     * device group it is in runs the same one (`features/device-group.md`, "Before answering").
+     * A request that fails this is one to end as `cannot_link` before answering it.
+     */
+    suspend fun canLink(ciphersuite: MlsCiphersuite): Boolean {
+        if (ciphersuite.engine == null || ciphersuite.id !in supportedCiphersuites()) return false
+        val nostrId = trust().trustedNostrGroupId ?: return true
+        return groupManager.getGroup(nostrId)?.cipherSuite?.id == ciphersuite.id
+    }
+
+    /**
+     * [confirmTarget] for a link whose confirmed KeyPackage is of [ciphersuite]. A device group's
+     * ciphersuite is that KeyPackage's (`features/device-group.md`, "Before answering"), so a group
+     * this device founds is created on it, and the key named is one of its signature scheme. A
+     * trusted device group of another suite cannot take the KeyPackage: refused.
+     */
+    suspend fun confirmTarget(ciphersuite: MlsCiphersuite): Pair<HexKey, HexKey> {
+        requireNotNull(ciphersuite.engine) { "ciphersuite ${ciphersuite.code} is not one this device runs" }
         val t = trust()
         t.trustedNostrGroupId?.let { nostrId ->
             val group = checkNotNull(groupManager.getGroup(nostrId)) { "the trusted device group is not loaded" }
+            require(group.cipherSuite.id == ciphersuite.id) { "the device group runs another ciphersuite than ${ciphersuite.code}" }
             val key = checkNotNull(group.view().leafNode(group.view().myLeafIndex)).signatureKey
             return group.groupId.toHexKey() to key.toHexKey()
         }
         val f =
-            founding ?: run {
+            founding?.takeIf { it.leaf.ciphersuite == ciphersuite } ?: run {
                 val tagSeed = RandomInstance.bytes(32)
                 val leafTagKey = RandomInstance.bytes(32)
                 val ownSlotBytes = ownSlot.hexToByteArray()
                 Founding(
                     groupId = RandomInstance.bytes(16),
                     leaf =
-                        CurrentProfileGroupFactory.newLeafIdentity(signer, MlsCiphersuite.DEFAULT, CurrentProfileGroupFactory.DEVICE_GROUP_SUPPORTED_COMPONENTS) { key ->
-                            listOf(ComponentData(DeviceTagV1.COMPONENT_ID, DeviceTagV1.produce(leafTagKey, ownSlotBytes, key, tagSeed).encode()))
+                        CurrentProfileGroupFactory.newLeafIdentity(signer, ciphersuite, CurrentProfileGroupFactory.DEVICE_GROUP_SUPPORTED_COMPONENTS) { key ->
+                            listOf(ComponentData(DeviceTagV1.COMPONENT_ID, DeviceTagV1.produce(leafTagKey, ownSlotBytes, key, tagSeed, suite = checkNotNull(ciphersuite.engine)).encode()))
                         },
                     leafTagKey = leafTagKey,
                     tagSeed = tagSeed,
                 ).also { founding = it }
             }
         return f.groupId.toHexKey() to
-            f.leaf.signatureKeyPair.publicKey
+            f.leaf.keyPair.publicKey
                 .toHexKey()
     }
 
@@ -435,12 +507,12 @@ class MarmotDeviceGroupManager internal constructor(
     ): HexKey {
         val f = checkNotNull(founding) { "No Confirm named a group to create" }
         check(
-            f.groupId.toHexKey() == link.deviceGroupId && f.leaf.signatureKeyPair.publicKey
+            f.groupId.toHexKey() == link.deviceGroupId && f.leaf.keyPair.publicKey
                 .toHexKey() == link.welcomeSenderKey,
         ) {
             "The link does not name the group this device offered to create"
         }
-        val tagKey = Ed25519.keyPairFromSeed(f.tagSeed)
+        val tagKey = tagPublicKey(f.tagSeed, checkNotNull(f.leaf.ciphersuite.engine))
         val ownEntry =
             DeviceEntryV1(
                 slot = ownSlot,
@@ -449,7 +521,7 @@ class MarmotDeviceGroupManager internal constructor(
                 client = client,
                 platform = platform,
                 linkedAt = now,
-                tagSignatureKey = tagKey.publicKey.toHexKey(),
+                tagSignatureKey = tagKey.toHexKey(),
                 historyKey = HistoryKeys.publicKeyHex(f.tagSeed),
             )
         val roster = DeviceRosterV1(f.leafTagKey.toHexKey(), listOf(ownEntry), ownRejectionsForRoster())
@@ -465,11 +537,12 @@ class MarmotDeviceGroupManager internal constructor(
         val group =
             MlsGroup.create(
                 identity = signer.pubKey.hexToByteArray(),
-                signingKey = f.leaf.signatureKeyPair.privateKey,
+                signingKey = f.leaf.keyPair.privateKey,
                 initialExtensions = listOf(dictionary.toExtension()),
                 leafExtensions = f.leaf.leafExtensions,
                 policy = MarmotGroupPolicy,
-                capabilities = MarmotCapabilities.currentProfileLeaf(),
+                capabilities = MarmotCapabilities.currentProfileLeaf(CurrentProfileGroupFactory.advertisedCiphersuites(f.leaf.ciphersuite, supportedCiphersuites())),
+                cipherSuite = checkNotNull(f.leaf.ciphersuite.engine),
                 requiredCapabilities = MarmotCapabilities.currentProfileRequired(),
                 groupId = f.groupId,
             )
@@ -555,7 +628,8 @@ class MarmotDeviceGroupManager internal constructor(
      */
     private fun linkTagSeed(bundle: KeyPackageBundle): ByteArray {
         val seed = bundle.signaturePrivateKey.copyOfRange(0, 32)
-        return if (Ed25519.keyPairFromSeed(seed).publicKey.contentEquals(bundle.keyPackage.leafNode.signatureKey)) seed else RandomInstance.bytes(32)
+        val suite = MlsCipherSuite.forIdOrNull(bundle.keyPackage.cipherSuite) ?: MlsCipherSuite.DEFAULT
+        return if (tagPublicKey(seed, suite).contentEquals(bundle.keyPackage.leafNode.signatureKey)) seed else RandomInstance.bytes(32)
     }
 
     /** Whether [keyPackageEventId] is the KeyPackage this device's pending link reserved. */
@@ -587,11 +661,11 @@ class MarmotDeviceGroupManager internal constructor(
             val view = group.view()
             val roster = checkNotNull(DeviceRosterRules.rosterOf(view.extensions))
             val entry = checkNotNull(roster.device(ownSlot)) { "The roster does not list this device" }
-            val tagPublic = Ed25519.keyPairFromSeed(seed).publicKey.toHexKey()
+            val tagPublic = tagPublicKey(seed, group.cipherSuite).toHexKey()
             // `Key binding`: no Commit changes a key the roster holds.
             check(entry.tagSignatureKey == null || entry.tagSignatureKey == tagPublic) { "The roster binds this device to another key" }
             val leaf = checkNotNull(view.leafNode(view.myLeafIndex))
-            val tag = DeviceTagV1.produce(roster.leafTagKey.hexToByteArray(), ownSlot.hexToByteArray(), leaf.signatureKey, seed)
+            val tag = DeviceTagV1.produce(roster.leafTagKey.hexToByteArray(), ownSlot.hexToByteArray(), leaf.signatureKey, seed, suite = group.cipherSuite)
             val updated = withOwnFields(entry, seed).copy(tagSignatureKey = tagPublic)
             val update = if (updated != entry) DeviceRosterUpdateV1(listOf(RosterOperationV1.SetDevice(updated))).encode() else null
             val staged =
@@ -618,7 +692,7 @@ class MarmotDeviceGroupManager internal constructor(
         val roster = DeviceRosterRules.rosterOf(view.extensions) ?: return false
         roster.device(t.ownSlot) ?: return false
         val leaf = view.leafNode(view.myLeafIndex) ?: return false
-        return DeviceTagV1.read(leaf, roster) != DeviceTagV1.Claim.Device(t.ownSlot)
+        return DeviceTagV1.read(leaf, roster, tagSuite()) != DeviceTagV1.Claim.Device(t.ownSlot)
     }
 
     // =================================================================================================
@@ -976,7 +1050,7 @@ class MarmotDeviceGroupManager internal constructor(
         val map = HashMap<Int, HexKey>()
         for (i in 0 until view.leafCount) {
             val leaf = view.leafNode(i) ?: continue
-            (DeviceTagV1.read(leaf, roster) as? DeviceTagV1.Claim.Device)?.let { map[i] = it.slot }
+            (DeviceTagV1.read(leaf, roster, tagSuite()) as? DeviceTagV1.Claim.Device)?.let { map[i] = it.slot }
         }
         epochClaims[group.epoch] = map
         while (epochClaims.size > EPOCH_CLAIMS_KEPT) epochClaims.remove(epochClaims.keys.first())
@@ -1052,10 +1126,10 @@ class MarmotDeviceGroupManager internal constructor(
         }
         val roster = DeviceRosterRules.rosterOf(group.view().extensions) ?: return
         val own = roster.device(t.ownSlot) ?: return
-        val tagKey = Ed25519.keyPairFromSeed(move.tagSigningSeed.hexToByteArray()).publicKey.toHexKey()
+        val tagKey = tagPublicKey(move.tagSigningSeed.hexToByteArray(), group.cipherSuite).toHexKey()
         if (own.tagSignatureKey != tagKey) return
         // The destination's Add set the key (marmot#521): the move waits for this device's first Commit there.
-        if (t.ownSlot !in madeSlots(group.view(), roster)) return
+        if (t.ownSlot !in madeSlots(group.view(), roster, group.cipherSuite)) return
         val m = manager
         if (m != null && m.lifecycle(move.nostrGroupId) != GroupLifecycleState.STABLE) return
 
@@ -1227,7 +1301,7 @@ class MarmotDeviceGroupManager internal constructor(
         val nostrId = trust().trustedNostrGroupId ?: return false
         val view = groupManager.getGroup(nostrId)?.view() ?: return false
         val leaf = view.leafNode(view.myLeafIndex) ?: return false
-        return roster()?.let { DeviceTagV1.read(leaf, it) } == DeviceTagV1.Claim.Device(ownSlot)
+        return roster()?.let { DeviceTagV1.read(leaf, it, tagSuite()) } == DeviceTagV1.Claim.Device(ownSlot)
     }
 
     /**
@@ -1252,7 +1326,7 @@ class MarmotDeviceGroupManager internal constructor(
             val sender =
                 if (epoch == group.epoch) {
                     val leaf = group.view().leafNode(senderLeafIndex) ?: return@withLock
-                    (DeviceTagV1.read(leaf, roster) as? DeviceTagV1.Claim.Device)?.slot ?: return@withLock
+                    (DeviceTagV1.read(leaf, roster, tagSuite()) as? DeviceTagV1.Claim.Device)?.slot ?: return@withLock
                 } else {
                     if (event.kind == MarmotDeviceGroupKinds.HEARTBEAT) return@withLock
                     epochClaims[epoch]?.get(senderLeafIndex) ?: return@withLock
@@ -1342,16 +1416,18 @@ class MarmotDeviceGroupManager internal constructor(
         toSlot: HexKey,
         count: Int,
         now: Long,
+        ciphersuite: MlsCiphersuite = MlsCiphersuite.DEFAULT,
     ): List<ByteArray> {
         val m = checkNotNull(manager)
         val kps = keyPackages()
-        val room = MAX_PRIVATE_PER_SIBLING - kps.issued.count { it.toSlot == toSlot && now < it.notAfter }
+        // The cap is per (sibling, ciphersuite) ("Private KeyPackages").
+        val room = MAX_PRIVATE_PER_SIBLING - kps.issued.count { it.toSlot == toSlot && now < it.notAfter && it.ciphersuite() == ciphersuite.id }
         val n = minOf(count, room)
         if (n <= 0) return emptyList()
         val issued = ArrayList<PrivateKeyPackages.Issued>()
         val messages = ArrayList<ByteArray>()
         repeat(n) {
-            val bundle = CurrentProfileGroupFactory.createKeyPackage(signer, false, MlsCiphersuite.DEFAULT, m.supportedComponents) { key -> ownTagComponents(key) }
+            val bundle = CurrentProfileGroupFactory.createKeyPackage(signer, false, ciphersuite, m.supportedComponents, false, null, m.supportedCiphersuites) { key -> ownTagComponents(key) }
             check(DeviceTagV1.entryOf(bundle.keyPackage.leafNode) != null) { "a private KeyPackage carries the issuer's tag" }
             val lifetime = checkNotNull(bundle.keyPackage.leafNode.lifetime)
             issued.add(PrivateKeyPackages.Issued(toSlot, bundle.keyPackage.reference().toHexKey(), lifetime.notBefore, lifetime.notAfter, now, KeyPackageBundleCodec.encode(bundle)))
@@ -1380,7 +1456,15 @@ class MarmotDeviceGroupManager internal constructor(
         fromSlot: HexKey,
         want: Int,
         now: Long,
-    ): OutboundGroupEvent = deviceGroupEvent(PrivateKeyPackageRequest.KIND, PrivateKeyPackageRequest(ownSlot, fromSlot, want).content(), now)
+    ): OutboundGroupEvent = requestKeyPackages(fromSlot, want, now, MlsCiphersuite.DEFAULT)
+
+    /** Asks [fromSlot] for [want] private KeyPackages of [ciphersuite] (459, version 2 past `0x0001`). */
+    suspend fun requestKeyPackages(
+        fromSlot: HexKey,
+        want: Int,
+        now: Long,
+        ciphersuite: MlsCiphersuite,
+    ): OutboundGroupEvent = deviceGroupEvent(PrivateKeyPackageRequest.KIND, PrivateKeyPackageRequest(ownSlot, fromSlot, want, ciphersuite.id).content(), now)
 
     /**
      * "Issuing": for each sibling whose stock (handed, unconsumed, before halfway) is below 5, issue
@@ -1391,12 +1475,19 @@ class MarmotDeviceGroupManager internal constructor(
         val roster = roster() ?: return emptyList()
         val made = madeSlots()
         val out = ArrayList<OutboundGroupEvent>()
+        val listed = leafCiphersuites()
+        val supported = supportedCiphersuites()
         for (device in roster.devices) {
             if (device.slot == ownSlot || device.slot !in made) continue
-            val stock = keyPackages().issued.count { it.toSlot == device.slot && now < it.halfway }
-            if (stock >= STOCK_LOW) continue
-            val packages = issue(device.slot, STOCK_TARGET - stock, now)
-            if (packages.isNotEmpty()) out.addAll(handOff(device.slot, packages, now))
+            // Stock per (sibling, ciphersuite): 0x0001 always, every other suite both leaves list.
+            val suites = supported.filter { it == MlsCiphersuite.DEFAULT.id || it in listed[device.slot].orEmpty() }
+            for (suiteId in suites) {
+                val suite = MlsCiphersuite.fromId(suiteId) ?: continue
+                val stock = keyPackages().issued.count { it.toSlot == device.slot && now < it.halfway && it.ciphersuite() == suiteId }
+                if (stock >= STOCK_LOW) continue
+                val packages = issue(device.slot, STOCK_TARGET - stock, now, suite)
+                if (packages.isNotEmpty()) out.addAll(handOff(device.slot, packages, now))
+            }
         }
         return out
     }
@@ -1411,7 +1502,9 @@ class MarmotDeviceGroupManager internal constructor(
         val kps = keyPackages()
         if (event.id in kps.answeredRequests) return
         keyPackageStore.save(kps.copy(answeredRequests = (kps.answeredRequests + event.id).takeLast(MAX_ANSWERED)))
-        val packages = issue(sender, request.want, now)
+        // A suite this device does not run gets no answer: never another suite's KeyPackages.
+        val suite = MlsCiphersuite.fromId(request.ciphersuite)?.takeIf { it.id in supportedCiphersuites() } ?: return
+        val packages = issue(sender, request.want, now, suite)
         if (packages.isNotEmpty()) outbox.addAll(handOff(sender, packages, now))
     }
 
@@ -1438,7 +1531,7 @@ class MarmotDeviceGroupManager internal constructor(
             // last-resort, and tagged as the sender's.
             if (credential !is Credential.Basic || credential.identity.toHexKey() != signer.pubKey) return
             if (kp.isLastResort() || now >= lifetime.notAfter || now < lifetime.notBefore) return
-            if (DeviceTagV1.read(kp.leafNode, roster) != DeviceTagV1.Claim.Device(sender)) return
+            if (DeviceTagV1.read(kp.leafNode, roster, tagSuite()) != DeviceTagV1.Claim.Device(sender)) return
             val ref = kp.reference().toHexKey()
             if (kps.used.any { it.ref == ref } || kps.held.any { it.ref == ref }) continue
             accepted.add(PrivateKeyPackages.Held(sender, ref, lifetime.notBefore, lifetime.notAfter, bytes))
@@ -1455,9 +1548,11 @@ class MarmotDeviceGroupManager internal constructor(
     private suspend fun takeHeld(
         slot: HexKey,
         now: Long,
+        ciphersuite: Int = MlsCiphersuite.DEFAULT.id,
     ): PrivateKeyPackages.Held? {
         val kps = keyPackages()
-        val pick = kps.held.filter { it.fromSlot == slot && now < it.notAfter }.minByOrNull { it.notAfter } ?: return null
+        // Only the chat's own suite: never a public KeyPackage or another suite's ("Sibling Welcomes").
+        val pick = kps.held.filter { it.fromSlot == slot && now < it.notAfter && it.ciphersuite() == ciphersuite }.minByOrNull { it.notAfter } ?: return null
         keyPackageStore.save(kps.copy(held = kps.held.filterNot { it.ref == pick.ref }, used = kps.used.filter { now < it.notAfter } + PrivateKeyPackages.Ref(pick.ref, pick.notAfter)))
         return pick
     }
@@ -1485,7 +1580,14 @@ class MarmotDeviceGroupManager internal constructor(
         val deviceGroupEvents: List<OutboundGroupEvent>,
         /** Siblings left out for lack of a private KeyPackage: ask them ([requestKeyPackages]). */
         val missing: List<HexKey>,
-    )
+        /** The chat's ciphersuite: what to ask [missing] for. */
+        val ciphersuite: Int = MlsCiphersuite.DEFAULT.id,
+    ) {
+        /** The shape before [ciphersuite], kept so code compiled against it still links. */
+        @Deprecated("Use the constructor with ciphersuite. Removed in 3.0.0.", level = DeprecationLevel.HIDDEN)
+        constructor(result: MarmotManager.SiblingAddResult, deviceGroupEvents: List<OutboundGroupEvent>, missing: List<HexKey>) :
+            this(result, deviceGroupEvents, missing, MlsCiphersuite.DEFAULT.id)
+    }
 
     /**
      * `Creating a chat`: a chat whose founding Add holds [invites] (other accounts' published
@@ -1498,25 +1600,40 @@ class MarmotDeviceGroupManager internal constructor(
         profile: GroupProfileV1?,
         invites: List<MarmotManager.MemberInvite>,
         now: Long,
+    ): SiblingAdd = createChat(nostrGroupId, chatRelays, profile, invites, now, MlsCiphersuite.DEFAULT)
+
+    /**
+     * [createChat] on [ciphersuite], which every invitee's KeyPackage must be of. A suite some sibling
+     * leaf does not list falls back to `0x0001` ([chatCiphersuites]): then the invitees must have
+     * `0x0001` KeyPackages instead.
+     */
+    suspend fun createChat(
+        nostrGroupId: HexKey,
+        chatRelays: List<String>,
+        profile: GroupProfileV1?,
+        invites: List<MarmotManager.MemberInvite>,
+        now: Long,
+        ciphersuite: MlsCiphersuite,
     ): SiblingAdd {
         val m = checkNotNull(manager)
-        m.createCurrentProfileGroup(nostrGroupId, chatRelays, profile)
+        val suite = if (ciphersuite.id in chatCiphersuites()) ciphersuite else MlsCiphersuite.DEFAULT
+        m.createCurrentProfileGroup(nostrGroupId, chatRelays, profile, ciphersuite = suite)
         val included = ArrayList<Pair<HexKey, PrivateKeyPackages.Held>>()
         val missing = ArrayList<HexKey>()
         if (ownLeafTagged()) {
             for (sibling in eligibleSiblings(requireAddToAll = false)) {
-                val held = takeHeld(sibling.slot, now)
+                val held = takeHeld(sibling.slot, now, suite.id)
                 if (held == null) missing.add(sibling.slot) else included.add(sibling.slot to held)
             }
         }
         // A chat with nobody picked and no sibling KeyPackage held is a group of one: nothing to commit.
         if (invites.isEmpty() && included.isEmpty()) {
-            return SiblingAdd(MarmotManager.SiblingAddResult(null, emptyList(), null), emptyList(), missing)
+            return SiblingAdd(MarmotManager.SiblingAddResult(null, emptyList(), null), emptyList(), missing, suite.id)
         }
         val normalized = m.groupRelays(nostrGroupId)
         val result = m.addWithSiblings(nostrGroupId, invites, included.map { it.second.keyPackage }, normalized)
         val events = siblingWelcomes(nostrGroupId, result.siblingWelcome, included, chatRelays, now)
-        return SiblingAdd(result, events, missing)
+        return SiblingAdd(result, events, missing, suite.id)
     }
 
     /**
@@ -1535,12 +1652,12 @@ class MarmotDeviceGroupManager internal constructor(
         if (leafClaims(nostrGroupId).any { it.second == DeviceTagV1.Claim.Device(slot) }) return null
         // A winning decline for this copy's admission holds every automatic sibling Add from it.
         if (declined(group.groupId.toHexKey())) return null
-        val held = takeHeld(slot, now) ?: return SiblingAdd(MarmotManager.SiblingAddResult(null, emptyList(), null), emptyList(), listOf(slot))
+        val held = takeHeld(slot, now, group.cipherSuite.id) ?: return SiblingAdd(MarmotManager.SiblingAddResult(null, emptyList(), null), emptyList(), listOf(slot), group.cipherSuite.id)
         val relayUrls = AppDataDictionary.fromExtensionsOrEmpty(group.view().extensions)[NostrRoutingV1.COMPONENT_ID]?.let { NostrRoutingV1.decode(it).relays }.orEmpty()
         val result = m.addWithSiblings(nostrGroupId, emptyList(), listOf(held.keyPackage), m.groupRelays(nostrGroupId))
         // The Commit's publication succeeded: this device owes the sibling the chat's history.
         if (result.siblingWelcome != null) owe(nostrGroupId, slot, now)
-        return SiblingAdd(result, siblingWelcomes(nostrGroupId, result.siblingWelcome, listOf(slot to held), relayUrls, now), emptyList())
+        return SiblingAdd(result, siblingWelcomes(nostrGroupId, result.siblingWelcome, listOf(slot to held), relayUrls, now), emptyList(), group.cipherSuite.id)
     }
 
     /**
@@ -1610,7 +1727,7 @@ class MarmotDeviceGroupManager internal constructor(
             if (target == null || target.status == DeviceStatusV1.LEAVING || target.status == DeviceStatusV1.MOVED) continue
             val leaf =
                 groupManager.getGroup(r.chat)?.view()?.let { v ->
-                    (0 until v.leafCount).mapNotNull { v.leafNode(it) }.firstOrNull { DeviceTagV1.read(it, roster) == DeviceTagV1.Claim.Device(r.toSlot) }
+                    (0 until v.leafCount).mapNotNull { v.leafNode(it) }.firstOrNull { DeviceTagV1.read(it, roster, tagSuite()) == DeviceTagV1.Claim.Device(r.toSlot) }
                 }
             if (leaf != null && leaf.leafNodeSource != LeafNodeSource.KEY_PACKAGE) continue
             val activity = lastActivity(r.toSlot)
@@ -1642,7 +1759,7 @@ class MarmotDeviceGroupManager internal constructor(
             if (!group.isLocalMember()) continue
             val view = group.view()
             val leaf = view.leafNode(view.myLeafIndex) ?: continue
-            if (DeviceTagV1.read(leaf, roster) == DeviceTagV1.Claim.Device(ownSlot)) continue
+            if (DeviceTagV1.read(leaf, roster, tagSuite()) == DeviceTagV1.Claim.Device(ownSlot)) continue
             val tag = ownTagComponents(leaf.signatureKey).singleOrNull() ?: continue
             val caps = view.leafCapabilities(view.myLeafIndex) ?: continue
             val dictionary = AppDataDictionary.fromExtensionsOrEmpty(leaf.extensions).with(tag.componentId, tag.data)
@@ -2176,7 +2293,7 @@ class MarmotDeviceGroupManager internal constructor(
                 val nostrId = trust().trustedNostrGroupId
                 val view = nostrId?.let { groupManager.getGroup(it) }?.view()
                 val leaf = view?.let { it.leafNode(it.myLeafIndex) }
-                val claim = leaf?.let { l -> roster()?.let { DeviceTagV1.read(l, it) } }
+                val claim = leaf?.let { l -> roster()?.let { DeviceTagV1.read(l, it, tagSuite()) } }
                 Log.d(TAG) { "${owedHistories.size} owed histories wait for this device's leaf to carry its tag (group ${view != null}, claim $claim, slot ${ownSlot.take(8)})" }
             }
             if (expired) saveWork()

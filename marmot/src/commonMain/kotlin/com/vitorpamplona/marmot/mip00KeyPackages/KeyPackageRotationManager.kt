@@ -98,6 +98,16 @@ class KeyPackageRotationManager(
     @Volatile
     var advertiseRatchetTreeReference: Boolean = false
 
+    /**
+     * The ciphersuite ids this device runs, `0x0001` always among them
+     * (`foundation/key-packages.md`, "Devices and publication slots"). Every KeyPackage it mints lists
+     * all of them in `capabilities.ciphersuites`; each one other than `0x0001` gets its own KeyPackage
+     * in the derived secondary slot of [KeyPackageSlots.deriveSuiteSlot]. Set by
+     * [com.vitorpamplona.marmot.client.MarmotManager.supportedCiphersuites].
+     */
+    @Volatile
+    var supportedCiphersuites: List<Int> = listOf(MlsCiphersuite.DEFAULT.id)
+
     private val mutex = Mutex()
     private val activeBundles = mutableMapOf<String, KeyPackageBundle>()
     private val pendingRotations = mutableSetOf<String>()
@@ -550,7 +560,7 @@ class KeyPackageRotationManager(
         // keypair for this KeyPackage alone, unrelated to the account key and the MLS keys.
         val wrapKey = if (AppComponentIds.NOSTR_WELCOME_WRAP_KEY_V1 in supportedComponents) XWing.generateKeyPair() else null
         val bundle =
-            CurrentProfileGroupFactory.createKeyPackage(signer, true, ciphersuite, supportedComponents, advertiseRatchetTreeReference, wrapKey) { key ->
+            CurrentProfileGroupFactory.createKeyPackage(signer, true, ciphersuite, supportedComponents, advertiseRatchetTreeReference, wrapKey, supportedCiphersuites) { key ->
                 leafComponents?.invoke(key).orEmpty()
             }
         mutex.withLock {
@@ -926,6 +936,52 @@ class KeyPackageRotationManager(
                             .orEmpty()
                     !advertised.containsAll(supported)
                 }.keys
+        }
+
+    /**
+     * The slots whose active KeyPackage lists fewer of [supportedCiphersuites] in its
+     * `capabilities.ciphersuites` than this device runs: a primary minted before a suite was turned
+     * on, which would hide the new secondary slot from inviters ("Capability advertising").
+     */
+    suspend fun slotsAdvertisingFewerCiphersuites(): Set<String> =
+        mutex.withLock {
+            val supported = supportedCiphersuites
+            activeBundles
+                .filterValues {
+                    !it.keyPackage.leafNode.capabilities.ciphersuites
+                        .containsAll(supported)
+                }.keys
+        }
+
+    /**
+     * The ciphersuite of the KeyPackages published in [dTagSlot]: the suite whose derived secondary
+     * slot of this device's primary slot it is, else `0x0001` (the primary slot, and every slot that
+     * is not a derived one).
+     */
+    suspend fun ciphersuiteOfSlot(dTagSlot: String): MlsCiphersuite =
+        mutex.withLock {
+            val primary = namedSlotDTags[KeyPackageUtils.PRIMARY_SLOT] ?: return@withLock MlsCiphersuite.DEFAULT
+            supportedCiphersuites
+                .asSequence()
+                .filter { it != MlsCiphersuite.DEFAULT.id }
+                .firstOrNull { KeyPackageSlots.deriveSuiteSlotHex(primary, it) == dTagSlot }
+                ?.let { MlsCiphersuite.fromId(it) }
+                ?: MlsCiphersuite.DEFAULT
+        }
+
+    /**
+     * The derived secondary slot of each supported ciphersuite other than `0x0001` that holds no
+     * active KeyPackage yet, keyed by ciphersuite; empty while the primary slot has none.
+     */
+    suspend fun secondarySlotsToFill(): Map<MlsCiphersuite, String> =
+        mutex.withLock {
+            val primary = namedSlotDTags[KeyPackageUtils.PRIMARY_SLOT] ?: return@withLock emptyMap()
+            if (primary !in activeBundles && primary !in pendingRotations) return@withLock emptyMap()
+            supportedCiphersuites
+                .filter { it != MlsCiphersuite.DEFAULT.id }
+                .mapNotNull { id -> MlsCiphersuite.fromId(id)?.let { it to KeyPackageSlots.deriveSuiteSlotHex(primary, id) } }
+                .filter { (_, slot) -> slot !in activeBundles && slot !in pendingRotations }
+                .toMap()
         }
 
     /**

@@ -20,7 +20,6 @@
  */
 package com.vitorpamplona.marmot.appComponents
 
-import com.vitorpamplona.crypto.curve25519.Ed25519
 import com.vitorpamplona.crypto.curve25519.Ed25519KeyPair
 import com.vitorpamplona.crypto.xwing.XWingKeyPair
 import com.vitorpamplona.marmot.appComponents.accountIdentityProof.AccountIdentityProofV2
@@ -28,9 +27,12 @@ import com.vitorpamplona.marmot.appComponents.agentTextStream.AgentTextStreamQui
 import com.vitorpamplona.marmot.groups.MarmotCapabilities
 import com.vitorpamplona.marmot.groups.MarmotGroupPolicy
 import com.vitorpamplona.marmot.mip01Groups.MlsCiphersuite
+import com.vitorpamplona.marmot.mip01Groups.MlsSignatureScheme
 import com.vitorpamplona.mls.components.AppDataDictionary
 import com.vitorpamplona.mls.components.ComponentData
 import com.vitorpamplona.mls.components.ComponentsList
+import com.vitorpamplona.mls.crypto.MlsCipherSuite
+import com.vitorpamplona.mls.crypto.SignatureKeyPair
 import com.vitorpamplona.mls.group.MlsGroup
 import com.vitorpamplona.mls.messages.KeyPackageBundle
 import com.vitorpamplona.mls.tree.Extension
@@ -108,11 +110,34 @@ object CurrentProfileGroupFactory {
      */
     val DEVICE_GROUP_SUPPORTED_COMPONENTS: List<Int> = SUPPORTED_COMPONENTS + listOf(AppComponentIds.DEVICE_ROSTER_V1, AppComponentIds.DEVICE_TAG_V1)
 
-    /** A leaf keypair plus the account proof authorizing it. */
+    /** A leaf keypair of [ciphersuite]'s signature scheme plus the account proof authorizing it. */
     class LeafIdentity(
-        val signatureKeyPair: Ed25519KeyPair,
+        val keyPair: SignatureKeyPair,
         val leafExtensions: List<Extension>,
-    )
+        val ciphersuite: MlsCiphersuite,
+    ) {
+        constructor(signatureKeyPair: Ed25519KeyPair, leafExtensions: List<Extension>) :
+            this(SignatureKeyPair(signatureKeyPair.privateKey, signatureKeyPair.publicKey), leafExtensions, MlsCiphersuite.DEFAULT)
+
+        /** [keyPair] as an Ed25519 pair, for a leaf of an Ed25519 suite such as `0x0001`. */
+        val signatureKeyPair: Ed25519KeyPair
+            get() {
+                check(ciphersuite.signatureScheme == MlsSignatureScheme.ED25519) { "a ${ciphersuite.code} leaf key is not Ed25519" }
+                return Ed25519KeyPair(keyPair.privateKey, keyPair.publicKey)
+            }
+    }
+
+    /**
+     * The ciphersuites a leaf of [ciphersuite] lists in `capabilities.ciphersuites`: every suite the
+     * device supports ([supported], `foundation/mls-protocol.md` "Capability advertisement"), and
+     * always [ciphersuite] itself. `[0x0001]` for a device that runs only `0x0001`.
+     */
+    fun advertisedCiphersuites(
+        ciphersuite: MlsCiphersuite,
+        supported: Collection<Int>,
+    ): List<Int> = (listOf(MlsCiphersuite.DEFAULT.id, ciphersuite.id) + supported).distinct().filter { it == ciphersuite.id || it == MlsCiphersuite.DEFAULT.id || MlsCipherSuite.forIdOrNull(it) != null }
+
+    private fun MlsCiphersuite.engineOrThrow(): MlsCipherSuite = engine ?: throw IllegalArgumentException("ciphersuite $code is not one Marmot runs")
 
     /**
      * Generate a leaf signature keypair and have [signer] authorize it.
@@ -137,7 +162,7 @@ object CurrentProfileGroupFactory {
         supportedComponents: List<Int>,
         leafComponents: (signatureKey: ByteArray) -> List<ComponentData>,
     ): LeafIdentity {
-        val keyPair = Ed25519.generateKeyPair()
+        val keyPair = ciphersuite.engineOrThrow().generateSignatureKeyPair()
         val proof = AccountIdentityProofV2.create(signer, ciphersuite, keyPair.publicKey)
 
         val dictionary =
@@ -148,7 +173,7 @@ object CurrentProfileGroupFactory {
                     ComponentData(AppComponentIds.ACCOUNT_IDENTITY_PROOF_V2, proof.encode()),
                 ) + leafComponents(keyPair.publicKey),
             )
-        return LeafIdentity(keyPair, listOf(dictionary.toExtension()))
+        return LeafIdentity(keyPair, listOf(dictionary.toExtension()), ciphersuite)
     }
 
     /**
@@ -187,7 +212,7 @@ object CurrentProfileGroupFactory {
         supportedComponents: List<Int>,
         joinsFromTreeReference: Boolean,
         leafComponents: (signatureKey: ByteArray) -> List<ComponentData>,
-    ): KeyPackageBundle = createKeyPackage(signer, lastResort, ciphersuite, supportedComponents, joinsFromTreeReference, null, leafComponents)
+    ): KeyPackageBundle = createKeyPackage(signer, lastResort, ciphersuite, supportedComponents, joinsFromTreeReference, null, leafComponents = leafComponents)
 
     /**
      * [createKeyPackage] carrying [welcomeWrapKey]'s public half as its `0x8014` entry
@@ -204,6 +229,8 @@ object CurrentProfileGroupFactory {
         supportedComponents: List<Int>,
         joinsFromTreeReference: Boolean,
         welcomeWrapKey: XWingKeyPair?,
+        /** The other ciphersuites the device supports, listed in the leaf's capabilities. */
+        supportedCiphersuites: Collection<Int> = emptyList(),
         leafComponents: (signatureKey: ByteArray) -> List<ComponentData>,
     ): KeyPackageBundle {
         val identity = signer.pubKey.hexToByteArray()
@@ -228,13 +255,41 @@ object CurrentProfileGroupFactory {
         // (see MarmotGroupPolicy.greaseCapabilities).
         return MlsGroup.createKeyPackage(
             identity = identity,
+            cipherSuite = ciphersuite.engineOrThrow(),
             policy = MarmotGroupPolicy,
-            leafSignatureKeyPair = leaf.signatureKeyPair,
+            leafSignatureKeyPair = leaf.keyPair,
             leafExtensions = leaf.leafExtensions,
-            capabilities = MarmotCapabilities.currentProfileKeyPackageLeaf(joinsFromTreeReference),
+            capabilities = MarmotCapabilities.currentProfileKeyPackageLeaf(joinsFromTreeReference, advertisedCiphersuites(ciphersuite, supportedCiphersuites)),
             keyPackageExtensions = keyPackageExtensions,
         )
     }
+
+    /** The signature before [createKeyPackage] took the supported ciphersuites, kept so code compiled against it still links. */
+    @Deprecated("Use the overload with supportedCiphersuites. Removed in 3.0.0.", level = DeprecationLevel.HIDDEN)
+    suspend fun createKeyPackage(
+        signer: NostrSigner,
+        lastResort: Boolean,
+        ciphersuite: MlsCiphersuite,
+        supportedComponents: List<Int>,
+        joinsFromTreeReference: Boolean,
+        welcomeWrapKey: XWingKeyPair?,
+        leafComponents: (signatureKey: ByteArray) -> List<ComponentData>,
+    ): KeyPackageBundle = createKeyPackage(signer, lastResort, ciphersuite, supportedComponents, joinsFromTreeReference, welcomeWrapKey, emptyList(), leafComponents)
+
+    /** The signature before [createGroup] took the supported ciphersuites, kept so code compiled against it still links. */
+    @Deprecated("Use the overload with supportedCiphersuites. Removed in 3.0.0.", level = DeprecationLevel.HIDDEN)
+    suspend fun createGroup(
+        signer: NostrSigner,
+        nostrGroupId: ByteArray,
+        relays: List<String>,
+        profile: GroupProfileV1?,
+        additionalAdmins: List<ByteArray>,
+        retention: MessageRetentionV1?,
+        encryptedMedia: EncryptedMediaPolicyV2?,
+        ciphersuite: MlsCiphersuite,
+        supportedComponents: List<Int>,
+        leafComponents: (signatureKey: ByteArray) -> List<ComponentData>,
+    ): MlsGroup = createGroup(signer, nostrGroupId, relays, profile, additionalAdmins, retention, encryptedMedia, ciphersuite, supportedComponents, emptyList(), leafComponents)
 
     /** The 2.x signature, kept so code compiled against it still links. */
     @Deprecated("Use the overload with supportedComponents. Removed in 3.0.0.", level = DeprecationLevel.HIDDEN)
@@ -306,6 +361,8 @@ object CurrentProfileGroupFactory {
         encryptedMedia: EncryptedMediaPolicyV2?,
         ciphersuite: MlsCiphersuite,
         supportedComponents: List<Int>,
+        /** The other ciphersuites the device supports, listed in the creator leaf's capabilities. */
+        supportedCiphersuites: Collection<Int> = emptyList(),
         leafComponents: (signatureKey: ByteArray) -> List<ComponentData>,
     ): MlsGroup {
         val identity = signer.pubKey.hexToByteArray()
@@ -323,14 +380,15 @@ object CurrentProfileGroupFactory {
 
         return MlsGroup.create(
             identity = identity,
-            signingKey = leaf.signatureKeyPair.privateKey,
+            signingKey = leaf.keyPair.privateKey,
             initialExtensions = listOf(dictionary.toExtension()),
             leafExtensions = leaf.leafExtensions,
             // The current profile shares Marmot's authorization rules but
             // advertises a different capability set, so both are named here.
             policy = MarmotGroupPolicy,
-            capabilities = MarmotCapabilities.currentProfileLeaf(),
+            capabilities = MarmotCapabilities.currentProfileLeaf(advertisedCiphersuites(ciphersuite, supportedCiphersuites)),
             requiredCapabilities = MarmotCapabilities.currentProfileRequired(),
+            cipherSuite = ciphersuite.engineOrThrow(),
         )
     }
 }

@@ -22,6 +22,7 @@ package com.vitorpamplona.marmot.groups
 
 import com.vitorpamplona.marmot.appComponents.agentTextStream.AgentTextStreamRoles
 import com.vitorpamplona.marmot.mip01Groups.MarmotGroupData
+import com.vitorpamplona.marmot.mip01Groups.MlsCiphersuite
 import com.vitorpamplona.mls.codec.TlsWriter
 import com.vitorpamplona.mls.components.AppDataDictionary
 import com.vitorpamplona.mls.group.MlsGroup
@@ -127,8 +128,12 @@ object MarmotCapabilities {
      * We stop at receive. `send` and `fanout` are retired roles, and a
      * client SHOULD stop advertising them.
      */
-    fun currentProfileLeaf(): Capabilities =
+    fun currentProfileLeaf(): Capabilities = currentProfileLeaf(listOf(MlsCiphersuite.DEFAULT.id))
+
+    /** [currentProfileLeaf] listing [ciphersuites] (the device's supported suites) in `capabilities.ciphersuites`. */
+    fun currentProfileLeaf(ciphersuites: List<Int>): Capabilities =
         Capabilities(
+            ciphersuites = ciphersuites,
             extensions =
                 listOf(
                     AppDataDictionary.EXTENSION_TYPE,
@@ -143,8 +148,14 @@ object MarmotCapabilities {
      * when [joinsFromTreeReference]. The marker is a property of one KeyPackage, so group leaves the
      * client builds later need not repeat it.
      */
-    fun currentProfileKeyPackageLeaf(joinsFromTreeReference: Boolean): Capabilities {
-        val leaf = currentProfileLeaf()
+    fun currentProfileKeyPackageLeaf(joinsFromTreeReference: Boolean): Capabilities = currentProfileKeyPackageLeaf(joinsFromTreeReference, listOf(MlsCiphersuite.DEFAULT.id))
+
+    /** [currentProfileKeyPackageLeaf] listing [ciphersuites] in `capabilities.ciphersuites`. */
+    fun currentProfileKeyPackageLeaf(
+        joinsFromTreeReference: Boolean,
+        ciphersuites: List<Int>,
+    ): Capabilities {
+        val leaf = currentProfileLeaf(ciphersuites)
         if (!joinsFromTreeReference) return leaf
         return leaf.copy(extensions = leaf.extensions + RATCHET_TREE_REFERENCE_CAPABILITY)
     }

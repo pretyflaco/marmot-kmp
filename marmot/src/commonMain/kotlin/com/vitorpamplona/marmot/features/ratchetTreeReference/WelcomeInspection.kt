@@ -22,7 +22,7 @@ package com.vitorpamplona.marmot.features.ratchetTreeReference
 
 import com.vitorpamplona.mls.codec.TlsReader
 import com.vitorpamplona.mls.codec.TlsWriter
-import com.vitorpamplona.mls.crypto.MlsCryptoProvider
+import com.vitorpamplona.mls.crypto.MlsCipherSuite
 import com.vitorpamplona.mls.framing.MlsMessage
 import com.vitorpamplona.mls.framing.WireFormat
 import com.vitorpamplona.mls.messages.GroupInfo
@@ -66,13 +66,14 @@ object WelcomeInspection {
         require(message.wireFormat == WireFormat.WELCOME) { "Expected a Welcome" }
         val welcome = Welcome.decodeTls(TlsReader(message.payload))
         require(welcome.cipherSuite == bundle.keyPackage.cipherSuite) { "The Welcome's ciphersuite is not the KeyPackage's" }
+        val suite = MlsCipherSuite.forId(welcome.cipherSuite)
         val ref = bundle.keyPackage.reference()
         val mine =
             requireNotNull(welcome.secrets.find { it.newMember.contentEquals(ref) }) {
                 "The Welcome holds no secrets for this KeyPackage"
             }
         val groupSecretsBytes =
-            MlsCryptoProvider.decryptWithLabel(
+            suite.decryptWithLabel(
                 bundle.initPrivateKey,
                 "Welcome",
                 welcome.encryptedGroupInfo,
@@ -81,18 +82,18 @@ object WelcomeInspection {
             )
         val groupSecrets = GroupSecrets.decodeTls(TlsReader(groupSecretsBytes))
         require(groupSecrets.psks.isEmpty()) { "A Welcome that folds in a PSK is not inspected here" }
-        val pskSecret = KeySchedule.pskSecret(emptyList())
+        val pskSecret = KeySchedule.pskSecret(emptyList(), suite)
         // RFC 9420 §8: member_secret = Extract(joiner_secret, psk_secret); welcome_secret = DeriveSecret(., "welcome").
-        val memberSecret = MlsCryptoProvider.hkdfExtract(groupSecrets.joinerSecret, pskSecret)
-        val welcomeSecret = MlsCryptoProvider.deriveSecret(memberSecret, "welcome")
-        val welcomeKey = MlsCryptoProvider.expandWithLabel(welcomeSecret, "key", ByteArray(0), MlsCryptoProvider.AEAD_KEY_LENGTH)
-        val welcomeNonce = MlsCryptoProvider.expandWithLabel(welcomeSecret, "nonce", ByteArray(0), MlsCryptoProvider.AEAD_NONCE_LENGTH)
-        val groupInfoBytes = MlsCryptoProvider.aeadDecrypt(welcomeKey, welcomeNonce, ByteArray(0), welcome.encryptedGroupInfo)
+        val memberSecret = suite.hkdfExtract(groupSecrets.joinerSecret, pskSecret)
+        val welcomeSecret = suite.deriveSecret(memberSecret, "welcome")
+        val welcomeKey = suite.expandWithLabel(welcomeSecret, "key", ByteArray(0), suite.aeadKeyLength)
+        val welcomeNonce = suite.expandWithLabel(welcomeSecret, "nonce", ByteArray(0), suite.aeadNonceLength)
+        val groupInfoBytes = suite.aeadDecrypt(welcomeKey, welcomeNonce, ByteArray(0), welcome.encryptedGroupInfo)
         val groupInfo = GroupInfo.decodeTls(TlsReader(groupInfoBytes))
         val context = TlsWriter()
         groupInfo.groupContext.encodeTls(context)
-        val epochSecrets = KeySchedule(context.toByteArray()).fromJoinerSecret(groupSecrets.joinerSecret, pskSecret)
-        val treeKey = RatchetTreeBlob.treeKeyFromExporterSecret(epochSecrets.exporterSecret)
+        val epochSecrets = KeySchedule(context.toByteArray(), suite).fromJoinerSecret(groupSecrets.joinerSecret, pskSecret)
+        val treeKey = RatchetTreeBlob.treeKeyFromExporterSecret(epochSecrets.exporterSecret, suite)
         memberSecret.fill(0)
         welcomeKey.fill(0)
         groupSecretsBytes.fill(0)

@@ -79,6 +79,7 @@ import com.vitorpamplona.marmot.groups.currentMarmotData
 import com.vitorpamplona.marmot.groups.selfRemoveSenders
 import com.vitorpamplona.marmot.mip00KeyPackages.KeyPackageBundleStore
 import com.vitorpamplona.marmot.mip00KeyPackages.KeyPackageRotationManager
+import com.vitorpamplona.marmot.mip00KeyPackages.KeyPackageSlots
 import com.vitorpamplona.marmot.mip00KeyPackages.KeyPackageUtils
 import com.vitorpamplona.marmot.mip00KeyPackages.buildCurrentProfileFrom
 import com.vitorpamplona.marmot.mip01Groups.MarmotGroupData
@@ -231,6 +232,25 @@ class MarmotManager(
 
     val groupManager = MlsGroupManager(store, this.supportedComponents)
     val keyPackageRotationManager = KeyPackageRotationManager(keyPackageStore, this.supportedComponents)
+
+    /**
+     * The MLS ciphersuite ids this client runs, `0x0001` first and always present
+     * (`foundation/key-packages.md`, "Devices and publication slots"). Only `0x0001` by default;
+     * adding the post-quantum `0x0020` makes every KeyPackage and refreshed leaf list it,
+     * [replaceStaleKeyPackages] publish a `0x0020` KeyPackage into its derived secondary slot, and
+     * [foundingCiphersuite] found groups on it when every invitee runs it. Set it before the first
+     * KeyPackage is published; a suite the engine cannot run is refused.
+     */
+    var supportedCiphersuites: List<Int> = listOf(MlsCiphersuite.DEFAULT.id)
+        set(value) {
+            val suites = (listOf(MlsCiphersuite.DEFAULT.id) + value).distinct()
+            for (id in suites) {
+                require(MlsCiphersuite.fromId(id)?.engine != null) { "ciphersuite 0x${id.toString(16).padStart(4, '0')} is not one this client runs" }
+            }
+            field = suites
+            groupManager.supportedCiphersuites = suites
+            keyPackageRotationManager.supportedCiphersuites = suites
+        }
     val subscriptionManager = MarmotSubscriptionManager(signer.pubKey)
     val inboundProcessor = MarmotInboundProcessor(groupManager, keyPackageRotationManager)
     val outboundProcessor = MarmotOutboundProcessor(groupManager)
@@ -1739,7 +1759,13 @@ class MarmotManager(
         profile: GroupProfileV1? = null,
         additionalAdmins: List<ByteArray> = emptyList(),
         retention: MessageRetentionV1? = null,
+        /**
+         * The group's ciphersuite, fixed for its lifetime: one of [supportedCiphersuites], and one every
+         * founding invitee has a KeyPackage of ([foundingCiphersuite] picks it).
+         */
+        ciphersuite: MlsCiphersuite = MlsCiphersuite.DEFAULT,
     ): HexKey {
+        require(ciphersuite.id in supportedCiphersuites) { "ciphersuite ${ciphersuite.code} is not turned on" }
         Log.d("MarmotManager") { "createCurrentProfileGroup($nostrGroupId): by ${signer.pubKey.take(8)}…" }
         val group =
             CurrentProfileGroupFactory.createGroup(
@@ -1750,8 +1776,9 @@ class MarmotManager(
                 additionalAdmins = additionalAdmins,
                 retention = retention,
                 encryptedMedia = null,
-                ciphersuite = MlsCiphersuite.DEFAULT,
+                ciphersuite = ciphersuite,
                 supportedComponents = supportedComponents,
+                supportedCiphersuites = supportedCiphersuites,
                 leafComponents = { key -> deviceGroups?.ownTagComponents(key).orEmpty() },
             )
         groupManager.adoptGroup(nostrGroupId, group)
@@ -1767,6 +1794,31 @@ class MarmotManager(
         deviceGroups?.onChatAdmitted(nostrGroupId, founded = true)
         return nostrGroupId
     }
+
+    /** The signature before [createCurrentProfileGroup] took a ciphersuite, kept so code compiled against it still links. */
+    @Deprecated("Use the overload with ciphersuite. Removed in 3.0.0.", level = DeprecationLevel.HIDDEN)
+    suspend fun createCurrentProfileGroup(
+        nostrGroupId: HexKey,
+        relays: List<String>,
+        profile: GroupProfileV1?,
+        additionalAdmins: List<ByteArray>,
+        retention: MessageRetentionV1?,
+    ): HexKey = createCurrentProfileGroup(nostrGroupId, relays, profile, additionalAdmins, retention, MlsCiphersuite.DEFAULT)
+
+    /**
+     * The ciphersuite to found a group with the accounts of [candidatesByAccount] on
+     * (`foundation/key-packages.md`, "Selection and lifecycle", step 3): this client's most preferred
+     * suite of [supportedCiphersuites] that every account's chosen logical devices have a fresh
+     * candidate of, else `0x0001`. [compatible] is the same check an invite applies.
+     */
+    fun foundingCiphersuite(
+        candidatesByAccount: Map<HexKey, List<KeyPackageEvent>>,
+        nowSeconds: Long = TimeUtils.now(),
+        compatible: (MlsKeyPackage) -> Boolean = { true },
+    ): MlsCiphersuite =
+        KeyPackageUtils
+            .foundingCiphersuite(candidatesByAccount, MlsCiphersuite.preferenceOrder(supportedCiphersuites), nowSeconds, compatible)
+            .let { MlsCiphersuite.fromId(it) ?: MlsCiphersuite.DEFAULT }
 
     /** A locally prepared commit, published and resolved. */
     class CommitPublication(
@@ -3085,7 +3137,9 @@ class MarmotManager(
     fun inviteCompatibility(nostrGroupId: HexKey): (MlsKeyPackage) -> Boolean {
         val group = groupManager.getGroup(nostrGroupId) ?: return { true }
         val required = ComponentsList.supportedOrRequired(group.appDataDictionary()).toSet()
-        return { keyPackage -> AccountDevicesV1.advertised(keyPackage.leafNode.extensions).containsAll(required) }
+        // "Selection and lifecycle", step 2: only a candidate of the group's own ciphersuite.
+        val suite = group.cipherSuite.id
+        return { keyPackage -> keyPackage.cipherSuite == suite && AccountDevicesV1.advertised(keyPackage.leafNode.extensions).containsAll(required) }
     }
 
     /** Whether [nostrGroupId] requires `marmot.group.account-devices.v1`. */
@@ -3823,6 +3877,22 @@ class MarmotManager(
     ): KeyPackageEvent = mintKeyPackageEventForSlot(keyPackageRotationManager.getOrCreateSlotDTag(slotName), relays, currentProfile)
 
     /**
+     * A new KeyPackage of [ciphersuite] in its slot of this device (`foundation/key-packages.md`,
+     * "Devices and publication slots"): the primary slot for `0x0001`, else the secondary slot
+     * derived from it. The primary must already list [ciphersuite]: publish it first
+     * ([generateKeyPackageEvent], [replaceStaleKeyPackages]). A device linking with its strongest
+     * suite names this one in its link request.
+     */
+    suspend fun generateKeyPackageEvent(
+        relays: List<NormalizedRelayUrl>,
+        ciphersuite: MlsCiphersuite,
+    ): KeyPackageEvent {
+        require(ciphersuite.id in supportedCiphersuites) { "ciphersuite ${ciphersuite.code} is not turned on" }
+        val primary = keyPackageRotationManager.getOrCreateSlotDTag(KeyPackageUtils.PRIMARY_SLOT)
+        return mintKeyPackageEventForSlot(KeyPackageSlots.slotFor(primary, ciphersuite.id), relays, currentProfile = true)
+    }
+
+    /**
      * Mint, sign and index a KeyPackage for an already-resolved d-tag slot.
      *
      * Both the first publication and every rotation go through here, and that
@@ -3839,7 +3909,7 @@ class MarmotManager(
         val identity = signer.pubKey.hexToByteArray()
         val bundle =
             if (currentProfile) {
-                keyPackageRotationManager.generateCurrentProfileKeyPackage(signer, dTag)
+                keyPackageRotationManager.generateCurrentProfileKeyPackage(signer, dTag, keyPackageRotationManager.ciphersuiteOfSlot(dTag))
             } else {
                 keyPackageRotationManager.generateKeyPackage(identity, dTag)
             }
@@ -3939,10 +4009,39 @@ class MarmotManager(
      * KeyPackage goes into the same slot, so it supersedes the old publication;
      * the old bundle stays retained (it was never consumed) until `not_after`.
      */
-    suspend fun replaceStaleKeyPackages(relays: List<NormalizedRelayUrl>): List<KeyPackageEvent> =
-        keyPackageRotationManager
-            .slotsAdvertisingLessThan(supportedComponents)
-            .map { slot -> mintKeyPackageEventForSlot(slot, relays, currentProfile = true) }
+    suspend fun replaceStaleKeyPackages(relays: List<NormalizedRelayUrl>): List<KeyPackageEvent> {
+        // A primary minted before a suite was turned on goes first: its capabilities are what
+        // pairs the new secondary slot with this device ("Devices and publication slots").
+        val stale = keyPackageRotationManager.slotsAdvertisingLessThan(supportedComponents) + keyPackageRotationManager.slotsAdvertisingFewerCiphersuites()
+        return stale.map { slot -> mintKeyPackageEventForSlot(slot, relays, currentProfile = true) } + generateSuiteKeyPackageEvents(relays)
+    }
+
+    /**
+     * Mint the first KeyPackage of each supported ciphersuite other than `0x0001` into its derived
+     * secondary slot `derive_suite_slot(d_primary, cs)` (`foundation/key-packages.md`), once the
+     * primary slot holds one; [replaceStaleKeyPackages] calls it. In a device group, a suite this
+     * device's own leaf there does not list yet waits for a self-update that lists it
+     * (`features/device-group.md`, "Slot announcements"): this commits one, and publishes the
+     * suite's KeyPackage only after it went out.
+     */
+    suspend fun generateSuiteKeyPackageEvents(relays: List<NormalizedRelayUrl>): List<KeyPackageEvent> {
+        val toFill = keyPackageRotationManager.secondarySlotsToFill()
+        if (toFill.isEmpty()) return emptyList()
+        val deviceGroupId = deviceGroups?.trust()?.trustedNostrGroupId?.takeIf { groupManager.isMember(it) }
+        if (deviceGroupId != null && groupManager.ownLeafMissingCiphersuites(deviceGroupId).any { id -> toFill.keys.any { it.id == id } }) {
+            val published =
+                try {
+                    commitAndPublish(deviceGroupId, groupRelays(deviceGroupId)) { groupManager.stageLeafRefresh(deviceGroupId) }.confirmed
+                } catch (e: Exception) {
+                    currentCoroutineContext().ensureActive()
+                    Log.w("MarmotManager", "Could not list the new ciphersuites in the device group", e)
+                    false
+                }
+            if (!published) return emptyList()
+        }
+        val listed = deviceGroupId?.let { id -> groupManager.ownLeafMissingCiphersuites(id) }.orEmpty()
+        return toFill.filterKeys { it.id !in listed }.values.map { slot -> mintKeyPackageEventForSlot(slot, relays, currentProfile = true) }
+    }
 
     // ── Stale own leaves (`app-components/README.md`, "Advertising support") ──
 

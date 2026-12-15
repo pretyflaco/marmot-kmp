@@ -20,6 +20,8 @@
  */
 package com.vitorpamplona.marmot.mip01Groups
 
+import com.vitorpamplona.mls.crypto.MlsCipherSuite
+
 /**
  * TLS `SignatureScheme` code points used by the RFC 9420 ciphersuites, as the
  * `0x`-prefixed four-digit lowercase hex that Marmot's proof events carry.
@@ -35,6 +37,9 @@ object MlsSignatureScheme {
     const val ECDSA_SECP256R1_SHA256 = "0x0403"
     const val ECDSA_SECP384R1_SHA384 = "0x0503"
     const val ECDSA_SECP521R1_SHA512 = "0x0603"
+
+    /** ML-DSA-44 (draft-ietf-tls-mldsa), the scheme of `0x0020`. */
+    const val MLDSA44 = "0x0904"
 }
 
 /**
@@ -61,11 +66,39 @@ enum class MlsCiphersuite(
     MLS_256_DHKEMP521_AES256GCM_SHA512_P521("0x0005", "SHA-512", 64, MlsSignatureScheme.ECDSA_SECP521R1_SHA512),
     MLS_256_DHKEMX448_CHACHA20POLY1305_SHA512_ED448("0x0006", "SHA-512", 64, MlsSignatureScheme.ED448),
     MLS_256_DHKEMP384_AES256GCM_SHA384_P384("0x0007", "SHA-384", 48, MlsSignatureScheme.ECDSA_SECP384R1_SHA384),
+
+    /** draft-ietf-mls-pq-ciphersuites: X-Wing, ChaCha20-Poly1305, SHA-384, ML-DSA-44. */
+    MLS_128_MLKEM768X25519_CHACHA20POLY1305_SHA384_MLDSA44("0x0020", "SHA-384", 48, MlsSignatureScheme.MLDSA44),
     ;
+
+    /** The 16-bit id. */
+    val id: Int get() = code.removePrefix("0x").toInt(16)
+
+    /** The engine's implementation of this suite, or null where mls-kmp runs no group on it. */
+    val engine: MlsCipherSuite? get() = MlsCipherSuite.forIdOrNull(id)
+
+    /** Whether this suite is post-quantum (every suite after `0x0001` that Marmot runs). */
+    val isPostQuantum: Boolean get() = engine?.isPostQuantum == true
 
     companion object {
         val DEFAULT = MLS_128_DHKEMX25519_AES128GCM_SHA256_ED25519
 
+        /** `0x0020`, the post-quantum suite Marmot runs. */
+        val PQ = MLS_128_MLKEM768X25519_CHACHA20POLY1305_SHA384_MLDSA44
+
         fun fromCode(code: String): MlsCiphersuite? = entries.find { it.code == code }
+
+        fun fromId(id: Int): MlsCiphersuite? = entries.find { it.id == id }
+
+        /**
+         * [supported] ordered from the creator's most to least preferred, keeping only the suites the
+         * engine runs: post-quantum first, `0x0001` last, as MDK's `preferred_ciphersuite_ids`; just
+         * `0x0001` when none is left.
+         */
+        fun preferenceOrder(supported: Collection<Int>): List<Int> {
+            val runnable = supported.distinct().filter { MlsCipherSuite.forIdOrNull(it) != null }
+            if (runnable.isEmpty()) return listOf(DEFAULT.id)
+            return runnable.sortedWith(compareBy<Int> { if (it == DEFAULT.id) 1 else 0 }.thenByDescending { it })
+        }
     }
 }
