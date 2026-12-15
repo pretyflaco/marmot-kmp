@@ -83,8 +83,8 @@ enum class RatchetTreeSendPolicy {
     INLINE,
 
     /**
-     * By reference when every added KeyPackage advertises `0xf2e1` and the inline Welcome would pass the
-     * Nostr binding's 64 KiB inline threshold ([INLINE_THRESHOLD_BYTES]), inline otherwise.
+     * By reference when every added KeyPackage advertises `0xf2e1` and the inline Welcome would pass
+     * [INLINE_THRESHOLD_BYTES], inline otherwise.
      */
     WHEN_LARGE,
 
@@ -93,8 +93,17 @@ enum class RatchetTreeSendPolicy {
     ;
 
     companion object {
-        /** `transports/nostr.md`: 65,536 bytes of the serialized gift-wrapped event. */
-        const val INLINE_THRESHOLD_BYTES = 65_536
+        /**
+         * 1 MiB of the serialized gift-wrapped event, MDK's `RATCHET_TREE_INLINE_THRESHOLD_BYTES`.
+         *
+         * `transports/nostr.md` suggests 65,536 bytes (strfry's default `maxEventSize`), but the same
+         * binding asks group and inbox relays to accept 2 MiB events, and a `0x0020` leaf with its
+         * `0x8011` proof is large enough that 64 KiB would send most post-quantum chats of four or
+         * more by reference. White Noise, since MDK #4301 and #4325, fetches such a tree on its own only
+         * from its deployment's servers and holds the invite for the user's consent otherwise, so a
+         * by-reference invite from us would wait. Matching MDK keeps those invites inline.
+         */
+        const val INLINE_THRESHOLD_BYTES = 1_048_576
 
         /** How long the inviter keeps the blob available after it releases a delivery: 30 days. */
         const val AVAILABILITY_SECS = 30L * 24 * 60 * 60

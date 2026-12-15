@@ -27,6 +27,7 @@ import com.vitorpamplona.marmot.features.ratchetTreeReference.RatchetTreeReferen
 import com.vitorpamplona.marmot.features.ratchetTreeReference.RatchetTreeSendPolicy
 import com.vitorpamplona.marmot.groups.MarmotCapabilities
 import com.vitorpamplona.marmot.mip00KeyPackages.KeyPackageUtils
+import com.vitorpamplona.marmot.mip01Groups.MlsCiphersuite
 import com.vitorpamplona.quartz.nip01Core.crypto.KeyPair
 import com.vitorpamplona.quartz.nip01Core.signers.NostrSignerInternal
 import com.vitorpamplona.quartz.nip59Giftwrap.seals.SealEvent
@@ -81,12 +82,15 @@ class MarmotRatchetTreeReferenceTest {
 
     private class Member(
         blobs: RatchetTreeBlobs?,
+        policy: RatchetTreeSendPolicy = RatchetTreeSendPolicy.WHEN_SUPPORTED,
+        suites: List<Int> = listOf(MlsCiphersuite.DEFAULT.id),
     ) {
         val signer = NostrSignerInternal(KeyPair())
         val manager =
             MarmotManager(signer, SnapshotStateStore(), SnapshotMessageStore(), SnapshotBundleStore(), publisher = ACCEPTING_RELAY).also {
+                it.supportedCiphersuites = suites
                 it.ratchetTreeBlobs = blobs
-                it.ratchetTreeSendPolicy = RatchetTreeSendPolicy.WHEN_SUPPORTED
+                it.ratchetTreeSendPolicy = policy
             }
         val pubKey get() = signer.pubKey
     }
@@ -150,6 +154,32 @@ class MarmotRatchetTreeReferenceTest {
             assertIs<MarmotIngestResult.Commit>(alice.manager.ingest(update.signedEvent))
             assertIs<MarmotIngestResult.Commit>(bob.manager.ingest(update.signedEvent))
             assertEquals(carol.manager.groupEpoch(nostrGroupId), bob.manager.groupEpoch(nostrGroupId))
+        }
+
+    @Test
+    fun aPostQuantumChatOfSixKeepsItsTreeInline() =
+        runBlocking<Unit> {
+            // A 0x0020 leaf carries an ML-DSA-44 key and signature, so this tree passes the binding's
+            // 64 KiB suggestion at about four members; MDK's 1 MiB threshold keeps it inline.
+            val server = MemoryBlobs()
+            val pqSuites = listOf(MlsCiphersuite.DEFAULT.id, MlsCiphersuite.PQ.id)
+            val alice = Member(server, RatchetTreeSendPolicy.WHEN_LARGE, pqSuites)
+            alice.manager.createCurrentProfileGroup(
+                nostrGroupId = nostrGroupId,
+                relays = listOf("wss://relay.invalid"),
+                profile = GroupProfileV1("trees", ""),
+                ciphersuite = MlsCiphersuite.PQ,
+            )
+            repeat(5) {
+                val invitee = Member(server, RatchetTreeSendPolicy.WHEN_LARGE, pqSuites)
+                invitee.manager.generateKeyPackageEvent(relays = emptyList())
+                val keyPackage = invitee.manager.generateKeyPackageEvent(relays = emptyList(), ciphersuite = MlsCiphersuite.PQ)
+                val (_, welcomes) = alice.manager.addMembers(nostrGroupId, listOf(keyPackage), emptyList())
+                assertNull(treeReference(invitee, welcomes.single().giftWrapEvent), "invite ${it + 1} carries its tree inline")
+                assertIs<MarmotIngestResult.JoinedGroup>(invitee.manager.ingest(welcomes.single().giftWrapEvent))
+            }
+            assertEquals(0, server.uploads)
+            assertEquals(6, alice.manager.memberPubkeys(nostrGroupId).size)
         }
 
     @Test
