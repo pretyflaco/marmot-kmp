@@ -22,6 +22,7 @@ package com.vitorpamplona.marmot.client
 
 import com.vitorpamplona.marmot.mip01Groups.MarmotGroupData
 import com.vitorpamplona.marmot.mip05PushNotifications.InMemoryPushStateStore
+import com.vitorpamplona.marmot.mip05PushNotifications.PushTokenFingerprint
 import com.vitorpamplona.marmot.mip05PushNotifications.TokenEncryption
 import com.vitorpamplona.quartz.marmot.mip05PushNotifications.NotificationRequestEvent
 import com.vitorpamplona.quartz.marmot.mip05PushNotifications.PushBase64
@@ -40,10 +41,12 @@ import com.vitorpamplona.quartz.nip01Core.core.toHexKey
 import com.vitorpamplona.quartz.nip01Core.crypto.KeyPair
 import com.vitorpamplona.quartz.nip01Core.crypto.Nip01Crypto
 import com.vitorpamplona.quartz.nip01Core.signers.NostrSignerInternal
+import com.vitorpamplona.quartz.utils.TimeUtils
 import kotlinx.coroutines.runBlocking
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNotEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -102,11 +105,16 @@ class MarmotPushCoordinatorTest {
             assertEquals(f.signer.pubKey, entry.memberIdHex)
             assertEquals(PushPlatform.APNS, entry.platform)
             assertEquals("wss://push.example.com", entry.relayHint)
-            assertEquals(PushSignedRecord.fingerprintOf(PushPlatform.APNS, deviceToken), entry.tokenFingerprint)
+            // Salted per (group_id, member_id), never the legacy unsalted hash (marmot#569).
+            val groupIdHex = assertNotNull(f.manager.mlsGroupIdHex(nostrGroupId))
+            assertEquals(
+                PushTokenFingerprint.of(groupIdHex.hexToByteArray(), f.signer.pubKey.hexToByteArray(), PushPlatform.APNS, deviceToken),
+                entry.tokenFingerprint,
+            )
+            assertNotEquals(PushSignedRecord.fingerprintOf(PushPlatform.APNS, deviceToken), entry.tokenFingerprint)
             assertEquals(PushSignedRecord.ENCRYPTED_TOKEN_BYTES, entry.encryptedToken.size)
 
             // The proof is what a peer actually checks, and it binds the group.
-            val groupIdHex = assertNotNull(f.manager.mlsGroupIdHex(nostrGroupId))
             assertTrue(entry.verifyOwner(groupIdHex, currentProfileGroup = false))
             assertFalse(entry.verifyOwner("00".repeat(16), currentProfileGroup = false))
         }
@@ -272,6 +280,9 @@ class MarmotPushCoordinatorTest {
             assertFalse(trigger.pubKey == f.signer.pubKey)
             assertEquals(1, trigger.tags.size)
             assertEquals(listOf("v", PushGossip.VERSION), trigger.tags.single().toList())
+            // created_at is random within the NIP-59 two-day past window (mdk#4445), not the send time.
+            val now = TimeUtils.now()
+            assertTrue(trigger.createdAt in (now - TimeUtils.twoDays() - 5)..(now + 5), "created_at ${trigger.createdAt} outside the window")
 
             val chunks = assertNotNull(Event.fromJson(trigger.toJson()).let { _ -> f.chunksOf(trigger) })
             assertEquals(4, chunks.size)

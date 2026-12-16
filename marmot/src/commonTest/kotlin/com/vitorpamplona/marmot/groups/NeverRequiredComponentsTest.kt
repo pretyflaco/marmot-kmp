@@ -44,7 +44,7 @@ class NeverRequiredComponentsTest {
 
     @Test
     fun `a GroupContext with neither is accepted`() {
-        validate(requiring(AppComponentIds.LAST_RESORT_KEY_PACKAGE))
+        validate(requiring(AppComponentIds.GROUP_ENCRYPTED_MEDIA_V2))
     }
 
     @Test

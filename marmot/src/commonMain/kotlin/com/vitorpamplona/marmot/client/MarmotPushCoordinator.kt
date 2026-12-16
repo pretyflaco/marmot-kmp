@@ -25,6 +25,7 @@ import com.vitorpamplona.marmot.mip05PushNotifications.InMemoryPushStateStore
 import com.vitorpamplona.marmot.mip05PushNotifications.MarmotPushStateStore
 import com.vitorpamplona.marmot.mip05PushNotifications.PushRecordStore
 import com.vitorpamplona.marmot.mip05PushNotifications.PushStateCodec
+import com.vitorpamplona.marmot.mip05PushNotifications.PushTokenFingerprint
 import com.vitorpamplona.marmot.mip05PushNotifications.TokenEncryption
 import com.vitorpamplona.quartz.marmot.mip05PushNotifications.NotificationRequestEvent
 import com.vitorpamplona.quartz.marmot.mip05PushNotifications.PushBase64
@@ -160,7 +161,8 @@ class MarmotPushCoordinator(
         if (forbidsV1(nostrGroupId)) return null
         val groupIdHex = manager.mlsGroupIdHex(nostrGroupId) ?: return null
         val leafIndex = manager.leafIndexOf(nostrGroupId, manager.signer.pubKey) ?: return null
-        val fingerprint = PushSignedRecord.fingerprintOf(platform, deviceToken)
+        // The group-scoped fingerprint of the record being revoked, never an unsalted hash (marmot#569).
+        val fingerprint = ownFingerprint(groupIdHex, platform, deviceToken)
 
         val ownerSig =
             proof(PushRecordKind.REMOVAL, groupIdHex, leafIndex, platform, serverPubKeyHex, fingerprint, ownerTsMillis)
@@ -222,7 +224,9 @@ class MarmotPushCoordinator(
         // either, which is why the spec keys dedup on the content hash.
         val ephemeral = RandomInstance.bytes(32)
         val ephemeralPubKey = Nip01Crypto.pubKeyCreate(ephemeral).toHexKey()
-        return RumorAssembler.assembleRumor(ephemeralPubKey, NotificationRequestEvent.build(padded))
+        // The rumor's created_at is random within the NIP-59 two-day past window, as MDK sets it
+        // (mdk#4445), so a decrypted trigger does not stamp the second its kind 445 was sent.
+        return RumorAssembler.assembleRumor(ephemeralPubKey, NotificationRequestEvent.build(padded, createdAt = TimeUtils.randomWithTwoDays()))
     }
 
     // ------------------------------------------------------------- consuming
@@ -362,7 +366,7 @@ class MarmotPushCoordinator(
     ): PushTokenEntry? {
         val groupIdHex = manager.mlsGroupIdHex(nostrGroupId) ?: return null
         val leafIndex = manager.leafIndexOf(nostrGroupId, manager.signer.pubKey) ?: return null
-        val fingerprint = PushSignedRecord.fingerprintOf(platform, deviceToken)
+        val fingerprint = ownFingerprint(groupIdHex, platform, deviceToken)
         val encryptedTokenBase64 =
             try {
                 TokenEncryption.encrypt(platform, deviceToken, serverPubKeyHex.hexToByteArray())
@@ -397,6 +401,17 @@ class MarmotPushCoordinator(
             ownerSig = ownerSig,
         )
     }
+
+    /**
+     * This device's `token_fingerprint` in the group [groupIdHex]: salted with the raw MLS group id
+     * and the account key ([PushTokenFingerprint], marmot#569), so its records in two groups or two
+     * accounts do not link.
+     */
+    private fun ownFingerprint(
+        groupIdHex: HexKey,
+        platform: PushPlatform,
+        deviceToken: ByteArray,
+    ): String = PushTokenFingerprint.of(groupIdHex.hexToByteArray(), manager.signer.pubKey.hexToByteArray(), platform, deviceToken)
 
     /**
      * Ask the account signer for the unpublished kind `451` proof.

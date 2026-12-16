@@ -70,11 +70,11 @@ class PeerPqKeyUnconfirmedException(
  *
  * - a KeyPackage of that account with a key outside the set, or with none, is refused until the
  *   user confirms ([checkKeyPackages], source [AlertSource.KEY_PACKAGE]);
- * - a Welcome whose tree holds a leaf of that account with a key outside the set is held, not
- *   joined ([welcomeConflicts], source [AlertSource.WELCOME]);
- * - a Commit that leaves such a leaf, or takes `0x8011` off a leaf that carried it, still applies
- *   (every member must agree on the epoch), and raises an alert ([scanGroup], source
- *   [AlertSource.COMMIT]).
+ * - a Welcome whose tree holds a leaf of that account with a key outside the set, or with no
+ *   verified key, is held, not joined ([welcomeConflicts], source [AlertSource.WELCOME]);
+ * - a Commit that leaves such a leaf, adds a leaf of that account with no verified key, or takes
+ *   `0x8011` off a leaf that carried it, still applies (every member must agree on the epoch), and
+ *   raises an alert ([scanGroup], source [AlertSource.COMMIT]).
  *
  * A leaf that moves from one pinned key to another (a device taking its account's key) raises
  * nothing; the key it left is superseded and leaves the set once no scanned leaf carries it.
@@ -252,8 +252,11 @@ class PeerPqKeyPins(
             .mapNotNull { leaf ->
                 if (leaf.account == ownAccount) return@mapNotNull null
                 val pin = pins[leaf.account] ?: return@mapNotNull null
-                if (leaf.pqPubKeyHash == null || leaf.pqPubKeyHash in pin) return@mapNotNull null
-                Alert(leaf.account, AlertKind.KEY_CHANGED, AlertSource.WELCOME, groupId, pin.pqPubKeyHash, leaf.pqPubKeyHash, now)
+                if (leaf.pqPubKeyHash in pin) return@mapNotNull null
+                // A leaf of a pinned account without a verified 0x8011 holds the Welcome as a different
+                // key does (marmot#564): an invalid optional proof counts as missing.
+                val kind = if (leaf.pqPubKeyHash == null) AlertKind.DOWNGRADE else AlertKind.KEY_CHANGED
+                Alert(leaf.account, kind, AlertSource.WELCOME, groupId, pin.pqPubKeyHash, leaf.pqPubKeyHash, now)
             }.distinctBy { it.key }
     }
 
@@ -302,7 +305,10 @@ class PeerPqKeyPins(
                         val moved = Pin(leaf.account, leaf.pqPubKeyHash, pin.pinnedAt, pin.confirmed, pin.pqPubKeyHashes, pin.superseded - leaf.pqPubKeyHash + before.pqPubKeyHash)
                         pinsFlow.value = pinsFlow.value + (leaf.account to moved)
                     }
-                } else if (raiseDowngrades && previous != null && before?.carried == true) {
+                } else if (raiseDowngrades && previous != null && (before?.carried == true || (before == null && pin != null))) {
+                    // A replacement that lost its verified 0x8011, or a new leaf of a pinned account
+                    // without one (an Add lacking v3, marmot#564). A routine replacement of a leaf that
+                    // never carried one raises nothing.
                     raised += Alert(leaf.account, AlertKind.DOWNGRADE, source, groupId, pin?.pqPubKeyHash, null, now)
                 }
             }

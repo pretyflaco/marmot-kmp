@@ -21,6 +21,7 @@
 package com.vitorpamplona.marmot.mip00KeyPackages
 
 import com.vitorpamplona.marmot.appComponents.AppComponentIds
+import com.vitorpamplona.marmot.appComponents.ComponentReceiverRules
 import com.vitorpamplona.marmot.appComponents.NostrWelcomeWrapKeyV1
 import com.vitorpamplona.marmot.appComponents.accountIdentityProof.AccountIdentityProofs
 import com.vitorpamplona.marmot.mip00KeyPackages.KeyPackageUtils.isCryptographicallyValid
@@ -605,6 +606,11 @@ object KeyPackageUtils {
         // `nostr-welcome-wrap-key-v1.md` "Validation": a malformed or unsupported wrap key, or a leaf
         // advertising 0x8014 with no entry, rejects the candidate (fail closed, no kind 444 downgrade).
         if (NostrWelcomeWrapKeyV1.presenceIn(keyPackage) is NostrWelcomeWrapKeyV1.Presence.Invalid) return false
+
+        // `app-components/README.md` "Which rules apply" and `account-identity-proof-v2.md`
+        // "Validation" (marmot#563, marmot#564): a non-empty last_resort marker, or an account proof in
+        // the KeyPackage's own dictionary instead of its leaf, excludes the candidate.
+        if (ComponentReceiverRules.keyPackageSelectionProblem(keyPackage.extensions) != null) return false
 
         // Current profile: the embedded LeafNode must actually advertise and
         // carry the account identity proof. The app_components TAG is only an

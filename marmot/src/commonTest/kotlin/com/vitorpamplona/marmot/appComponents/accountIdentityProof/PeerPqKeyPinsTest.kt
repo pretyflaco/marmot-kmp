@@ -86,6 +86,40 @@ class PeerPqKeyPinsTest {
         }
 
     @Test
+    fun aWelcomeLeafOfAPinnedAccountWithoutAVerifiedKeyIsAConflict() =
+        runTest {
+            val pins = PeerPqKeyPins(null, me)
+            pins.scanGroup(group, listOf(PeerPqKeyPins.LeafObservation(1, bob, k1)), PeerPqKeyPins.AlertSource.COMMIT)
+            // marmot#564: an invalid optional proof counts as missing, and missing v3 holds the Welcome.
+            val held = pins.welcomeConflicts("8".repeat(64), listOf(PeerPqKeyPins.LeafObservation(0, bob, null)))
+            assertEquals(PeerPqKeyPins.AlertKind.DOWNGRADE, held.single().kind)
+            // An unpinned account's leaf without a key holds nothing.
+            assertTrue(pins.welcomeConflicts("8".repeat(64), listOf(PeerPqKeyPins.LeafObservation(0, "c".repeat(64), null))).isEmpty())
+        }
+
+    @Test
+    fun anAddOfAPinnedAccountWithoutAKeyAlertsAndARoutineClassicalUpdateDoesNot() =
+        runTest {
+            val pins = PeerPqKeyPins(null, me)
+            val carol = "c".repeat(64)
+            // First scan: bob pinned through leaf 1, carol's leaf 2 never carried a key.
+            pins.scanGroup(group, listOf(PeerPqKeyPins.LeafObservation(1, bob, k1), PeerPqKeyPins.LeafObservation(2, carol, null)), PeerPqKeyPins.AlertSource.COMMIT)
+            // A Commit adds leaf 3 of bob without 0x8011: an Add lacking v3 (marmot#564).
+            val added =
+                pins.scanGroup(
+                    group,
+                    listOf(PeerPqKeyPins.LeafObservation(1, bob, k1), PeerPqKeyPins.LeafObservation(2, carol, null), PeerPqKeyPins.LeafObservation(3, bob, null)),
+                    PeerPqKeyPins.AlertSource.COMMIT,
+                )
+            assertEquals(PeerPqKeyPins.AlertKind.DOWNGRADE, added.single().kind)
+            assertEquals(bob, added.single().account)
+            // The pin stays: a Commit never replaces or clears it.
+            assertEquals(k1, pins.pinFor(bob)!!.pqPubKeyHash)
+            // Carol's leaf had no key before and has none now: nothing new.
+            assertTrue(pins.scanGroup(group, listOf(PeerPqKeyPins.LeafObservation(1, bob, k1), PeerPqKeyPins.LeafObservation(2, carol, null), PeerPqKeyPins.LeafObservation(3, bob, null)), PeerPqKeyPins.AlertSource.COMMIT).isEmpty())
+        }
+
+    @Test
     fun firstContactPinsEveryKeyOneSelectionShows() =
         runTest {
             val store = InMemoryPeerPqKeyPinStore()

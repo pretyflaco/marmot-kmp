@@ -863,6 +863,11 @@ class MlsGroupManager(
                 "the agent text stream component 0x8006 is retired: it is never added to the required components"
             }
         }
+        // `app-components/README.md`, "Opaque GroupContext updates" (marmot#563): a `remove` of an
+        // entry the GroupContext does not hold makes the Commit invalid at every member.
+        require(data != null || group.appDataDictionary().contains(componentId)) {
+            "the group holds no ${AppComponentIds.toHex(componentId)} state to remove"
+        }
         return stage(nostrGroupId) { clone ->
             if (data == null) clone.proposeAppDataRemoval(componentId) else clone.proposeAppDataUpdate(componentId, data)
             clone.commit()

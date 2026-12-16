@@ -23,6 +23,7 @@ package com.vitorpamplona.marmot.groups
 import com.vitorpamplona.marmot.appComponents.AccountDevicesV1
 import com.vitorpamplona.marmot.appComponents.AdminPolicyV1
 import com.vitorpamplona.marmot.appComponents.AppComponentIds
+import com.vitorpamplona.marmot.appComponents.ComponentReceiverRules
 import com.vitorpamplona.marmot.appComponents.DeviceRosterRules
 import com.vitorpamplona.marmot.appComponents.GroupContextComponents
 import com.vitorpamplona.marmot.appComponents.MarmotProtocolProfile
@@ -112,6 +113,7 @@ object MarmotGroupPolicy : MlsGroupPolicy {
         if (proposals.any { it.proposal is Proposal.ReInit } && DeviceRosterRules.rosterOf(group.extensions) != null) {
             throw IllegalStateException("authorization_failed: a device group never takes a ReInit")
         }
+        ComponentReceiverRules.validateProposals(group, proposals)
         AccountDevicesV1.validateProposals(group, proposals)
         rejectAdminSelfRemoves(group, proposals)
         enforceAuthorizedProposalSet(group, proposals, committerLeafIndex)
@@ -133,7 +135,10 @@ object MarmotGroupPolicy : MlsGroupPolicy {
      * - the retired agent text stream's `0x8006` state, when the group still
      *   carries it, is valid (`agent-text-stream-quic-v1.md`, "Validation");
      * - every GroupContext component the commit wrote holds bytes its decoder
-     *   accepts ([GroupContextComponents]), as MDK validates each AppDataUpdate.
+     *   accepts ([GroupContextComponents]), as MDK validates each AppDataUpdate;
+     * - the dictionary rules every member applies whatever it supports
+     *   ([ComponentReceiverRules]): required state stays, no unrequirable id is
+     *   required, and an added KeyPackage's own dictionary is well placed.
      */
     override fun validateResultingState(
         parentExtensions: List<Extension>,
@@ -148,6 +153,7 @@ object MarmotGroupPolicy : MlsGroupPolicy {
         validateAgentTextStreamState(resulting)
         GroupContextComponents.validateChanged(parentExtensions, resulting.extensions)
         rejectNeverRequired(resulting.extensions)
+        ComponentReceiverRules.validateResultingState(parentExtensions, proposals, resulting.extensions)
     }
 
     /**
@@ -359,6 +365,7 @@ object MarmotGroupPolicy : MlsGroupPolicy {
         DeviceRosterRules.validateJoinedState(group)
         AccountDevicesV1.validateJoinedState(group, groupInfoExtensions)
         rejectNeverRequired(group.extensions)
+        ComponentReceiverRules.validateJoinedState(group.extensions, groupInfoExtensions)
         if (MarmotProtocolProfile.isCurrent(group.extensions)) {
             val required = AccountIdentityProofs.requiredBy(group.extensions)
             val suite = suiteOf(group)

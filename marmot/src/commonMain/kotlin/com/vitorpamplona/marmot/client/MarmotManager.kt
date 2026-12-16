@@ -34,6 +34,7 @@ import com.vitorpamplona.marmot.WelcomeResult
 import com.vitorpamplona.marmot.appComponents.AccountDevicesV1
 import com.vitorpamplona.marmot.appComponents.AdminPolicyV1
 import com.vitorpamplona.marmot.appComponents.AppComponentIds
+import com.vitorpamplona.marmot.appComponents.ComponentReceiverRules
 import com.vitorpamplona.marmot.appComponents.CurrentProfileGroupFactory
 import com.vitorpamplona.marmot.appComponents.EncryptedMediaPolicyV2
 import com.vitorpamplona.marmot.appComponents.EncryptedMediaReferenceV2
@@ -1243,6 +1244,9 @@ class MarmotManager(
                 // and missing, rejects the candidate before the Commit, never a silent kind 444.
                 (NostrWelcomeWrapKeyV1.presenceIn(kp) as? NostrWelcomeWrapKeyV1.Presence.Invalid)?.let {
                     throw IllegalArgumentException("KeyPackage rejected: ${it.reason}")
+                }
+                ComponentReceiverRules.keyPackageSelectionProblem(kp.extensions)?.let {
+                    throw IllegalArgumentException("KeyPackage rejected: $it")
                 }
                 // `account-identity-proof-v3.md`, local scope: every proof a KeyPackage this device
                 // invites carries must verify, a 0x8011 included; and a current-profile KeyPackage
