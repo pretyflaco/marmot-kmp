@@ -967,6 +967,63 @@ class KeyPackageRotationManager(
         }
 
     /**
+     * The slots whose active KeyPackage lists in its `capabilities.ciphersuites` a suite other than
+     * `0x0001` that this device no longer runs: a primary minted while a suite it has since turned off
+     * was on. `foundation/key-packages.md`, "Stopping publication": a device that stops supporting
+     * `cs` omits it from subsequent `d_primary` KeyPackages.
+     */
+    suspend fun slotsAdvertisingDroppedCiphersuites(): Set<String> =
+        mutex.withLock {
+            val supported = supportedCiphersuites.toSet()
+            activeBundles
+                .filterValues { bundle ->
+                    bundle.keyPackage.cipherSuite in supported &&
+                        bundle.keyPackage.leafNode.capabilities.ciphersuites
+                            .any { it != MlsCiphersuite.DEFAULT.id && it != bundle.keyPackage.cipherSuite && it !in supported }
+                }.keys
+        }
+
+    /**
+     * The slots whose active KeyPackage is of a ciphersuite this device no longer runs: the secondary
+     * slot of a suite it turned off. `foundation/key-packages.md`, "Stopping publication": the device
+     * deletes `derive_suite_slot(d_primary, cs)` with the transport's deletion mechanism, then
+     * [retireSlots] them.
+     */
+    suspend fun slotsOfDroppedCiphersuites(): Set<String> =
+        mutex.withLock {
+            val supported = supportedCiphersuites.toSet()
+            activeBundles.filterValues { it.keyPackage.cipherSuite !in supported }.keys
+        }
+
+    /**
+     * Stop publishing into [slots], whose deletion a relay took: each leaves the active slots and
+     * the pending rotations, so no pass mints into it again. Its keys move to the retained bundles,
+     * as a displaced KeyPackage's do: deletion does not revoke, and a Welcome built from a copy
+     * fetched before it still opens until the KeyPackage's `not_after`.
+     */
+    suspend fun retireSlots(slots: Collection<String>) =
+        mutex.withLock {
+            var changed = false
+            for (slot in slots) {
+                val retired = activeBundles.remove(slot) ?: continue
+                changed = true
+                pendingRotations.remove(slot)
+                val eventIds = eventIdToSlot.entries.filter { it.value == slot }.map { it.key }
+                for (eventId in eventIds) {
+                    eventIdToSlot.remove(eventId)
+                    retainedBundles.remove(eventId)
+                    retainedBundles[eventId] = retired
+                    retainedInfo[eventId] = RetainedInfo(slot = slot, consumed = false, replacedAt = null)
+                }
+            }
+            if (changed) {
+                pruneExpiredRetainedUnlocked()
+                evictOverflowUnlocked()
+                persistUnlocked()
+            }
+        }
+
+    /**
      * The ciphersuite of the KeyPackages published in [dTagSlot]: the suite whose derived secondary
      * slot of this device's primary slot it is, else `0x0001` (the primary slot, and every slot that
      * is not a derived one).

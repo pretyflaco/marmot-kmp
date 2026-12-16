@@ -4100,8 +4100,41 @@ class MarmotManager(
         val stale =
             keyPackageRotationManager.slotsAdvertisingLessThan(advertisedComponents) +
                 keyPackageRotationManager.slotsWithStalePqKey(pqKey) +
-                keyPackageRotationManager.slotsAdvertisingFewerCiphersuites()
+                keyPackageRotationManager.slotsAdvertisingFewerCiphersuites() +
+                // And one minted while a suite this device has since turned off was on: it would still
+                // pair that suite's secondary slot with this device ("Stopping publication").
+                keyPackageRotationManager.slotsAdvertisingDroppedCiphersuites()
         return stale.map { slot -> mintKeyPackageEventForSlot(slot, relays, currentProfile = true) } + generateSuiteKeyPackageEvents(relays)
+    }
+
+    /**
+     * The NIP-09 deletion of every KeyPackage slot of a ciphersuite this device no longer runs (one
+     * [supportedCiphersuites] dropped), signed; null when there is none. `foundation/key-packages.md`,
+     * "Stopping publication": a device that stops supporting `cs` while signed in deletes
+     * `derive_suite_slot(d_primary, cs)`, and [replaceStaleKeyPackages] omits `cs` from its next
+     * primary KeyPackage. Publish it, then call [confirmDroppedCiphersuiteSlotsDeleted]; until then
+     * the slots stay active and the next pass builds the deletion again.
+     */
+    suspend fun droppedCiphersuiteSlotDeletion(): DeletionRequestEvent? {
+        val slots = keyPackageRotationManager.slotsOfDroppedCiphersuites()
+        if (slots.isEmpty()) return null
+        return signer.sign(
+            eventTemplate<DeletionRequestEvent>(DeletionRequestEvent.KIND, "") {
+                slots.sorted().forEach { add(arrayOf("a", "${KeyPackageEvent.KIND}:${signer.pubKey}:$it")) }
+                add(arrayOf("k", KeyPackageEvent.KIND.toString()))
+            },
+        )
+    }
+
+    /**
+     * A relay took [deletion] ([droppedCiphersuiteSlotDeletion]): the slots it names are no longer
+     * published into. Their keys stay until each KeyPackage's `not_after`, since deletion does not
+     * revoke a copy an inviter already fetched.
+     */
+    suspend fun confirmDroppedCiphersuiteSlotsDeleted(deletion: DeletionRequestEvent) {
+        val prefix = "${KeyPackageEvent.KIND}:${signer.pubKey}:"
+        val slots = deletion.tags.mapNotNull { tag -> tag.takeIf { it.size >= 2 && it[0] == "a" && it[1].startsWith(prefix) }?.get(1)?.removePrefix(prefix) }
+        keyPackageRotationManager.retireSlots(slots.filter { it in keyPackageRotationManager.slotsOfDroppedCiphersuites() })
     }
 
     /**

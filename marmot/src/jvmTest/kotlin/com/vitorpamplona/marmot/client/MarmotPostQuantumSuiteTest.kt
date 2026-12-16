@@ -39,6 +39,7 @@ import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
+import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
@@ -119,6 +120,42 @@ class MarmotPostQuantumSuiteTest {
             assertNull(KeyPackageUtils.canonicalSlot(secondary, listOf(secondary)))
             // Nothing more to publish until a Welcome consumes one.
             assertTrue(bob.manager.replaceStaleKeyPackages(emptyList()).isEmpty())
+        }
+
+    @Test
+    fun turningTheSuiteOffDeletesItsSlotAndReplacesThePrimary() =
+        runBlocking<Unit> {
+            val bob = Member(listOf(1, pq.id))
+            val (primary, secondary) = bob.publish()
+            assertNull(bob.manager.droppedCiphersuiteSlotDeletion(), "nothing to delete while the suite is on")
+
+            bob.manager.supportedCiphersuites = listOf(1)
+            val deletion = assertNotNull(bob.manager.droppedCiphersuiteSlotDeletion())
+            assertEquals(listOf("${KeyPackageEvent.KIND}:${bob.pubKey}:${secondary.dTag()}"), deletion.tags.filter { it[0] == "a" }.map { it[1] })
+            // An inviter drops the deleted slot: the device is its primary alone.
+            val ranked = KeyPackageUtils.rankedCandidates(listOf(primary, secondary, deletion), bob.pubKey, TimeUtils.now()) { true }
+            assertEquals(listOf(primary.id), ranked.map { it.event.id })
+            // The primary is replaced in its own slot, without the suite.
+            val replaced = bob.manager.replaceStaleKeyPackages(emptyList())
+            assertEquals(listOf(primary.dTag()), replaced.map { it.dTag() })
+            assertEquals(
+                listOf(1),
+                replaced
+                    .single()
+                    .decoded()
+                    .leafNode.capabilities.ciphersuites,
+            )
+
+            // Once a relay took the deletion, the slot is not deleted or minted into again.
+            bob.manager.confirmDroppedCiphersuiteSlotsDeleted(deletion)
+            assertNull(bob.manager.droppedCiphersuiteSlotDeletion())
+            assertTrue(bob.manager.replaceStaleKeyPackages(emptyList()).isEmpty())
+
+            // Turned back on, the suite gets its derived slot back.
+            bob.manager.supportedCiphersuites = listOf(1, pq.id)
+            val again = bob.manager.replaceStaleKeyPackages(emptyList())
+            assertEquals(listOf("0x0001", "0x0020"), again.map { it.mlsCiphersuite() })
+            assertEquals(secondary.dTag(), again[1].dTag())
         }
 
     @Test
