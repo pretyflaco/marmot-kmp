@@ -38,3 +38,34 @@ Amethyst harness pin), and what this library does about it.
 - MDK does not yet apply the full #563 opaque rules (a Remove of an absent entry, one operation per
   id); a wn Commit that breaks them would be refused here and accepted by wn.
 - ReInit (`0x8010`) validation from #563 waits for ReInit.
+
+## Verification
+
+marmot-kmp `:marmot:jvmTest` and `:marmot:testAndroidHostTest` pass (new: `ComponentReceiverRulesTest`,
+`PushTokenFingerprintTest`, two `PeerPqKeyPinsTest` cases, the salted fingerprint and fuzzed trigger
+in `MarmotPushCoordinatorTest`). Amethyst's headless harness against MDK master `fbe0dcaf` (matrix
+cell B): every failure left is on the wn side:
+
+- 70 / 88: MDK from #4325 fetches an invitation's tree automatically only from the deployment's own
+  Blossom servers (White Noise's are `blossom.divine.video` and `blossom.ditto.pub`) and holds a
+  Welcome that names another host until the user consents (`accept_external_tree_invite`, in the
+  app bindings, not in wn-cli). An Amethyst invite by reference to a White Noise user therefore
+  waits for that user's consent unless the tree sits on one of those hosts.
+- 82: MDK caps a Commit at 64 KiB on a relay that states no limit (mdk#2332); ten 0x0020 Adds
+  (about 14 KiB per KeyPackage) do not fit, and wn-cli does not split an invite. The harness now
+  adds the rest one per Commit when wn refuses, and the test passes.
+- 127-136: wn's kind 478 sends and the leaf refresh after it adopts a seed run on wn's own
+  maintenance schedule; the same tests pass when run alone and fail at random points in the full
+  sequence (Amethyst's report has the evidence).
+
+The store releases of White Noise (Android 2026.11.17 = MDK 0.17.0, iOS 2026.11.23 = 0.19.0,
+Android 2026.12.7 = 0.22.0) add:
+
+- A group amy founds alone requires `0x8011` (account-identity-proof-v3.md, "New group creation"),
+  and MDK publishes KeyPackages with a `0x8011` proof only from 0.24 (mdk#4210), so amy cannot add
+  any released White Noise to it later; Amethyst now names the reason (`lacks_pq_identity`, the
+  app's "their app does not support it yet") instead of reporting no KeyPackage. This follows the spec's SHOULD; whether
+  a group founded with no invitee should require `0x8011` before White Noise ships 0.24 is a
+  product decision.
+- MDK before 0.23 has no pairing ciphersuite check (mdk#4106): an existing wn device neither links
+  nor refuses a post-quantum new device, and the link times out.
