@@ -1731,17 +1731,19 @@ class MarmotManager(
     /**
      * `account-identity-proof-v3.md`, "New group selection": the founded group requires `{0x8011}`
      * when the creator's leaf and every founding invitee carry a valid `0x8011`, unless
-     * [newGroupPqSelection] keeps new groups on `{0x8009}`.
+     * [newGroupPqSelection] keeps new groups of a classical suite on `{0x8009}`. A post-quantum
+     * suite always takes `{0x8011}` then: push v1 is impossible there, as in MDK.
      */
     private fun foundingRequiresPqIdentity(
         nostrGroupId: HexKey,
         keyPackages: List<MlsKeyPackage>,
     ): Boolean {
-        if (newGroupPqSelection != NewGroupPqSelection.REQUIRE_PQ_WHEN_ALL_CARRY || pqIdentity == null) return false
+        if (pqIdentity == null) return false
         val group = groupManager.getGroup(nostrGroupId) ?: return false
         if (!MarmotProtocolProfile.isCurrent(group.extensions)) return false
         if (AccountIdentityProofs.requiredBy(group.extensions).v3) return false
         val groupSuite = suiteOf(group)
+        if (!groupSuite.isPostQuantum && newGroupPqSelection != NewGroupPqSelection.REQUIRE_PQ_WHEN_ALL_CARRY) return false
         if (group.members().any { !AccountIdentityProofs.carriesValidV3(it.second, groupSuite) }) return false
         return keyPackages.all { kp ->
             val suite = AccountIdentityProofV2.ciphersuiteOf(kp) ?: return@all false
@@ -4198,16 +4200,21 @@ class MarmotManager(
         /** `{0x8011}`, the spec's SHOULD ("New group selection"): push v1 is then off in the group. */
         REQUIRE_PQ_WHEN_ALL_CARRY,
 
-        /** `{0x8009}`, as MDK's app does for classical suites until push v2 is everywhere. */
+        /**
+         * `{0x8009}` for a classical suite, as MDK's app does until push v2 is everywhere; a
+         * post-quantum suite still takes `{0x8011}`.
+         */
         KEEP_V2,
         ;
 
         companion object {
             /**
-             * The selection every client starts with. An interim choice awaiting the maintainer: flip it
-             * here to [KEEP_V2] to found groups on `{0x8009}` as MDK's app does.
+             * The selection every client starts with: [KEEP_V2], so a released White Noise (MDK before
+             * 0.24, which publishes no `0x8011` proof, mdk#4210) can still be added to a classical group
+             * founded alone or with Amethyst invitees only. Back to [REQUIRE_PQ_WHEN_ALL_CARRY] once
+             * White Noise ships MDK 0.24. An admin can still require `0x8011` in a group later.
              */
-            val DEFAULT = REQUIRE_PQ_WHEN_ALL_CARRY
+            val DEFAULT = KEEP_V2
         }
     }
 

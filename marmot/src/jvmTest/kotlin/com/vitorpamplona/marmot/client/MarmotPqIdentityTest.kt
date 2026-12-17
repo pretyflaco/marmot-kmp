@@ -155,6 +155,7 @@ class MarmotPqIdentityTest {
         runBlocking<Unit> {
             val alice = Device()
             val bob = Device()
+            alice.manager.newGroupPqSelection = MarmotManager.NewGroupPqSelection.REQUIRE_PQ_WHEN_ALL_CARRY
             found(alice, groupA, listOf(bob))
             assertEquals(AccountIdentityProofs.ProofSet.V3_ONLY, alice.manager.pqGroupStatus(groupA)!!.required)
             assertEquals(AccountIdentityProofs.ProofSet.V3_ONLY, bob.manager.pqGroupStatus(groupA)!!.required)
@@ -202,10 +203,26 @@ class MarmotPqIdentityTest {
         }
 
     @Test
+    fun theDefaultFoundsAClassicalGroupOn0x8009UntilWhiteNoiseShips0x8011() =
+        runBlocking<Unit> {
+            // A released White Noise (MDK before 0.24) publishes no 0x8011 proof, so a classical group
+            // founded alone or with 0x8011 carriers only stays on {0x8009} and can still take it later.
+            assertEquals(MarmotManager.NewGroupPqSelection.KEEP_V2, MarmotManager.NewGroupPqSelection.DEFAULT)
+            val alice = Device()
+            val bob = Device()
+            found(alice, groupA, listOf(bob))
+            assertEquals(AccountIdentityProofs.ProofSet.V2_ONLY, alice.manager.pqGroupStatus(groupA)!!.required)
+            assertEquals(AccountIdentityProofs.ProofSet.V2_ONLY, bob.manager.pqGroupStatus(groupA)!!.required)
+            val msg = alice.manager.buildTextMessage(groupA, "hello")
+            assertIs<MarmotIngestResult.Message>(bob.manager.ingest(msg.outbound.signedEvent))
+        }
+
+    @Test
     fun aCommitCannotStopRequiring0x8011() =
         runBlocking<Unit> {
             val alice = Device()
             val bob = Device()
+            alice.manager.newGroupPqSelection = MarmotManager.NewGroupPqSelection.REQUIRE_PQ_WHEN_ALL_CARRY
             found(alice, groupA, listOf(bob))
             val live = alice.manager.groupManager.getGroup(groupA)!!
             val required = ComponentsList.supportedOrRequired(live.appDataDictionary()).toMutableSet()

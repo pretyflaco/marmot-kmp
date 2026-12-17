@@ -64,8 +64,10 @@ Android 2026.12.7 = 0.22.0) add:
 - A group amy founds alone requires `0x8011` (account-identity-proof-v3.md, "New group creation"),
   and MDK publishes KeyPackages with a `0x8011` proof only from 0.24 (mdk#4210), so amy cannot add
   any released White Noise to it later; Amethyst now names the reason (`lacks_pq_identity`, the
-  app's "their app does not support it yet") instead of reporting no KeyPackage. This follows the spec's SHOULD; whether
-  a group founded with no invitee should require `0x8011` before White Noise ships 0.24 is a
-  product decision.
+  app's "their app does not support it yet") instead of reporting no KeyPackage. That follows the
+  spec's SHOULD. The maintainer chose (2026-12-17) to relax it until White Noise ships 0.24:
+  `NewGroupPqSelection.DEFAULT` is now `KEEP_V2`, which founds classical groups on `{0x8009}` as
+  MDK's app does; a `0x0020` group still requires `{0x8011}`, and an admin can still require it
+  later. Flip `DEFAULT` back to `REQUIRE_PQ_WHEN_ALL_CARRY` once 0.24 is released.
 - MDK before 0.23 has no pairing ciphersuite check (mdk#4106): an existing wn device neither links
   nor refuses a post-quantum new device, and the link times out.
