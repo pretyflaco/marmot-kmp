@@ -5,7 +5,7 @@ android-minSdk = "26"
 composeRuntimeAnnotation = "1.12.1"
 # SHA, HMAC, HKDF, AES, ChaCha20, X25519, Ed25519 (vitorpamplona/crypto-kmp). Keep it at the newer of
 # the versions Quartz and mls-kmp depend on, which is the one Gradle resolves anyway.
-cryptoKmp = "2.1.2"
+cryptoKmp = "2.2.0"
 kotlin = "2.5.0"
 kotlinxCoroutines = "1.11.0"
 kotlinxSerialization = "1.12.0"
