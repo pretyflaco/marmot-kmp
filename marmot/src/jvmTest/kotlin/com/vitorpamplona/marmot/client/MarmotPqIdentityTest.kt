@@ -67,8 +67,9 @@ class MarmotPqIdentityTest {
     private class Device(
         pq: Boolean = true,
         seeds: AccountPqSeedStore = InMemoryAccountPqSeedStore(),
+        keyPair: KeyPair = KeyPair(),
     ) {
-        val signer = NostrSignerInternal(KeyPair())
+        val signer = NostrSignerInternal(keyPair)
         val published = mutableListOf<Event>()
         private val stateStore = SnapshotStateStore()
         private val messageStore = SnapshotMessageStore()
@@ -323,6 +324,47 @@ class MarmotPqIdentityTest {
             bob.manager.confirmPeerPqKey(alice.pubKey, alerts[0].observedHash)
             assertTrue(bob.pins.alertsFor(groupA).isEmpty())
             assertEquals(alerts[0].observedHash, bob.pins.pinFor(alice.pubKey)!!.pqPubKeyHash)
+        }
+
+    @Test
+    fun aKeyChangeOnTheBranchConvergenceChoosesRaisesTheAlert() =
+        runBlocking<Unit> {
+            // The lower account wins the committer tie-break between two Commits on one parent.
+            val (lower, higher) = KeyPair().let { a -> KeyPair().let { b -> if (a.pubKey.toHexKey() < b.pubKey.toHexKey()) a to b else b to a } }
+            val carolSeeds = InMemoryAccountPqSeedStore()
+            val alice = Device()
+            val bob = Device(keyPair = higher)
+            val carol = Device(seeds = carolSeeds, keyPair = lower)
+            found(alice, groupA, listOf(bob))
+            val carolKp = carol.manager.generateKeyPackageEvent(relays = emptyList())
+            val (add, welcomes) = alice.manager.addMembers(groupA, listOf(carolKp), emptyList())
+            assertIs<MarmotIngestResult.Commit>(bob.manager.ingest(assertNotNull(add).signedEvent))
+            assertIs<MarmotIngestResult.JoinedGroup>(carol.manager.ingest(welcomes.single().giftWrapEvent))
+            val pinned = assertNotNull(alice.pins.pinFor(carol.pubKey)).pqPubKeyHash
+
+            // Carol's seed is lost and her leaf refreshed while Bob commits on the same parent.
+            carolSeeds.delete(carol.pubKey)
+            carol.manager.pqIdentity = AccountPqIdentity(carolSeeds, carol.pubKey)
+            carol.manager.pqKeyChangeRefreshWindowSecs = 0
+            assertEquals(listOf(groupA), carol.manager.refreshStaleLeaves())
+            val fromCarol = assertNotNull(carol.lastCommit())
+            val fromBob = bob.manager.selfUpdate(groupA).signedEvent
+
+            // Alice applies Bob's first; Carol's opens a pass, and Carol's branch wins it.
+            assertIs<MarmotIngestResult.Commit>(alice.manager.ingest(fromBob))
+            alice.manager.ingest(fromCarol)
+            alice.manager.driveConvergenceToSettlement(pollMs = 20)
+
+            val carolLeaf =
+                alice.manager
+                    .pqGroupStatus(groupA)!!
+                    .members
+                    .single { it.account == carol.pubKey }
+            assertTrue(carolLeaf.pqPubKeyHash != pinned, "Alice is on Carol's branch, with Carol's new key")
+            val alert = alice.pins.alertsFor(groupA).single()
+            assertEquals(PeerPqKeyPins.AlertKind.KEY_CHANGED, alert.kind)
+            assertEquals(carol.pubKey, alert.account)
+            assertEquals(carolLeaf.pqPubKeyHash, alert.observedHash)
         }
 
     @Test

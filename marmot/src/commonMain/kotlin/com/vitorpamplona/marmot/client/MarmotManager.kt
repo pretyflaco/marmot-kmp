@@ -2067,6 +2067,15 @@ class MarmotManager(
                     "convergence settled group=${resolution.groupId.take(8)}… " +
                         "epoch=${resolution.canonicalEpoch} rewound=${resolution.rewound}"
                 }
+                // The chosen branch is canonical state now, and none of its Commits went through
+                // ingest's CommitProcessed: derive its system rows and scan its leaves' post-quantum
+                // keys here, or a key change on that branch raises no alert.
+                try {
+                    syncGroupSystemRows(resolution.groupId)
+                } catch (e: Exception) {
+                    currentCoroutineContext().ensureActive()
+                    Log.w("MarmotManager", "Could not derive the settled state of ${resolution.groupId}", e)
+                }
                 // The device group's own branch lost: what it sent on it is owed again.
                 if (resolution.rewound) deviceGroups?.onDeviceGroupRewound(resolution.groupId)
                 // Settlement is the only moment a pending disband can be
