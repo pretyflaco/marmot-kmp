@@ -14,7 +14,7 @@ mavenPublish = "0.37.0"
 # 1.4.0 added the policy hooks this library needs (validateResultingState, the GroupInfo signer in
 # validateJoin); 1.4.1 is the first of that line on Nostr + Blossom. 1.6.0 adds the js and wasmJs
 # targets this library builds for.
-mlsKmp = "1.6.0"
+mlsKmp = "1.7.0"
 # The Nostr protocol library (vitorpamplona/quartz), on Nostr + Blossom only since 2.19.0
 # (settings.gradle.kts).
 quartzKmp = "2.35.0"
