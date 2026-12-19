@@ -25,6 +25,7 @@ import com.vitorpamplona.marmot.appComponents.GroupProfileV1
 import com.vitorpamplona.marmot.appComponents.MarmotGroupState
 import com.vitorpamplona.marmot.appComponents.NostrRoutingV1
 import com.vitorpamplona.marmot.appComponents.TestAccount
+import com.vitorpamplona.mls.crypto.SignatureKeyPair
 import com.vitorpamplona.mls.group.MlsGroup
 import com.vitorpamplona.mls.group.MlsGroupPolicy
 import kotlin.test.Test
@@ -67,7 +68,7 @@ class MarmotPolicySeamTest {
                 policy = MarmotGroupPolicy,
             )
         val bobLeaf = bobKeys.provenLeaf()
-        val bobKeyPackage = group.createKeyPackage(bob, ByteArray(0), leafSignatureKeyPair = bobLeaf.signatureKeyPair, leafExtensions = bobLeaf.leafExtensions, capabilities = MarmotCapabilities.currentProfileLeaf())
+        val bobKeyPackage = group.createKeyPackage(bob, ByteArray(0), leafSignatureKeyPair = SignatureKeyPair(bobLeaf.signatureKeyPair.privateKey, bobLeaf.signatureKeyPair.publicKey), leafExtensions = bobLeaf.leafExtensions, capabilities = MarmotCapabilities.currentProfileLeaf())
         val dictionary =
             MarmotGroupState.buildDictionary(
                 adminPolicy = AdminPolicyV1.of(listOf(bob)),

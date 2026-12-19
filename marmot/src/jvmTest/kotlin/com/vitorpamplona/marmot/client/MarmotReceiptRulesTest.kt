@@ -39,6 +39,8 @@ import com.vitorpamplona.mls.codec.TlsWriter
 import com.vitorpamplona.mls.components.AppDataDictionary
 import com.vitorpamplona.mls.components.ComponentData
 import com.vitorpamplona.mls.components.ComponentsList
+import com.vitorpamplona.mls.crypto.MlsCipherSuite
+import com.vitorpamplona.mls.crypto.SignatureKeyPair
 import com.vitorpamplona.mls.group.GroupView
 import com.vitorpamplona.mls.group.MlsGroup
 import com.vitorpamplona.mls.group.MlsGroupPolicy
@@ -164,8 +166,9 @@ class MarmotReceiptRulesTest {
         }
         return MlsGroup.createKeyPackage(
             identity = account.hexToByteArray(),
+            cipherSuite = MlsCipherSuite.DEFAULT,
             policy = MarmotGroupPolicy,
-            leafSignatureKeyPair = leafKeys,
+            leafSignatureKeyPair = SignatureKeyPair(leafKeys.privateKey, leafKeys.publicKey),
             leafExtensions = listOf(AppDataDictionary(entries).toExtension()),
             capabilities = MarmotCapabilities.currentProfileLeaf(),
             keyPackageExtensions = if (keyPackageEntries.isEmpty()) emptyList() else listOf(AppDataDictionary(keyPackageEntries).toExtension()),

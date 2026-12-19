@@ -20,6 +20,7 @@
  */
 package com.vitorpamplona.marmot.features.ratchetTreeReference
 
+import com.vitorpamplona.mls.DelicateMlsApi
 import com.vitorpamplona.mls.codec.TlsReader
 import com.vitorpamplona.mls.codec.TlsWriter
 import com.vitorpamplona.mls.crypto.MlsCipherSuite
@@ -57,7 +58,10 @@ object WelcomeInspection {
      *
      * @throws IllegalArgumentException when the Welcome does not parse, names no secrets for [bundle], or
      *   does not decrypt.
+     *
+     * Opts in to [DelicateMlsApi]: RFC 9420 §8's welcome_secret takes the suite's raw Extract and the GroupInfo its raw AEAD.
      */
+    @OptIn(DelicateMlsApi::class)
     fun inspect(
         welcomeBytes: ByteArray,
         bundle: KeyPackageBundle,

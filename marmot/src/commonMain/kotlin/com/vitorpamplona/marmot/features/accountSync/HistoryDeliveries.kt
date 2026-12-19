@@ -27,6 +27,7 @@ import com.vitorpamplona.crypto.sha2.sha256
 import com.vitorpamplona.marmot.appComponents.EncryptedMediaReferenceV2
 import com.vitorpamplona.marmot.appComponents.EncryptedMediaV2
 import com.vitorpamplona.marmot.features.deviceGroup.MarmotDeviceGroupKinds
+import com.vitorpamplona.mls.DelicateMlsApi
 import com.vitorpamplona.mls.codec.TlsReader
 import com.vitorpamplona.mls.codec.TlsWriter
 import com.vitorpamplona.mls.crypto.Hpke
@@ -72,7 +73,10 @@ object HistoryKeys {
      * public key) from the same seed under a label of its own, so the two keys share nothing. MDK
      * draws a random key per suite and stores it; the private half never leaves the device, so the
      * derivation is each client's own, and a deterministic one needs no new store.
+     *
+     * Opts in to [DelicateMlsApi]: The suite's raw Extract under a label of our own, then its labeled DeriveKeyPair.
      */
+    @OptIn(DelicateMlsApi::class)
     fun keyPair(
         seed: ByteArray,
         suite: MlsCipherSuite,

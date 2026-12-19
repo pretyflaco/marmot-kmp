@@ -36,6 +36,8 @@ import com.vitorpamplona.marmot.protocolCore.TipPriority
 import com.vitorpamplona.mls.components.AppDataDictionary
 import com.vitorpamplona.mls.components.ComponentData
 import com.vitorpamplona.mls.components.ComponentsList
+import com.vitorpamplona.mls.crypto.MlsCipherSuite
+import com.vitorpamplona.mls.crypto.SignatureKeyPair
 import com.vitorpamplona.mls.group.GroupView
 import com.vitorpamplona.mls.group.MlsGroup
 import com.vitorpamplona.mls.group.PendingProposal
@@ -423,8 +425,9 @@ class MarmotAccountDevicesTest {
             val bundle =
                 MlsGroup.createKeyPackage(
                     identity = carolSigner.pubKey.hexToByteArray(),
+                    cipherSuite = MlsCipherSuite.DEFAULT,
                     policy = MarmotGroupPolicy,
-                    leafSignatureKeyPair = leafKeys,
+                    leafSignatureKeyPair = SignatureKeyPair(leafKeys.privateKey, leafKeys.publicKey),
                     leafExtensions = listOf(leaf.toExtension()),
                     capabilities = MarmotCapabilities.currentProfileLeaf(),
                     keyPackageExtensions =

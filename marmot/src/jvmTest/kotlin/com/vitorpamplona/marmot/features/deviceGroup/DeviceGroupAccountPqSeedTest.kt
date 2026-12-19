@@ -541,7 +541,7 @@ class DeviceGroupAccountPqSeedTest {
             val deviceGroup = assertNotNull(a.groups.deviceGroupNostrId())
             assertFailsWith<IllegalStateException> {
                 a.manager.groupManager.stageOwn(deviceGroup) { clone ->
-                    clone.proposeReInit(Random.nextBytes(32), 1, 1, emptyList())
+                    clone.proposeReInit(Random.nextBytes(32), 1, MlsCipherSuite.DEFAULT, emptyList())
                     clone.commit()
                 }
             }
@@ -556,7 +556,7 @@ class DeviceGroupAccountPqSeedTest {
             assertFalse(a.manager.isReInitialized(chat))
             val staged =
                 a.manager.groupManager.stageOwn(chat) { clone ->
-                    clone.proposeReInit(Random.nextBytes(32), 1, 1, clone.view().extensions)
+                    clone.proposeReInit(Random.nextBytes(32), 1, MlsCipherSuite.DEFAULT, clone.view().extensions)
                     clone.commit()
                 }
             a.manager.groupManager.installState(chat, staged.pendingState)

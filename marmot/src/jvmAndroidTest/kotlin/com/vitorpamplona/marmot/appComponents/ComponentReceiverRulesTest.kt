@@ -29,6 +29,7 @@ import com.vitorpamplona.mls.InternalMlsApi
 import com.vitorpamplona.mls.components.AppDataDictionary
 import com.vitorpamplona.mls.components.ComponentData
 import com.vitorpamplona.mls.components.ComponentsList
+import com.vitorpamplona.mls.crypto.SignatureKeyPair
 import com.vitorpamplona.mls.group.GroupView
 import com.vitorpamplona.mls.group.MlsGroup
 import com.vitorpamplona.mls.group.PendingProposal
@@ -78,7 +79,7 @@ class ComponentReceiverRulesTest {
 
     private fun MlsGroup.bobKeyPackage() =
         bobKeys.provenLeaf().let { leaf ->
-            createKeyPackage(bobAccount, ByteArray(0), leafSignatureKeyPair = leaf.signatureKeyPair, leafExtensions = leaf.leafExtensions, capabilities = MarmotCapabilities.currentProfileLeaf())
+            createKeyPackage(bobAccount, ByteArray(0), leafSignatureKeyPair = SignatureKeyPair(leaf.signatureKeyPair.privateKey, leaf.signatureKeyPair.publicKey), leafExtensions = leaf.leafExtensions, capabilities = MarmotCapabilities.currentProfileLeaf())
         }
 
     /** Alice and Bob in one group, Bob joined through Alice's Welcome. */
@@ -222,7 +223,7 @@ class ComponentReceiverRulesTest {
             alice.createKeyPackage(
                 bobAccount,
                 ByteArray(0),
-                leafSignatureKeyPair = leaf.signatureKeyPair,
+                leafSignatureKeyPair = SignatureKeyPair(leaf.signatureKeyPair.privateKey, leaf.signatureKeyPair.publicKey),
                 leafExtensions = leaf.leafExtensions,
                 capabilities = MarmotCapabilities.currentProfileLeaf(),
                 keyPackageExtensions = listOf(AppDataDictionary(listOf(ComponentData(AppComponentIds.ACCOUNT_IDENTITY_PROOF_V2, opaque))).toExtension()),

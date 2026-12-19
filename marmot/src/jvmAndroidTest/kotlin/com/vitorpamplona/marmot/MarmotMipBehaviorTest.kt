@@ -29,7 +29,9 @@ import com.vitorpamplona.marmot.mip00KeyPackages.KeyPackageRotationManager
 import com.vitorpamplona.marmot.mip01Groups.MarmotGroupData
 import com.vitorpamplona.mls.InternalMlsApi
 import com.vitorpamplona.mls.codec.TlsReader
+import com.vitorpamplona.mls.crypto.MlsCipherSuite
 import com.vitorpamplona.mls.group.MlsGroup
+import com.vitorpamplona.mls.group.ProcessedMessage
 import com.vitorpamplona.mls.messages.KeyPackageBundle
 import com.vitorpamplona.mls.messages.Proposal
 import com.vitorpamplona.quartz.marmot.mip02Welcome.WelcomeEvent
@@ -600,48 +602,45 @@ class MarmotMipBehaviorTest {
     // ----------------------------------------------------------------------
 
     /**
-     * Round-trip: Bob (member 1) encrypts a SelfRemove as a
-     * PrivateMessage PROPOSAL, Alice (admin, member 0) decrypts it.
-     * Alice's pending pool picks it up with the AC bytes captured for
-     * RFC 9420 §5.2 ProposalRef matching, so a follow-on commit
-     * referencing the proposal by hash resolves.
+     * draft-ietf-mls-extensions §6.3.1: a SelfRemove travels only as a PublicMessage, which is
+     * how OpenMLS (and so White Noise) and our own `leaveGroup` send it. Bob's SelfRemove sealed
+     * as a PrivateMessage PROPOSAL is refused; the PublicMessage form is
+     * staged with its AC bytes captured for RFC 9420 §5.2 ProposalRef matching, so a follow-on
+     * commit referencing it by hash resolves.
      */
     @Test
-    fun decrypt_acceptsStandaloneSelfRemoveAsPrivateMessage() =
+    fun aStandaloneSelfRemoveIsStagedOnlyAsAPublicMessage() =
         runBlocking<Unit> {
             val (alice, bob) = build2MemberGroupWithBobJoined()
 
-            val proposal =
-                com.vitorpamplona.mls.messages
-                    .Proposal
-                    .SelfRemove()
-            val before = alice.pendingProposalsSnapshot().size
-            val wireBytes = bob.encryptProposalAsPrivateMessage(proposal)
-            val result = alice.decrypt(wireBytes)
+            // The engine refuses to seal one (its receiver refuses one sealed by hand, which
+            // mls-kmp's WireFormatPolicyTest covers).
+            assertFailsWith<IllegalArgumentException> {
+                bob.encryptProposalAsPrivateMessage(
+                    com.vitorpamplona.mls.messages
+                        .Proposal
+                        .SelfRemove(),
+                )
+            }
 
-            assertEquals(
-                com.vitorpamplona.mls.framing.ContentType.PROPOSAL,
-                result.contentType,
-            )
-            assertEquals(bob.leafIndex, result.senderLeafIndex)
-            val after = alice.pendingProposalsSnapshot()
-            assertEquals(before + 1, after.size, "decrypt must stage the proposal in pending pool")
-            val staged = after.last()
+            val (public, _) = bob.buildSelfRemoveProposalMessage()
+            val staged = assertIs<ProcessedMessage.StagedProposal>(alice.processMessage(public))
             assertIs<com.vitorpamplona.mls.messages.Proposal.SelfRemove>(staged.proposal)
-            assertEquals(bob.leafIndex, staged.senderLeafIndex)
+            val pooled = alice.pendingProposalsSnapshot().last()
+            assertEquals(bob.leafIndex, pooled.senderLeafIndex)
             val acBytes =
                 assertNotNull(
-                    staged.authenticatedContentBytes,
-                    "PrivateMessage proposal must capture AC bytes for RFC 9420 §5.2 ProposalRef matching",
+                    pooled.authenticatedContentBytes,
+                    "a standalone proposal must capture AC bytes for RFC 9420 §5.2 ProposalRef matching",
                 )
             assertTrue(acBytes.isNotEmpty())
         }
 
     /**
-     * Standalone PrivateMessage proposals are restricted to SelfRemove
-     * (mirrors `receivePublicMessageProposal`'s policy). A peer that
-     * tries to pre-stage e.g. a PSK proposal must be rejected, even
-     * though the AEAD layer accepted the frame.
+     * Marmot's policy takes no other standalone proposal (mirrors
+     * `receivePublicMessageProposal`). A peer that tries to pre-stage e.g.
+     * a PSK proposal as a PrivateMessage must be rejected, even though the
+     * AEAD layer accepted the frame.
      */
     @Test
     fun decrypt_rejectsNonSelfRemovePrivateMessageProposal() =
@@ -703,6 +702,7 @@ class MarmotMipBehaviorTest {
             com.vitorpamplona.mls.schedule.SecretTree(
                 encryptionSecret = ByteArray(32),
                 leafCount = 1,
+                suite = MlsCipherSuite.DEFAULT,
             )
         // 4096 is allowed (boundary case — fast-forwards 4096 steps).
         st.applicationKeyNonceForGeneration(0, 4096)
@@ -732,7 +732,7 @@ class MarmotMipBehaviorTest {
                     com.vitorpamplona.mls.codec
                         .TlsReader(alice.exportTreeBytes()),
                 )
-        assertNull(MlsGroup.verifyTreeParentHashesForJoin(tree))
+        assertNull(MlsGroup.verifyTreeParentHashesForJoin(tree, suite = MlsCipherSuite.DEFAULT))
     }
 
     /**
@@ -766,7 +766,7 @@ class MarmotMipBehaviorTest {
                     )
 
             // Sanity: the original tree validates.
-            assertNull(MlsGroup.verifyTreeParentHashesForJoin(originalTree))
+            assertNull(MlsGroup.verifyTreeParentHashesForJoin(originalTree, suite = MlsCipherSuite.DEFAULT))
 
             // Find the first COMMIT-source leaf and tamper its parent_hash.
             var tamperedLeafIdx = -1
@@ -788,7 +788,7 @@ class MarmotMipBehaviorTest {
             // rejection names the parent whose invariant broke rather than the
             // leaf that was edited. The tamper is still caught: that leaf was
             // the one descendant carrying its parent's expected hash.
-            val reason = MlsGroup.verifyTreeParentHashesForJoin(originalTree)
+            val reason = MlsGroup.verifyTreeParentHashesForJoin(originalTree, suite = MlsCipherSuite.DEFAULT)
             assertNotNull(reason)
             assertTrue(
                 reason.contains("is not parent-hash valid"),
