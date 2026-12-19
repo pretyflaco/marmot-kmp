@@ -29,6 +29,7 @@ import com.vitorpamplona.marmot.mip00KeyPackages.KeyPackageRotationManager
 import com.vitorpamplona.marmot.mip01Groups.MarmotGroupData
 import com.vitorpamplona.mls.InternalMlsApi
 import com.vitorpamplona.mls.codec.TlsReader
+import com.vitorpamplona.mls.framing.ContentType
 import com.vitorpamplona.mls.group.MlsGroup
 import com.vitorpamplona.mls.messages.KeyPackageBundle
 import com.vitorpamplona.mls.messages.Proposal
@@ -600,34 +601,44 @@ class MarmotMipBehaviorTest {
     // ----------------------------------------------------------------------
 
     /**
-     * Round-trip: Bob (member 1) encrypts a SelfRemove as a
-     * PrivateMessage PROPOSAL, Alice (admin, member 0) decrypts it.
-     * Alice's pending pool picks it up with the AC bytes captured for
-     * RFC 9420 §5.2 ProposalRef matching, so a follow-on commit
-     * referencing the proposal by hash resolves.
+     * A standalone SelfRemove never travels as a PrivateMessage.
+     * draft-ietf-mls-extensions §6.3.1: "these proposals MUST be sent in an
+     * MLS PublicMessage", and mls-kmp after 1.6.0 refuses to build one (and
+     * to accept one). Marmot sends its SelfRemove as a PublicMessage anyway
+     * (the default wire format policy), so nothing it sends changes.
+     *
+     * mls-kmp 1.6.0, the pinned release, still builds and accepts one: there
+     * Alice stages Bob's PrivateMessage SelfRemove with the AC bytes RFC 9420
+     * §5.2 ProposalRef matching needs. That branch goes once the pin moves
+     * past 1.6.0; until then this test holds against both, because the
+     * mls-kmp downstream CI builds this suite against mls-kmp's main.
      */
     @Test
-    fun decrypt_acceptsStandaloneSelfRemoveAsPrivateMessage() =
+    fun decrypt_standaloneSelfRemoveTravelsOnlyAsPublicMessage() =
         runBlocking<Unit> {
             val (alice, bob) = build2MemberGroupWithBobJoined()
 
-            val proposal =
-                com.vitorpamplona.mls.messages
-                    .Proposal
-                    .SelfRemove()
             val before = alice.pendingProposalsSnapshot().size
-            val wireBytes = bob.encryptProposalAsPrivateMessage(proposal)
-            val result = alice.decrypt(wireBytes)
+            val built = runCatching { bob.encryptProposalAsPrivateMessage(Proposal.SelfRemove()) }
+            val refused = built.exceptionOrNull()
+            if (refused != null) {
+                assertIs<IllegalArgumentException>(refused)
+                assertTrue(
+                    refused.message.orEmpty().contains("MUST be sent as a PublicMessage"),
+                    "the refusal must cite the PublicMessage rule: ${refused.message}",
+                )
+                assertEquals(before, alice.pendingProposalsSnapshot().size, "nothing was sent, so nothing is staged")
+                return@runBlocking
+            }
 
-            assertEquals(
-                com.vitorpamplona.mls.framing.ContentType.PROPOSAL,
-                result.contentType,
-            )
+            // mls-kmp 1.6.0
+            val result = alice.decrypt(built.getOrThrow())
+            assertEquals(ContentType.PROPOSAL, result.contentType)
             assertEquals(bob.leafIndex, result.senderLeafIndex)
             val after = alice.pendingProposalsSnapshot()
             assertEquals(before + 1, after.size, "decrypt must stage the proposal in pending pool")
             val staged = after.last()
-            assertIs<com.vitorpamplona.mls.messages.Proposal.SelfRemove>(staged.proposal)
+            assertIs<Proposal.SelfRemove>(staged.proposal)
             assertEquals(bob.leafIndex, staged.senderLeafIndex)
             val acBytes =
                 assertNotNull(
