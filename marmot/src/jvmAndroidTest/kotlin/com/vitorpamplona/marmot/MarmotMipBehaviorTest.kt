@@ -615,17 +615,15 @@ class MarmotMipBehaviorTest {
 
             // The engine refuses to seal one (its receiver refuses one sealed by hand, which
             // mls-kmp's WireFormatPolicyTest covers).
-            assertFailsWith<IllegalArgumentException> {
-                bob.encryptProposalAsPrivateMessage(
-                    com.vitorpamplona.mls.messages
-                        .Proposal
-                        .SelfRemove(),
-                )
-            }
+            val refused = assertFailsWith<IllegalArgumentException> { bob.encryptProposalAsPrivateMessage(Proposal.SelfRemove()) }
+            assertTrue(
+                refused.message.orEmpty().contains("MUST be sent as a PublicMessage"),
+                "the refusal must cite the PublicMessage rule: ${refused.message}",
+            )
 
             val (public, _) = bob.buildSelfRemoveProposalMessage()
             val staged = assertIs<ProcessedMessage.StagedProposal>(alice.processMessage(public))
-            assertIs<com.vitorpamplona.mls.messages.Proposal.SelfRemove>(staged.proposal)
+            assertIs<Proposal.SelfRemove>(staged.proposal)
             val pooled = alice.pendingProposalsSnapshot().last()
             assertEquals(bob.leafIndex, pooled.senderLeafIndex)
             val acBytes =
