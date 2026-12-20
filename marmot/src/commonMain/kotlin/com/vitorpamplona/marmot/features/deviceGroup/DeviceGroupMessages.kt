@@ -23,6 +23,7 @@ package com.vitorpamplona.marmot.features.deviceGroup
 import com.vitorpamplona.crypto.sha2.sha256
 import com.vitorpamplona.marmot.appComponents.NostrRoutingV1
 import com.vitorpamplona.marmot.foundation.appEvents.MarmotJson
+import com.vitorpamplona.marmot.mip01Groups.MlsCiphersuite
 import com.vitorpamplona.mls.codec.TlsReader
 import com.vitorpamplona.mls.codec.TlsWriter
 import com.vitorpamplona.mls.framing.WireFormat
@@ -95,18 +96,34 @@ data class GapFillClaim(
     }
 }
 
-/** Kind 459: `{"v":1,"from":…,"to":…,"want":N}`, N from 1 to 100, decoded exactly. */
+/**
+ * Kind 459, decoded exactly: version 1 `{"v":1,"from":…,"to":…,"want":N}` asks for `0x0001`, version 2
+ * `{"v":2,"from":…,"to":…,"want":N,"ciphersuite":"0x0020"}` for [ciphersuite]; N from 1 to 100.
+ * [content] writes version 1 for `0x0001` and version 2 for every other suite, as the spec asks.
+ */
 data class PrivateKeyPackageRequest(
     val from: HexKey,
     val to: HexKey,
     val want: Int,
+    /** The ciphersuite of the private KeyPackages asked for. */
+    val ciphersuite: Int = MlsCiphersuite.DEFAULT.id,
 ) {
+    /** The version-1 shape, kept so code compiled against it still links. */
+    @Deprecated("Use the constructor with ciphersuite. Removed in 3.0.0.", level = DeprecationLevel.HIDDEN)
+    constructor(from: HexKey, to: HexKey, want: Int) : this(from, to, want, MlsCiphersuite.DEFAULT.id)
+
     init {
         require(isSlotHex(from) && isSlotHex(to)) { "a private KeyPackage request names two slots" }
         require(want in 1..MAX_WANT) { "want must be 1 to $MAX_WANT" }
+        require(ciphersuite in 0..0xFFFF) { "a ciphersuite id is 16 bits" }
     }
 
-    fun content(): String = """{"v":1,"from":"$from","to":"$to","want":$want}"""
+    fun content(): String =
+        if (ciphersuite == MlsCiphersuite.DEFAULT.id) {
+            """{"v":1,"from":"$from","to":"$to","want":$want}"""
+        } else {
+            """{"v":2,"from":"$from","to":"$to","want":$want,"ciphersuite":"0x${ciphersuite.toString(16).padStart(4, '0')}"}"""
+        }
 
     companion object {
         const val KIND = MarmotDeviceGroupKinds.PRIVATE_KEY_PACKAGE_REQUEST
@@ -116,12 +133,18 @@ data class PrivateKeyPackageRequest(
         const val RETRY_SECS = 3600L
 
         private val SHAPE = Regex("""^\{"v":1,"from":"([0-9a-f]{64})","to":"([0-9a-f]{64})","want":([1-9][0-9]{0,2})\}$""")
+        private val SHAPE_V2 = Regex("""^\{"v":2,"from":"([0-9a-f]{64})","to":"([0-9a-f]{64})","want":([1-9][0-9]{0,2}),"ciphersuite":"0x([0-9a-f]{4})"\}$""")
 
         fun parse(content: String): PrivateKeyPackageRequest? {
-            val m = SHAPE.matchEntire(content) ?: return null
-            val (from, to, want) = m.destructured
+            SHAPE.matchEntire(content)?.let { m ->
+                val (from, to, want) = m.destructured
+                val n = want.toInt()
+                return if (n in 1..MAX_WANT) PrivateKeyPackageRequest(from, to, n) else null
+            }
+            val m = SHAPE_V2.matchEntire(content) ?: return null
+            val (from, to, want, suite) = m.destructured
             val n = want.toInt()
-            return if (n in 1..MAX_WANT) PrivateKeyPackageRequest(from, to, n) else null
+            return if (n in 1..MAX_WANT) PrivateKeyPackageRequest(from, to, n, suite.toInt(16)) else null
         }
     }
 }
@@ -173,6 +196,51 @@ class PrivateKeyPackageHandOff(
         const val KIND = MarmotDeviceGroupKinds.PRIVATE_KEY_PACKAGE_HAND_OFF
         const val VERSION = 1
         const val MAX_KEY_PACKAGES = 20
+
+        /**
+         * The raw payload a sender caps each hand-off at, 28 KiB (`device-group.md`, "a sender SHOULD
+         * cap each `PrivateKeyPackageHandOffV1` binary payload"): about 51 KB once encrypted as a kind
+         * 445, under the 64 KiB a conservative relay takes. MDK's `MAX_HAND_OFF_RAW_BYTES`.
+         */
+        const val MAX_RAW_BYTES = 28 * 1024
+
+        /** version, from, to. */
+        private const val HEADER_BYTES = 1 + 32 + 32
+
+        /**
+         * [packages] (MLSMessages of one ciphersuite) split into hand-offs of 1 to 20 whose payload
+         * stays within [MAX_RAW_BYTES]; one KeyPackage over it still goes, alone (MDK
+         * `partition_hand_off_batches`). Twenty `0x0001` KeyPackages fit; hybrid post-quantum ones
+         * go about two at a time.
+         */
+        fun batches(packages: List<ByteArray>): List<List<ByteArray>> {
+            val out = ArrayList<List<ByteArray>>()
+            var start = 0
+            while (start < packages.size) {
+                var end = start
+                var payload = 0L
+                while (end < packages.size && end - start < MAX_KEY_PACKAGES) {
+                    val next = payload + packages[end].size
+                    if (end > start && encodedSize(next) > MAX_RAW_BYTES) break
+                    payload = next
+                    end++
+                }
+                out.add(packages.subList(start, end))
+                start = end
+            }
+            return out
+        }
+
+        /** The hand-off's size for a [payload]-byte concatenation: header, RFC 9420 varint, payload. */
+        private fun encodedSize(payload: Long): Long {
+            val prefix =
+                when {
+                    payload < 64 -> 1
+                    payload < 16_384 -> 2
+                    else -> 4
+                }
+            return HEADER_BYTES + prefix + payload
+        }
 
         /** The hand-off, or null unless [content] decodes exactly (each package is checked later, when used). */
         fun parse(content: String): PrivateKeyPackageHandOff? =
@@ -367,15 +435,20 @@ data class LinkChatInventory(
     val page: Long,
     /** The 32-byte tokens on this page, lowercase hex. */
     val chats: List<HexKey>,
+    /**
+     * How many of the approver's chats take no same-account Add (marmot#527): they do not require
+     * `0x800d`, name no relays a sibling Welcome can carry, or are full of this account's leaves.
+     */
+    val closed: Long = 0,
 ) {
     init {
         require(isSlotHex(to)) { "to is a slot" }
         require(link.length % 2 == 0 && link.length / 2 in 1..64 && LOWER_HEX.matches(link)) { "link is a KeyPackageRef" }
-        require(revision in 1..U32_MAX && total in 0..U32_MAX && page in 0..U32_MAX && expiresAt >= 0) { "inventory numbers out of range" }
+        require(revision in 1..U32_MAX && total in 0..U32_MAX && closed in 0..U32_MAX && page in 0..U32_MAX && expiresAt >= 0) { "inventory numbers out of range" }
         require(chats.size <= PAGE_SIZE && chats.all { isSlotHex(it) }) { "a page holds at most $PAGE_SIZE tokens" }
     }
 
-    fun content(): String = """{"v":1,"to":"$to","link":"$link","revision":$revision,"expires_at":$expiresAt,"total":$total,"page":$page,"chats":"${chats.joinToString("")}"}"""
+    fun content(): String = """{"v":1,"to":"$to","link":"$link","revision":$revision,"expires_at":$expiresAt,"total":$total,"closed":$closed,"page":$page,"chats":"${chats.joinToString("")}"}"""
 
     companion object {
         const val KIND = MarmotDeviceGroupKinds.LINK_CHAT_INVENTORY
@@ -402,7 +475,8 @@ data class LinkChatInventory(
                 require(content.encodeToByteArray().size <= MAX_CONTENT_BYTES)
                 val obj = MarmotJson.parseObject(content)
                 require(obj.duplicateKeys.isEmpty())
-                require(obj.keys == setOf("v", "to", "link", "revision", "expires_at", "total", "page", "chats"))
+                // `closed` is required since marmot#527: a page without it is invalid.
+                require(obj.keys == setOf("v", "to", "link", "revision", "expires_at", "total", "closed", "page", "chats"))
 
                 fun num(name: String): Long {
                     val p = obj.element(name) as JsonPrimitive
@@ -418,7 +492,65 @@ data class LinkChatInventory(
                 require(num("v") == 1L)
                 val chats = str("chats")
                 require(chats.length % 64 == 0)
-                LinkChatInventory(str("to"), str("link"), num("revision"), num("expires_at"), num("total"), num("page"), chats.chunked(64))
+                LinkChatInventory(str("to"), str("link"), num("revision"), num("expires_at"), num("total"), num("page"), chats.chunked(64), num("closed"))
+            } catch (e: Exception) {
+                null
+            }
+    }
+}
+
+/**
+ * Kind 478, the account's post-quantum seed transfer (`app-components/account-identity-proof-v3.md`,
+ * "Account seed transfer", marmot#556): `{"v":1,"to":…,"seed":…}`, [to] the recipient's roster slot and
+ * [seed] the account's 32-byte FIPS 204 `ML-DSA.KeyGen` seed `ξ`, both 64 lowercase hex characters.
+ * Sent only in a post-quantum device group, by the device that linked the recipient, with no tags.
+ *
+ * [content] writes MDK's bytes exactly (`marmot-app` `account_pq_seed::encode`); [parse] takes only
+ * an object whose members are exactly `v` (the integer 1), `to` and `seed`, in any order, each once.
+ * The seed is the account's signing secret: [toString] never shows it, and the caller fills
+ * [seed] with zeros once it is done with it ([wipe]).
+ */
+class AccountPqSeedTransfer(
+    val to: HexKey,
+    val seed: ByteArray,
+) {
+    init {
+        require(isSlotHex(to)) { "to is a slot" }
+        require(seed.size == SEED_SIZE) { "a post-quantum seed is $SEED_SIZE bytes" }
+    }
+
+    fun content(): String = """{"v":1,"to":"$to","seed":"${seed.toHexKey()}"}"""
+
+    /** Fills [seed] with zeros. */
+    fun wipe() = seed.fill(0)
+
+    override fun toString(): String = "AccountPqSeedTransfer(to=${to.take(8)}…, seed=<redacted>)"
+
+    companion object {
+        const val KIND = MarmotDeviceGroupKinds.ACCOUNT_PQ_SEED
+        const val SEED_SIZE = 32
+
+        /** Far above the 143 bytes of the one valid shape; anything longer is not one. */
+        const val MAX_CONTENT_BYTES = 1024
+
+        private val MEMBERS = setOf("v", "to", "seed")
+
+        /** The transfer, or null unless [content] is exactly one (MDK's `decode`). */
+        fun parse(content: String): AccountPqSeedTransfer? =
+            try {
+                require(content.encodeToByteArray().size <= MAX_CONTENT_BYTES)
+                val obj = MarmotJson.parseObject(content)
+                require(obj.duplicateKeys.isEmpty() && obj.keys == MEMBERS)
+                val v = obj.element("v") as JsonPrimitive
+                // An unsigned integer 1: not "1", 1.0, 1e0 or 01.
+                require(!v.isString && v.content == "1")
+
+                fun hex(name: String): String {
+                    val p = obj.element(name) as JsonPrimitive
+                    require(p.isString && isSlotHex(p.content))
+                    return p.content
+                }
+                AccountPqSeedTransfer(hex("to"), hex("seed").hexToByteArray())
             } catch (e: Exception) {
                 null
             }

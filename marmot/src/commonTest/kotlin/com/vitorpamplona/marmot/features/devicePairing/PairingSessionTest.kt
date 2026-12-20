@@ -191,6 +191,36 @@ class PairingSessionTest {
     }
 
     @Test
+    fun aRefusalBeforeTheAnswerTellsTheNewDeviceItCannotLink() {
+        val newDevice = NewDevicePairing.start(account, kpEvent, kpRef, t0)
+        val existing = ExistingDevicePairing(account, phoneSlot)
+        existing.receive(newDevice.requestMessage, t0, t0)
+        val cancel = assertIs<PairingMessage.Cancel>(existing.refuse(newDevice.sessionId))
+        assertEquals(CancelReason.CANNOT_LINK, cancel.reason)
+        assertNull(existing.refuse(newDevice.sessionId), "once")
+        val ended = assertIs<NewDevicePairing.Event.Ended>(newDevice.receive(cancel, t0))
+        assertEquals(PairingEndReason.Cancelled(CancelReason.CANNOT_LINK), ended.reason)
+        assertNull(existing.refuse("ee".repeat(32)))
+    }
+
+    @Test
+    fun aCancelReadBeforeItsRequestKeepsThatRequestFromCompeting() {
+        // A device that refused a request starts again and reads its own Cancel first (relays send
+        // the newest first), then the Request it ended, then the same new device's next Request.
+        val refused = NewDevicePairing.start(account, kpEvent, kpRef, t0)
+        val first = ExistingDevicePairing(account, phoneSlot)
+        first.receive(refused.requestMessage, t0, t0)
+        val cancel = assertIs<PairingMessage.Cancel>(first.refuse(refused.sessionId))
+        val again = ExistingDevicePairing(account, phoneSlot)
+        val now = t0 + 60
+        assertEquals(ExistingDevicePairing.Event.Ignored(PairingIgnoreReason.OTHER_SESSION), again.receive(cancel, t0 + 1, now))
+        assertEquals(ExistingDevicePairing.Event.Ignored(PairingIgnoreReason.ENDED), again.receive(refused.requestMessage, t0, now))
+        val retry = NewDevicePairing.start(account, kpEvent, kpRef, now)
+        assertEquals(ExistingDevicePairing.Event.Requested(retry.sessionId, false), again.receive(retry.requestMessage, now, now))
+        again.answer(retry.sessionId, published, now)
+    }
+
+    @Test
     fun aCancelEndsTheSessionOnBothSidesAndALinkBeforeItsWelcome() {
         val p = comparing()
         val cancel = p.newDevice.cancel()!!

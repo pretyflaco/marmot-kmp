@@ -95,6 +95,12 @@ class MarmotAppEvent(
         /** An admin's review of reports: a NIP-32 label that dismisses them. */
         const val KIND_REVIEW = 1985
 
+        /** An agent item, one step of an agent's run (`features/agents-in-chats.md`). */
+        const val KIND_AGENT_ITEM = 1201
+
+        /** A person's answer or control for an agent. */
+        const val KIND_AGENT_REQUEST = 1202
+
         /**
          * An admin's removal of a message (anyone's, their own included), with an `e` tag
          * naming the target and `{"v":1,"action":"remove"}` as content. White Noise sends
@@ -118,14 +124,16 @@ class MarmotAppEvent(
          * - 1200 stream starts belong to the retired agent text stream, and a
          *   client does not display one (`agent-text-stream-quic-v1.md`,
          *   "Retirement"); ingestion already drops them, and this keeps any an
-         *   older build stored off the timeline. 1201 and 1202 agent activity and
-         *   operation status are telemetry about a run whose result arrives as a
-         *   kind 9.
+         *   older build stored off the timeline.
+         * - [KIND_AGENT_REQUEST] answers and controls are addressed to an agent,
+         *   which settles them in its own items (`agents-in-chats.md`, "What a
+         *   request is not"). A [KIND_AGENT_ITEM] IS a row: its first event holds
+         *   the item's place and its kind 1009 versions update it.
          *
          * [KIND_SYSTEM] is not here: see [isTimelineRow].
          */
         val NON_TIMELINE_KINDS: Set<Int> =
-            setOf(5, KIND_REMOVE, 7, KIND_EDIT, 1200, 1201, 1202, 447, 448, 449, KIND_POLL_RESPONSE, KIND_REPORT, KIND_REVIEW)
+            setOf(5, KIND_REMOVE, 7, KIND_EDIT, 1200, KIND_AGENT_REQUEST, 447, 448, 449, KIND_POLL_RESPONSE, KIND_REPORT, KIND_REVIEW)
 
         /**
          * Whether an inner event of [kind] by [author] is a row in [self]'s timeline.

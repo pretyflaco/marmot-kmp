@@ -22,6 +22,7 @@ package com.vitorpamplona.marmot.groups
 
 import com.vitorpamplona.marmot.mip01Groups.MarmotGroupData
 import com.vitorpamplona.mls.codec.TlsWriter
+import com.vitorpamplona.mls.crypto.MlsCipherSuite
 import com.vitorpamplona.mls.crypto.MlsCryptoProvider
 import com.vitorpamplona.mls.framing.ContentType
 import com.vitorpamplona.mls.framing.MlsMessage
@@ -62,7 +63,7 @@ class MlsGroupManagerAuditTest {
      */
     private fun forgeFromLeafZero(group: MlsGroup): ByteArray {
         val rs = group.retainedSecrets()
-        val st = SecretTree(rs.encryptionSecret, rs.leafCount)
+        val st = SecretTree(rs.encryptionSecret, rs.leafCount, suite = MlsCipherSuite.DEFAULT)
         val kng = st.applicationKeyNonceForGeneration(0, 7)
         val pmc =
             TlsWriter()
@@ -219,7 +220,7 @@ class MlsGroupManagerAuditTest {
             val restored = MlsGroupManager(store).also { it.restoreAll() }
 
             assertEquals(listOf(stripped), store.loadRetainedEpochs(groupId).map { it.toHexKey() })
-            val exporter = KeySchedule.mlsExporter("33".repeat(32).hexToByteArray(), "marmot", "group-event".encodeToByteArray(), 32)
+            val exporter = KeySchedule.mlsExporter("33".repeat(32).hexToByteArray(), "marmot", "group-event".encodeToByteArray(), 32, MlsCipherSuite.DEFAULT)
             assertContentEquals(exporter, restored.retainedExporterSecrets(groupId).single())
         }
 

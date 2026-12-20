@@ -47,7 +47,7 @@ data class DeviceGroupTrust(
     val trustedGroupId: HexKey? = null,
     /** Its Nostr routing id: the key `MlsGroupManager` holds it under. */
     val trustedNostrGroupId: HexKey? = null,
-    /** The Ed25519 seed this device signs its device tags with. Secret. */
+    /** The 32-byte seed this device signs its device tags with, under the device group's signature scheme (Ed25519 for `0x0001`, ML-DSA-44 for `0x0020`). Secret. */
     val tagSigningSeed: HexKey? = null,
     /** A new device's confirmed link, while it waits for that link's Welcome. */
     val pendingLink: PendingLink? = null,

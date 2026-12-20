@@ -21,10 +21,19 @@
 package com.vitorpamplona.marmot
 
 import com.vitorpamplona.crypto.sha2.sha256
+import com.vitorpamplona.marmot.appComponents.accountIdentityProof.PeerPqKeyPins
+import com.vitorpamplona.marmot.appComponents.accountIdentityProof.PeerPqKeyUnconfirmedException
+import com.vitorpamplona.marmot.features.ratchetTreeReference.RatchetTreeBlob
+import com.vitorpamplona.marmot.features.ratchetTreeReference.RatchetTreeBlobs
+import com.vitorpamplona.marmot.features.ratchetTreeReference.RatchetTreeReference
+import com.vitorpamplona.marmot.features.ratchetTreeReference.RatchetTreeSendPolicy
+import com.vitorpamplona.marmot.features.ratchetTreeReference.WelcomeInspection
 import com.vitorpamplona.marmot.foundation.appEvents.MarmotAppEvent
 import com.vitorpamplona.marmot.groups.MarmotAlreadyMemberException
 import com.vitorpamplona.marmot.groups.MlsGroupManager
+import com.vitorpamplona.marmot.groups.selfRemoveSenders
 import com.vitorpamplona.marmot.mip00KeyPackages.KeyPackageRotationManager
+import com.vitorpamplona.marmot.mip02Welcome.MarmotPqWelcomeV1
 import com.vitorpamplona.marmot.mip03GroupMessages.GroupEventEncryption
 import com.vitorpamplona.marmot.protocolCore.ConvergenceAdmission
 import com.vitorpamplona.marmot.protocolCore.ConvergenceResolution
@@ -45,13 +54,16 @@ import com.vitorpamplona.quartz.marmot.mip02Welcome.WelcomeEvent
 import com.vitorpamplona.quartz.marmot.mip03GroupMessages.GroupEvent
 import com.vitorpamplona.quartz.nip01Core.core.Event
 import com.vitorpamplona.quartz.nip01Core.core.HexKey
+import com.vitorpamplona.quartz.nip01Core.core.hexToByteArray
 import com.vitorpamplona.quartz.nip01Core.core.toHexKey
 import com.vitorpamplona.quartz.nip01Core.crypto.verifyId
 import com.vitorpamplona.quartz.utils.Log
+import com.vitorpamplona.quartz.utils.TimeUtils
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlin.concurrent.Volatile
 import kotlin.io.encoding.Base64
 import kotlin.io.encoding.ExperimentalEncodingApi
 
@@ -83,6 +95,12 @@ sealed class GroupEventResult {
     data class CommitProcessed(
         val groupId: HexKey,
         val newEpoch: Long,
+        /**
+         * The accounts this Commit removed because their own `SelfRemove` was in the pool it
+         * swept: they left, nobody removed them. Empty when the Commit swept none, and for a
+         * Commit whose pre-state was not at hand.
+         */
+        val departedBySelfRemove: Set<HexKey> = emptySet(),
     ) : GroupEventResult()
 
     /**
@@ -207,6 +225,18 @@ sealed class WelcomeResult {
     ) : WelcomeResult()
 
     /**
+     * The Welcome was not joined because a member of its tree presents a post-quantum account key
+     * other than the one this device pinned (`account-identity-proof-v3.md`, "Post-quantum key
+     * pinning"). The KeyPackage is untouched: once the user confirms the new keys the same Welcome
+     * joins ([com.vitorpamplona.marmot.client.MarmotManager.retryHeldWelcomes]).
+     */
+    data class HeldForPqKeyConfirmation(
+        val nostrGroupId: HexKey,
+        val accounts: List<HexKey>,
+        val alerts: List<PeerPqKeyPins.Alert> = emptyList(),
+    ) : WelcomeResult()
+
+    /**
      * The Welcome could not be processed.
      */
     data class Error(
@@ -243,6 +273,21 @@ class MarmotInboundProcessor(
     private val convergence: MarmotConvergenceEngine = MarmotConvergenceEngine(groupManager),
 ) {
     private val processedIdsMutex = Mutex()
+
+    /**
+     * A local check of each joined state before it is installed: the post-quantum key pins, which
+     * throw [com.vitorpamplona.marmot.appComponents.accountIdentityProof.PeerPqKeyUnconfirmedException]
+     * to hold the Welcome. Null admits every Welcome the protocol accepts.
+     */
+    @Volatile
+    var welcomeAdmission: ((group: MlsGroup, nostrGroupId: HexKey) -> Unit)? = null
+
+    /**
+     * Where a Welcome's referenced ratchet tree is fetched from (`features/ratchet-tree-reference.md`).
+     * Null: a Welcome that names one is refused, the KeyPackage untouched.
+     */
+    @Volatile
+    var ratchetTreeBlobs: RatchetTreeBlobs? = null
 
     /**
      * Marmot message ids (`SHA-256` over the recovered `MLSMessage` bytes) we
@@ -494,38 +539,220 @@ class MarmotInboundProcessor(
             Log
                 .d("MarmotDbg") { "MarmotInboundProcessor.processWelcome: bundle found — invoking groupManager.processWelcome" }
 
-            // Join the group; nostrGroupId is derived from the MLS GroupContext's
-            // NostrGroupData extension. The h-tag hint (if any) is validated inside,
-            // and a Welcome for a group we are still a live member of is refused
-            // there, after decoding, whatever its tags said.
-            val nostrGroupId =
+            // `features/ratchet-tree-reference.md`: a delivery takes the tree from exactly one source,
+            // inline in the GroupInfo or the `ratchet_tree` reference. A malformed tag rejects this
+            // delivery only and leaves the KeyPackage as it was.
+            val reference =
                 try {
-                    groupManager.processWelcome(welcomeBytes, bundle, hintNostrGroupId).second
-                } catch (e: MarmotAlreadyMemberException) {
-                    Log.d("MarmotDbg") { "MarmotInboundProcessor.processWelcome: already a member of group=${e.nostrGroupId.take(8)}… — Welcome not applied" }
-                    return WelcomeResult.AlreadyJoined(e.nostrGroupId)
+                    if (RatchetTreeReference.isPresentIn(welcomeEvent.tags)) RatchetTreeReference.fromTags(welcomeEvent.tags) else null
+                } catch (e: IllegalArgumentException) {
+                    return WelcomeResult.Error("malformed ratchet_tree reference: ${e.message}")
                 }
-            Log
-                .d("MarmotDbg") { "MarmotInboundProcessor.processWelcome: joined group=${nostrGroupId.take(8)}…" }
-
-            // Mark the KeyPackage as consumed — triggers rotation. Keyed on the
-            // bundle we actually used, not the "e" tag, for the same reason the
-            // lookup above is.
-            keyPackageRotationManager.markConsumedByRef(bundle.keyPackage.reference())
-
-            // Seed convergence with the joined state, so the very first inbound
-            // commit already has a retained parent to fall back to.
-            convergence.trackGroup(nostrGroupId)
-
-            WelcomeResult.Joined(
-                nostrGroupId = nostrGroupId,
-                needsKeyPackageRotation = keyPackageRotationManager.needsRotation(),
-            )
+            joinWith(welcomeBytes, bundle, hintNostrGroupId, reference)
         } catch (e: Exception) {
+            // joinWith suspends on a tree blob's fetch: a cancellation there is not a bad Welcome.
+            currentCoroutineContext().ensureActive()
             Log
                 .w("MarmotDbg", "MarmotInboundProcessor.processWelcome: exception ${e.message}", e)
             WelcomeResult.Error("Failed to process Welcome: ${e.message}", e)
         }
+
+    /**
+     * Process a kind 442 post-quantum Welcome rumor (`transports/nostr.md`, receiver steps 4 to 6)
+     * after the NIP-59 unwrap. The envelope names no KeyPackage, so every local `0x8014` wrap key is
+     * tried; the one that opens it is bound by `hpke_info` to its KeyPackage, which must be among
+     * those the Welcome's secrets name. Relays come only from GroupInfo `0x8004`.
+     *
+     * A malformed rumor, envelope or plaintext is an [WelcomeResult.Error] that leaves every
+     * KeyPackage as it was. One no local key opens is not for this device (perhaps a sibling's) and
+     * reads as "No matching KeyPackageBundle", as an unknown kind 444 KeyPackage does.
+     *
+     * @param recipientPubKey this account's x-only key, the `recipient_secp_pk` bound into `hpke_info`
+     */
+    @OptIn(ExperimentalEncodingApi::class)
+    suspend fun processPqWelcome(
+        rumor: Event,
+        recipientPubKey: HexKey,
+    ): WelcomeResult =
+        try {
+            pqWelcomeTarget(rumor, recipientPubKey).fold(
+                onSuccess = { (bundle, payload) -> joinWith(payload.mlsWelcome, bundle, null, payload.ratchetTree) },
+                onFailure = { WelcomeResult.Error(it.message ?: "kind 442 Welcome rejected") },
+            )
+        } catch (e: Exception) {
+            currentCoroutineContext().ensureActive()
+            Log.w("MarmotDbg", "MarmotInboundProcessor.processPqWelcome: exception ${e.message}", e)
+            WelcomeResult.Error("Failed to process kind 442 Welcome: ${e.message}", e)
+        }
+
+    /**
+     * The local KeyPackage a kind 442 [rumor] is for and what it carries, without joining: steps 4
+     * to 6 short of the join. A failure's message says why (malformed, or not for this device).
+     */
+    @OptIn(ExperimentalEncodingApi::class)
+    suspend fun pqWelcomeTarget(
+        rumor: Event,
+        recipientPubKey: HexKey,
+    ): Result<Pair<KeyPackageBundle, MarmotPqWelcomeV1.Payload>> {
+        if (rumor.kind != MarmotPqWelcomeV1.KIND) return Result.failure(IllegalArgumentException("not a kind 442 Welcome"))
+        // Step 4: a kind 442 carries no tag at all, and standard padded base64 content.
+        if (rumor.tags.isNotEmpty()) return Result.failure(IllegalArgumentException("a kind 442 Welcome carries no tags"))
+        val envelope =
+            try {
+                val bytes = Base64.Default.decode(rumor.content)
+                require(Base64.Default.encode(bytes) == rumor.content) { "kind 442 content is not canonical base64" }
+                MarmotPqWelcomeV1.parse(bytes)
+            } catch (e: IllegalArgumentException) {
+                return Result.failure(IllegalArgumentException("malformed kind 442 Welcome: ${e.message}"))
+            }
+        val recipient = recipientPubKey.hexToByteArray()
+        // Step 5: trial decryption against every retained wrap key.
+        val candidates = keyPackageRotationManager.welcomeWrapCandidates()
+        try {
+            for ((bundle, candidate) in candidates) {
+                val plain = MarmotPqWelcomeV1.tryOpen(envelope, recipient, candidate) ?: continue
+                // Step 6: from here a failure rejects the delivery and leaves the KeyPackage untouched.
+                val payload =
+                    try {
+                        MarmotPqWelcomeV1.decodePlain(plain)
+                    } catch (e: IllegalArgumentException) {
+                        return Result.failure(IllegalArgumentException("malformed kind 442 Welcome payload: ${e.message}"))
+                    } finally {
+                        plain.fill(0)
+                    }
+                val welcome = decodeWelcome(payload.mlsWelcome) ?: return Result.failure(IllegalArgumentException("kind 442 mls_welcome does not decode"))
+                val ref = bundle.keyPackage.reference()
+                // Step 6: `mls_welcome` covers K. The single-entry rule the spec states with a
+                // `ratchet_tree` reference is enforced where the reference is resolved.
+                if (welcome.secrets.none { it.newMember.contentEquals(ref) }) {
+                    return Result.failure(IllegalArgumentException("the kind 442 Welcome does not cover the KeyPackage its wrap key belongs to"))
+                }
+                return Result.success(bundle to payload)
+            }
+        } finally {
+            candidates.forEach { it.second.wrapPrivateKey.fill(0) }
+        }
+        return Result.failure(IllegalStateException("No matching KeyPackageBundle: no local 0x8014 wrap key opens this kind 442 Welcome"))
+    }
+
+    private fun decodeWelcome(welcomeBytes: ByteArray): Welcome? =
+        try {
+            val mlsMessage = MlsMessage.decodeTls(TlsReader(welcomeBytes))
+            if (mlsMessage.wireFormat == WireFormat.WELCOME) Welcome.decodeTls(TlsReader(mlsMessage.payload)) else null
+        } catch (e: Exception) {
+            null
+        }
+
+    /**
+     * The join both Welcome kinds end in: fetch a referenced tree if there is one, process the
+     * Welcome with [bundle], consume the KeyPackage, and track the group. A failure before the join
+     * leaves the KeyPackage (and its wrap key) untouched.
+     */
+    private suspend fun joinWith(
+        welcomeBytes: ByteArray,
+        bundle: KeyPackageBundle,
+        hintNostrGroupId: HexKey?,
+        reference: RatchetTreeReference?,
+    ): WelcomeResult {
+        // `features/ratchet-tree-reference.md`: a delivery takes the tree from exactly one source,
+        // inline in the GroupInfo or the `ratchet_tree` reference. A failure here rejects this
+        // delivery only and leaves the KeyPackage as it was.
+        val ratchetTree =
+            when (val tree = referencedRatchetTree(reference, welcomeBytes, bundle)) {
+                is ReferencedTree.Inline -> null
+                is ReferencedTree.Fetched -> tree.bytes
+                is ReferencedTree.Refused -> return WelcomeResult.Error(tree.reason)
+            }
+
+        // Join the group; nostrGroupId is derived from the MLS GroupContext's
+        // NostrGroupData extension. The h-tag hint (if any) is validated inside,
+        // and a Welcome for a group we are still a live member of is refused
+        // there, after decoding, whatever its tags said.
+        val nostrGroupId =
+            try {
+                groupManager.processWelcome(welcomeBytes, bundle, hintNostrGroupId, ratchetTree, welcomeAdmission).second
+            } catch (e: PeerPqKeyUnconfirmedException) {
+                val groupId = e.alerts.firstNotNullOfOrNull { it.groupId } ?: hintNostrGroupId ?: ""
+                Log.w("MarmotInboundProcessor") { "Welcome to ${groupId.take(8)}… held: ${e.message}" }
+                return WelcomeResult.HeldForPqKeyConfirmation(groupId, e.alerts.map { it.account }.distinct(), e.alerts)
+            } catch (e: MarmotAlreadyMemberException) {
+                Log.d("MarmotDbg") { "MarmotInboundProcessor.processWelcome: already a member of group=${e.nostrGroupId.take(8)}… — Welcome not applied" }
+                return WelcomeResult.AlreadyJoined(e.nostrGroupId)
+            }
+        Log
+            .d("MarmotDbg") { "MarmotInboundProcessor.processWelcome: joined group=${nostrGroupId.take(8)}…" }
+
+        // Mark the KeyPackage as consumed — triggers rotation. Keyed on the
+        // bundle we actually used, not the "e" tag, for the same reason the
+        // lookup above is.
+        keyPackageRotationManager.markConsumedByRef(bundle.keyPackage.reference())
+
+        // Seed convergence with the joined state, so the very first inbound
+        // commit already has a retained parent to fall back to.
+        convergence.trackGroup(nostrGroupId)
+
+        return WelcomeResult.Joined(
+            nostrGroupId = nostrGroupId,
+            needsKeyPackageRotation = keyPackageRotationManager.needsRotation(),
+        )
+    }
+
+    private sealed class ReferencedTree {
+        object Inline : ReferencedTree()
+
+        class Fetched(
+            val bytes: ByteArray,
+        ) : ReferencedTree()
+
+        class Refused(
+            val reason: String,
+        ) : ReferencedTree()
+    }
+
+    /**
+     * The out-of-band tree [welcomeEvent] names, after the checks of `features/ratchet-tree-reference.md`
+     * ("Fetching and verification"): a well-formed reference, a deadline not yet passed, a Welcome whose
+     * GroupInfo carries no tree and holds only this KeyPackage's secrets, then bytes of the declared size
+     * and hash that decrypt under the `tree_key` a non-consuming inspection derives.
+     */
+    private suspend fun referencedRatchetTree(
+        reference: RatchetTreeReference?,
+        welcomeBytes: ByteArray,
+        bundle: KeyPackageBundle,
+    ): ReferencedTree {
+        if (reference == null) return ReferencedTree.Inline
+        if (TimeUtils.now().toULong() > reference.availableUntil + RatchetTreeSendPolicy.CLOCK_SKEW_SECS.toULong()) {
+            return ReferencedTree.Refused("the referenced ratchet tree is past its available_until")
+        }
+        val inspected =
+            try {
+                WelcomeInspection.inspect(welcomeBytes, bundle)
+            } catch (e: Exception) {
+                currentCoroutineContext().ensureActive()
+                return ReferencedTree.Refused("the Welcome does not open for its ratchet tree: ${e.message}")
+            }
+        if (inspected.hasInlineTree) return ReferencedTree.Refused("the Welcome offers both an inline and a referenced ratchet tree")
+        if (inspected.secretsCount != 1) return ReferencedTree.Refused("a Welcome with a referenced ratchet tree carries one EncryptedGroupSecrets, not ${inspected.secretsCount}")
+        if (reference.blobSize > RatchetTreeSendPolicy.MAX_FETCH_BYTES) return ReferencedTree.Refused("the referenced ratchet tree is larger than this client fetches")
+        val blobs = ratchetTreeBlobs ?: return ReferencedTree.Refused("this client cannot fetch a referenced ratchet tree")
+        val urls = reference.usableBlossomUrls()
+        if (urls.isEmpty()) return ReferencedTree.Refused("the ratchet tree reference names no locator this client follows")
+        for (url in urls) {
+            val blob = blobs.fetch(url, reference.blobSize) ?: continue
+            // Only bytes of the declared length and hash count; anything else is this locator's failure.
+            if (blob.size.toLong() != reference.blobSize || RatchetTreeBlob.hashOf(blob) != reference.blobSha256) continue
+            return try {
+                ReferencedTree.Fetched(RatchetTreeBlob.open(blob, inspected.treeKey))
+            } catch (e: IllegalArgumentException) {
+                ReferencedTree.Refused("the referenced ratchet tree is invalid: ${e.message}")
+            } finally {
+                inspected.treeKey.fill(0)
+            }
+        }
+        inspected.treeKey.fill(0)
+        // "Unavailable": the KeyPackage is untouched, so a later redelivery can still join.
+        return ReferencedTree.Refused("the referenced ratchet tree is unavailable at every locator")
+    }
 
     /**
      * Join a group from [welcomeBytes] with a KeyPackage [bundle] the caller already chose: a private
@@ -948,9 +1175,11 @@ class MarmotInboundProcessor(
                         }
 
                         else -> {
+                            // Read before the Commit merges: the pool is empty after.
+                            val leavers = groupManager.snapshot(groupId)?.let(::selfRemoveSenders).orEmpty()
                             val decrypted = groupManager.decrypt(groupId, mlsBytes)
                             if (decrypted.contentType == ContentType.COMMIT) {
-                                GroupEventResult.CommitProcessed(groupId, groupManager.currentEpoch(groupId) ?: 0)
+                                GroupEventResult.CommitProcessed(groupId, groupManager.currentEpoch(groupId) ?: 0, leavers)
                             } else {
                                 GroupEventResult.Error(
                                     groupId,
@@ -1040,7 +1269,11 @@ class MarmotInboundProcessor(
                                     signature = pubMsg.signature,
                                 )
                                 convergence.recordApplied(groupId, mlsBytes, pubMsg.epoch, preState)
-                                GroupEventResult.CommitProcessed(groupId, groupManager.currentEpoch(groupId) ?: 0)
+                                GroupEventResult.CommitProcessed(
+                                    groupId,
+                                    groupManager.currentEpoch(groupId) ?: 0,
+                                    preState?.let(::selfRemoveSenders).orEmpty(),
+                                )
                             }
                         }
                     }

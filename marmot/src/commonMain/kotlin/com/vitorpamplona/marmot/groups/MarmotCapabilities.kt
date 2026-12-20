@@ -22,6 +22,7 @@ package com.vitorpamplona.marmot.groups
 
 import com.vitorpamplona.marmot.appComponents.agentTextStream.AgentTextStreamRoles
 import com.vitorpamplona.marmot.mip01Groups.MarmotGroupData
+import com.vitorpamplona.marmot.mip01Groups.MlsCiphersuite
 import com.vitorpamplona.mls.codec.TlsWriter
 import com.vitorpamplona.mls.components.AppDataDictionary
 import com.vitorpamplona.mls.group.MlsGroup
@@ -48,6 +49,16 @@ import com.vitorpamplona.mls.tree.Extension
 object MarmotCapabilities {
     /** Marmot Group Data Extension type (MIP-01). */
     const val MARMOT_GROUP_DATA_EXTENSION_TYPE = 0xF2EE
+
+    /**
+     * `marmot.feature.ratchet_tree_reference.v1` (`foundation/registries.md`): a capability marker, never an
+     * extension body. A KeyPackage that lists it can join from a Welcome whose ratchet tree comes by
+     * reference (`features/ratchet-tree-reference.md`); no group requires it.
+     */
+    const val RATCHET_TREE_REFERENCE_CAPABILITY = 0xF2E1
+
+    /** Whether [keyPackage]'s leaf can join from a Welcome that carries its tree by reference. */
+    fun joinsFromTreeReference(keyPackage: MlsKeyPackage): Boolean = RATCHET_TREE_REFERENCE_CAPABILITY in keyPackage.leafNode.capabilities.extensions
 
     /**
      * Default MLS leaf Capabilities that advertise support for Marmot's
@@ -117,8 +128,12 @@ object MarmotCapabilities {
      * We stop at receive. `send` and `fanout` are retired roles, and a
      * client SHOULD stop advertising them.
      */
-    fun currentProfileLeaf(): Capabilities =
+    fun currentProfileLeaf(): Capabilities = currentProfileLeaf(listOf(MlsCiphersuite.DEFAULT.id))
+
+    /** [currentProfileLeaf] listing [ciphersuites] (the device's supported suites) in `capabilities.ciphersuites`. */
+    fun currentProfileLeaf(ciphersuites: List<Int>): Capabilities =
         Capabilities(
+            ciphersuites = ciphersuites,
             extensions =
                 listOf(
                     AppDataDictionary.EXTENSION_TYPE,
@@ -127,6 +142,23 @@ object MarmotCapabilities {
                 ),
             proposals = listOf(MlsGroup.APP_DATA_UPDATE_PROPOSAL_TYPE, MlsGroup.SELF_REMOVE_PROPOSAL_TYPE),
         )
+
+    /**
+     * [currentProfileLeaf] as a published KeyPackage advertises it: plus the ratchet-tree-reference marker
+     * when [joinsFromTreeReference]. The marker is a property of one KeyPackage, so group leaves the
+     * client builds later need not repeat it.
+     */
+    fun currentProfileKeyPackageLeaf(joinsFromTreeReference: Boolean): Capabilities = currentProfileKeyPackageLeaf(joinsFromTreeReference, listOf(MlsCiphersuite.DEFAULT.id))
+
+    /** [currentProfileKeyPackageLeaf] listing [ciphersuites] in `capabilities.ciphersuites`. */
+    fun currentProfileKeyPackageLeaf(
+        joinsFromTreeReference: Boolean,
+        ciphersuites: List<Int>,
+    ): Capabilities {
+        val leaf = currentProfileLeaf(ciphersuites)
+        if (!joinsFromTreeReference) return leaf
+        return leaf.copy(extensions = leaf.extensions + RATCHET_TREE_REFERENCE_CAPABILITY)
+    }
 
     /**
      * `required_capabilities` for a new current-profile group: extension

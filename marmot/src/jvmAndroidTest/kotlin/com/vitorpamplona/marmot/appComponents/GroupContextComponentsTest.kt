@@ -26,6 +26,7 @@ import com.vitorpamplona.marmot.groups.MarmotCapabilities
 import com.vitorpamplona.marmot.groups.MarmotGroupPolicy
 import com.vitorpamplona.marmot.groups.currentGroupState
 import com.vitorpamplona.mls.InternalMlsApi
+import com.vitorpamplona.mls.crypto.SignatureKeyPair
 import com.vitorpamplona.mls.group.GroupView
 import com.vitorpamplona.mls.group.MlsGroup
 import com.vitorpamplona.mls.group.MlsGroupPolicy
@@ -83,7 +84,7 @@ class GroupContextComponentsTest {
 
     private fun MlsGroup.bobKeyPackage() =
         bobKeys.provenLeaf().let { leaf ->
-            createKeyPackage(bobAccount, ByteArray(0), leafSignatureKeyPair = leaf.signatureKeyPair, leafExtensions = leaf.leafExtensions, capabilities = MarmotCapabilities.currentProfileLeaf())
+            createKeyPackage(bobAccount, ByteArray(0), leafSignatureKeyPair = SignatureKeyPair(leaf.signatureKeyPair.privateKey, leaf.signatureKeyPair.publicKey), leafExtensions = leaf.leafExtensions, capabilities = MarmotCapabilities.currentProfileLeaf())
         }
 
     private fun aliceGroup(policy: MlsGroupPolicy): MlsGroup {

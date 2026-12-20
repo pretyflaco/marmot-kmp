@@ -31,6 +31,7 @@ import com.vitorpamplona.marmot.groups.MarmotGroupPolicy
 import com.vitorpamplona.marmot.groups.currentGroupState
 import com.vitorpamplona.marmot.groups.currentMarmotData
 import com.vitorpamplona.marmot.groups.currentNostrGroupId
+import com.vitorpamplona.mls.crypto.SignatureKeyPair
 import com.vitorpamplona.mls.group.MlsGroup
 import com.vitorpamplona.mls.messages.KeyPackageBundle
 import com.vitorpamplona.mls.tree.Capabilities
@@ -291,7 +292,7 @@ class CurrentProfileWelcomeTest {
             .createKeyPackage(
                 identity = identity,
                 signingKey = full.signaturePrivateKey,
-                leafSignatureKeyPair = leafKeys,
+                leafSignatureKeyPair = SignatureKeyPair(leafKeys.privateKey, leafKeys.publicKey),
                 leafExtensions = full.keyPackage.leafNode.extensions,
                 capabilities = reduced,
                 keyPackageExtensions = full.keyPackage.extensions,

@@ -83,7 +83,7 @@ class CancelReason private constructor(
  * The five pairing messages (`features/device-pairing.md` "Messages"; MDK `marmot-pairing/src/message.rs`).
  * Each is the content of an unsigned rumor of kinds 452-456 that a device gift-wraps to its own account.
  * Byte strings are lowercase hex. [content] writes the members in the spec's order without whitespace;
- * [fromContent] is strict: at most 1024 bytes, exactly the listed members, right types and lengths.
+ * [fromContent] is strict: at most 10,240 bytes, exactly the listed members, right types and lengths.
  */
 sealed class PairingMessage {
     abstract val sessionId: HexKey
@@ -166,10 +166,12 @@ sealed class PairingMessage {
         }
 
     companion object {
-        const val MAX_CONTENT_BYTES = 1024
+        // `features/device-pairing.md`, "Messages" and "Confirm": 10 KiB and 4,096 bytes leave room
+        // for a post-quantum leaf key (ML-DSA-44's 1,312 bytes up to ML-DSA-87's 2,592), as MDK reads.
+        const val MAX_CONTENT_BYTES = 10_240
         const val KEY_PACKAGE_REF_MAX_BYTES = 64
         const val GROUP_ID_MAX_BYTES = 255
-        const val SIGNATURE_KEY_MAX_BYTES = 133
+        const val SIGNATURE_KEY_MAX_BYTES = 4_096
 
         private fun malformed(): Nothing = throw PairingMessageException(PairingMessageError.MALFORMED)
 

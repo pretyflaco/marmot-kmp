@@ -67,7 +67,7 @@ class MarmotDeviceGroupKindsTest {
 
     @Test
     fun theKindsMatchTheRegistry() {
-        assertEquals(listOf(457, 458, 459, 460, 461, 473, 475, 476, 477), MarmotDeviceGroupKinds.ALL.sorted())
+        assertEquals(listOf(457, 458, 459, 460, 461, 473, 475, 476, 477, 478), MarmotDeviceGroupKinds.ALL.sorted())
         assertTrue(MarmotDeviceGroupKinds.isDeviceGroupKind(461))
         assertFalse(MarmotDeviceGroupKinds.isDeviceGroupKind(9))
         assertFalse(MarmotDeviceGroupKinds.isDeviceGroupKind(474))

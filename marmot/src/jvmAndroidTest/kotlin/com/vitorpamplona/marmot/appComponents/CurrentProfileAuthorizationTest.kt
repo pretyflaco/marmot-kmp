@@ -30,6 +30,7 @@ import com.vitorpamplona.marmot.groups.currentMarmotData
 import com.vitorpamplona.marmot.groups.isLocalAdmin
 import com.vitorpamplona.mls.InternalMlsApi
 import com.vitorpamplona.mls.components.AppDataDictionary
+import com.vitorpamplona.mls.crypto.SignatureKeyPair
 import com.vitorpamplona.mls.group.MlsGroup
 import com.vitorpamplona.quartz.nip01Core.core.toHexKey
 import kotlin.test.Test
@@ -55,7 +56,7 @@ class CurrentProfileAuthorizationTest {
     /** Bob's KeyPackage: a proven current-profile leaf. */
     private fun MlsGroup.bobKeyPackage() =
         bobKeys.provenLeaf().let { leaf ->
-            createKeyPackage(bobAccount, ByteArray(0), leafSignatureKeyPair = leaf.signatureKeyPair, leafExtensions = leaf.leafExtensions, capabilities = MarmotCapabilities.currentProfileLeaf())
+            createKeyPackage(bobAccount, ByteArray(0), leafSignatureKeyPair = SignatureKeyPair(leaf.signatureKeyPair.privateKey, leaf.signatureKeyPair.publicKey), leafExtensions = leaf.leafExtensions, capabilities = MarmotCapabilities.currentProfileLeaf())
         }
 
     /** A group whose GroupContext carries a current-profile dictionary naming [admins]. */

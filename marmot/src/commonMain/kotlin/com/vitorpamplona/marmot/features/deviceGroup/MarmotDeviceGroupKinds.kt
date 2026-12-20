@@ -57,6 +57,13 @@ object MarmotDeviceGroupKinds {
     /** Which chats a newly linked device can expect to join. */
     const val LINK_CHAT_INVENTORY = 477
 
+    /**
+     * The account's post-quantum seed, from the device that linked the recipient
+     * (`account-identity-proof-v3.md`, "Account seed transfer"). Read only in a post-quantum device
+     * group; never stored as a message, never in a history bundle.
+     */
+    const val ACCOUNT_PQ_SEED = 478
+
     val ALL: Set<Int> =
         setOf(
             HEARTBEAT,
@@ -68,6 +75,7 @@ object MarmotDeviceGroupKinds {
             SMALL_STATE_UPDATE,
             SMALL_STATE_BROADCAST_REQUEST,
             LINK_CHAT_INVENTORY,
+            ACCOUNT_PQ_SEED,
         )
 
     /** Whether an app event of [kind] belongs only in a device group. */

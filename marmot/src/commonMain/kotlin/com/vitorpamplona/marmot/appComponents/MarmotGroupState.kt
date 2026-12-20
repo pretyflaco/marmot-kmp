@@ -96,7 +96,11 @@ data class MarmotGroupState(
      * is not a valid Marmot group in either.
      */
     val isCurrentProfile: Boolean
-        get() = requiredComponents.contains(AppComponentIds.ACCOUNT_IDENTITY_PROOF_V2)
+        get() = requiredComponents.contains(AppComponentIds.ACCOUNT_IDENTITY_PROOF_V2) || requiresAccountIdentityProofV3
+
+    /** True when the group requires the hybrid post-quantum account proof `0x8011` (and so forbids push v1). */
+    val requiresAccountIdentityProofV3: Boolean
+        get() = requiredComponents.contains(AppComponentIds.ACCOUNT_IDENTITY_PROOF_V3)
 
     fun requires(componentId: Int): Boolean = requiredComponents.contains(componentId)
 

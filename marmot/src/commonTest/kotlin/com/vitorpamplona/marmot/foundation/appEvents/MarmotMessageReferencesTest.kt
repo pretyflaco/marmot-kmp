@@ -72,6 +72,16 @@ class MarmotMessageReferencesTest {
     }
 
     @Test
+    fun aThreadMessageNamesItsRootAndItsParent() {
+        // MDK's reply contract: the root with E/K/P, the immediate parent with the first e/k.
+        val answer = event(1111, "", arrayOf("E", target, "", alice), arrayOf("K", "9"), arrayOf("e", other, "", bob), arrayOf("k", "1111"))
+        assertEquals(target, MarmotMessageReferences.threadRoot(answer))
+        assertEquals(other, MarmotMessageReferences.threadParent(answer))
+        assertNull(MarmotMessageReferences.threadRoot(event(9, "", arrayOf("E", target))))
+        assertNull(MarmotMessageReferences.threadParent(event(9, "", arrayOf("e", target))))
+    }
+
+    @Test
     fun modifiersAreNotReplies() {
         assertNull(MarmotMessageReferences.replyTarget(event(7, "+", arrayOf("e", target))))
         assertEquals(target, MarmotMessageReferences.reactionTarget(event(7, "+", arrayOf("e", target), arrayOf("e", other))))

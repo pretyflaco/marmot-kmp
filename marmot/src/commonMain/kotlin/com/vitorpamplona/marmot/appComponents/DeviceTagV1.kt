@@ -26,6 +26,7 @@ import com.vitorpamplona.crypto.random.RandomInstance
 import com.vitorpamplona.mls.codec.TlsReader
 import com.vitorpamplona.mls.codec.TlsWriter
 import com.vitorpamplona.mls.components.AppDataDictionary
+import com.vitorpamplona.mls.crypto.MlsCipherSuite
 import com.vitorpamplona.mls.crypto.MlsCryptoProvider
 import com.vitorpamplona.mls.tree.LeafNode
 import com.vitorpamplona.quartz.nip01Core.core.HexKey
@@ -38,12 +39,16 @@ import com.vitorpamplona.quartz.nip01Core.core.toHexKey
  * MDK `traits/src/app_components/device_tag.rs`, `cgka-engine/src/device_tag.rs`).
  *
  * ```text
- * struct { opaque nonce[12]; opaque sealed<1..255>; } DeviceTagV1;
- * struct { opaque slot[32]; opaque signature<1..255>; } DeviceTagContentV1;
+ * struct { opaque nonce[12]; opaque sealed<1..8192>; } DeviceTagV1;
+ * struct { opaque slot[32]; opaque signature<1..8192>; } DeviceTagContentV1;
  * struct { opaque slot[32]; opaque leaf_signature_key<V>; } DeviceTagSignedContentV1;
  * sealed = ChaCha20-Poly1305(leaf_tag_key, nonce, DeviceTagContentV1, aad = leaf_signature_key)
  * signature = SignWithLabel(tag key, "Marmot DeviceTag", DeviceTagSignedContentV1)
  * ```
+ *
+ * The signature is under the scheme of the device group's ciphersuite: Ed25519 for `0x0001`,
+ * ML-DSA-44 (`2,420`-byte signatures, `1,312`-byte keys) for `0x0020`. Every `0x0001` tag is the
+ * bytes it always was.
  *
  * A tag never makes anything invalid: to a reader, one that does not decode, open or verify is the same
  * as no tag. Only the account's devices hold `leaf_tag_key`; everyone else sees opaque bytes. No group
@@ -85,7 +90,10 @@ class DeviceTagV1(
         const val COMPONENT_ID = AppComponentIds.DEVICE_TAG_V1
         const val NONCE_SIZE = 12
         const val SLOT_SIZE = 32
-        const val MAX_BYTES = 255
+
+        // `sealed<1..8192>` and `signature<1..8192>`: room for a post-quantum signature; widening from
+        // 255 over QUIC varints leaves every shorter encoding as it was (`device-tag-v1.md`).
+        const val MAX_BYTES = 8_192
         const val SIGN_LABEL = "Marmot DeviceTag"
 
         fun decode(bytes: ByteArray): DeviceTagV1 {
@@ -123,8 +131,10 @@ class DeviceTagV1(
 
         /**
          * The tag for a leaf whose signature key is [leafSignatureKey], naming [slot], signed with the
-         * device's Ed25519 tag signature private key (ciphersuite `0x0001`; the 32-byte seed or the 64-byte seed-plus-public form) and sealed under the roster's
-         * [leafTagKey]. [nonce] is fresh randomness for every tag; pass one only to reproduce a vector.
+         * device's tag signature private key under [suite], the device group's ciphersuite (for
+         * `0x0001` the Ed25519 32-byte seed or 64-byte seed-plus-public form; for `0x0020` the
+         * ML-DSA-44 32-byte seed), and sealed under the roster's [leafTagKey]. [nonce] is fresh
+         * randomness for every tag; pass one only to reproduce a vector.
          */
         fun produce(
             leafTagKey: ByteArray,
@@ -132,11 +142,17 @@ class DeviceTagV1(
             leafSignatureKey: ByteArray,
             tagSigningKey: ByteArray,
             nonce: ByteArray = RandomInstance.bytes(NONCE_SIZE),
+            suite: MlsCipherSuite = MlsCipherSuite.DEFAULT,
         ): DeviceTagV1 {
             require(leafTagKey.size == 32) { "leaf_tag_key must be 32 bytes" }
-            // crypto-kmp signs with the 64-byte seed-plus-public form; accept the bare 32-byte seed too.
-            val signingKey = if (tagSigningKey.size == 32) Ed25519.keyPairFromSeed(tagSigningKey).privateKey else tagSigningKey
-            val signature = MlsCryptoProvider.signWithLabel(signingKey, SIGN_LABEL, signedContent(slot, leafSignatureKey))
+            val signature =
+                if (suite.id == MlsCipherSuite.DEFAULT.id) {
+                    // crypto-kmp signs with the 64-byte seed-plus-public form; accept the bare 32-byte seed too.
+                    val signingKey = if (tagSigningKey.size == 32) Ed25519.keyPairFromSeed(tagSigningKey).privateKey else tagSigningKey
+                    MlsCryptoProvider.signWithLabel(signingKey, SIGN_LABEL, signedContent(slot, leafSignatureKey))
+                } else {
+                    suite.signWithLabel(tagSigningKey, SIGN_LABEL, signedContent(slot, leafSignatureKey))
+                }
             val sealed = ChaCha20Poly1305.encrypt(content(slot, signature), leafSignatureKey, nonce, leafTagKey)
             return DeviceTagV1(nonce, sealed)
         }
@@ -162,15 +178,20 @@ class DeviceTagV1(
                 null
             }
 
-        /** Whether [signature] over [slot] and the leaf key verifies under [tagSignatureKey]. */
+        /** Whether [signature] over [slot] and the leaf key verifies under [tagSignatureKey] in [suite]'s scheme. */
         fun verifies(
             slot: ByteArray,
             signature: ByteArray,
             leafSignatureKey: ByteArray,
             tagSignatureKey: ByteArray,
+            suite: MlsCipherSuite = MlsCipherSuite.DEFAULT,
         ): Boolean =
             try {
-                MlsCryptoProvider.verifyWithLabel(tagSignatureKey, SIGN_LABEL, signedContent(slot, leafSignatureKey), signature)
+                if (suite.id == MlsCipherSuite.DEFAULT.id) {
+                    MlsCryptoProvider.verifyWithLabel(tagSignatureKey, SIGN_LABEL, signedContent(slot, leafSignatureKey), signature)
+                } else {
+                    suite.verifyWithLabel(tagSignatureKey, SIGN_LABEL, signedContent(slot, leafSignatureKey), signature)
+                }
             } catch (e: Exception) {
                 false
             }
@@ -178,21 +199,23 @@ class DeviceTagV1(
         /**
          * "Reading tags" against [roster]: a device the roster lists with a key that verifies, else a
          * `removed` record whose kept key verifies, else unclaimed. [entry] null means the leaf has none.
-         * The caller only reads leaves whose credential identity is its own account's.
+         * The caller only reads leaves whose credential identity is its own account's. [suite] is
+         * the device group's ciphersuite, whose scheme the tags are signed under.
          */
         fun read(
             entry: ByteArray?,
             leafSignatureKey: ByteArray,
             roster: DeviceRosterV1,
+            suite: MlsCipherSuite = MlsCipherSuite.DEFAULT,
         ): Claim {
             if (entry == null) return Claim.Unclaimed
             val (slot, signature) = open(entry, roster.leafTagKey.hexToByteArray(), leafSignatureKey) ?: return Claim.Unclaimed
             val slotHex = slot.toHexKey()
             roster.device(slotHex)?.tagSignatureKey?.let { key ->
-                return if (verifies(slot, signature, leafSignatureKey, key.hexToByteArray())) Claim.Device(slotHex) else Claim.Unclaimed
+                return if (verifies(slot, signature, leafSignatureKey, key.hexToByteArray(), suite)) Claim.Device(slotHex) else Claim.Unclaimed
             }
             roster.rejectedSlot(slotHex)?.takeIf { it.reason == RejectionReasonV1.REMOVED }?.tagSignatureKey?.let { key ->
-                return if (verifies(slot, signature, leafSignatureKey, key.hexToByteArray())) Claim.RemovedSlot(slotHex) else Claim.Unclaimed
+                return if (verifies(slot, signature, leafSignatureKey, key.hexToByteArray(), suite)) Claim.RemovedSlot(slotHex) else Claim.Unclaimed
             }
             return Claim.Unclaimed
         }
@@ -201,7 +224,8 @@ class DeviceTagV1(
         fun read(
             leaf: LeafNode,
             roster: DeviceRosterV1,
-        ): Claim = read(entryOf(leaf), leaf.signatureKey, roster)
+            suite: MlsCipherSuite = MlsCipherSuite.DEFAULT,
+        ): Claim = read(entryOf(leaf), leaf.signatureKey, roster, suite)
 
         /** A leaf's raw `0x800f` entry, if it has one. */
         fun entryOf(leaf: LeafNode): ByteArray? = AppDataDictionary.fromExtensions(leaf.extensions)?.get(COMPONENT_ID)

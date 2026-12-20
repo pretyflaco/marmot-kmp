@@ -138,7 +138,11 @@ class ComponentAdoptionTest {
                 val manager = MlsGroupManager(TestGroupStateStore())
                 val gid = "42".repeat(32)
                 manager.adoptGroup(gid, bob)
-                assertEquals(setOf(AppComponentIds.GROUP_ENCRYPTED_MEDIA_V2), manager.ownLeafMissingComponents(gid))
+                // And 0x8014: Bob's KeyPackage had no wrap key, so it left 0x8014 out; a replacement leaf lists it.
+                assertEquals(
+                    setOf(AppComponentIds.GROUP_ENCRYPTED_MEDIA_V2, AppComponentIds.NOSTR_WELCOME_WRAP_KEY_V1),
+                    manager.ownLeafMissingComponents(gid),
+                )
                 manager.stageLeafRefresh(gid)
             }
         alice.processFramedCommit(refreshed.result.framedCommitBytes)

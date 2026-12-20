@@ -98,6 +98,15 @@ class ExistingDevicePairing(
     }
 
     private val sessions = LinkedHashMap<HexKey, Tracked>()
+
+    /**
+     * Sessions a Cancel ended before their Request reached this device, until the Request would
+     * have expired: a device that starts again reads a session's Cancel (its own refusal, newest
+     * first on the relays) before the Request it ends, and must not track that Request as live,
+     * where it would compete with the same new device's next one ("Every session": a Cancel ends
+     * the session; one decision per session).
+     */
+    private val cancelledUntracked = LinkedHashMap<HexKey, Long>()
     private var untrackedLiveUntil = 0L
     private val answeredAt = ArrayDeque<Long>()
     private val owedCancels = ArrayDeque<PairingMessage.Cancel>()
@@ -178,7 +187,11 @@ class ExistingDevicePairing(
         if (message is PairingMessage.Request) return onRequest(message, createdAt, now)
         val sessionId = message.sessionId
         if (sessionId in timedOut) return Event.Ended(sessionId, PairingEndReason.Timeout, takeOwedCancel(sessionId))
-        val tracked = sessions[sessionId] ?: return Event.Ignored(PairingIgnoreReason.OTHER_SESSION)
+        val tracked = sessions[sessionId]
+        if (tracked == null) {
+            if (message is PairingMessage.Cancel) rememberCancel(sessionId, createdAt, now)
+            return Event.Ignored(PairingIgnoreReason.OTHER_SESSION)
+        }
         when (tracked.state) {
             is State.Ended -> {
                 return Event.Ignored(PairingIgnoreReason.ENDED)
@@ -222,6 +235,7 @@ class ExistingDevicePairing(
         now: Long,
     ): Event {
         if (sessions.containsKey(request.sessionId)) return Event.Ignored(PairingIgnoreReason.DUPLICATE)
+        if (cancelledUntracked.containsKey(request.sessionId)) return Event.Ignored(PairingIgnoreReason.ENDED)
         val stale = createdAt + PairingLimits.REQUEST_TTL_SECS <= now || createdAt > now + PairingLimits.REQUEST_MAX_FUTURE_SECS
         if (stale) return Event.Ignored(PairingIgnoreReason.STALE)
         if (sessions.size >= PairingLimits.MAX_TRACKED_REQUESTS) {
@@ -363,6 +377,24 @@ class ExistingDevicePairing(
         return PairingMessage.Cancel(sessionId, CancelReason.MISMATCHED_CODE)
     }
 
+    /**
+     * This device cannot link the request's KeyPackage (its ciphersuite is not the device group's,
+     * or not one this device runs: mdk#4237): ends the session and returns the `cannot_link` Cancel
+     * to send, answered or not, so the new device can tell its user which device to update.
+     */
+    fun refuse(sessionId: HexKey): PairingMessage.Cancel? {
+        val tracked = sessions[sessionId] ?: return null
+        when (tracked.state) {
+            State.Requested, is State.Answered, is State.Comparing -> {}
+
+            else -> {
+                return null
+            }
+        }
+        tracked.moveTo(State.Ended(PairingEndReason.Cancelled(CancelReason.CANNOT_LINK)))
+        return PairingMessage.Cancel(sessionId, CancelReason.CANNOT_LINK)
+    }
+
     /** The user dismisses the request: a Cancel to send if this device had answered. */
     fun cancel(sessionId: HexKey): PairingMessage.Cancel? {
         val tracked = sessions[sessionId] ?: return null
@@ -415,7 +447,17 @@ class ExistingDevicePairing(
             timedOut.add(sessionId)
         }
         sessions.entries.removeAll { now >= it.value.keepUntil }
+        cancelledUntracked.entries.removeAll { now >= it.value }
         return timedOut
+    }
+
+    private fun rememberCancel(
+        sessionId: HexKey,
+        createdAt: Long,
+        now: Long,
+    ) {
+        if (cancelledUntracked.size >= PairingLimits.MAX_TRACKED_REQUESTS) cancelledUntracked.remove(cancelledUntracked.keys.first())
+        cancelledUntracked[sessionId] = maxOf(createdAt, now) + PairingLimits.REQUEST_TTL_SECS
     }
 
     private fun takeOwedCancel(sessionId: HexKey): PairingMessage.Cancel? {

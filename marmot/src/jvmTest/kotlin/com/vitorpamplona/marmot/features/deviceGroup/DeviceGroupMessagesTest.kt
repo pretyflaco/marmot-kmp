@@ -20,13 +20,14 @@
  */
 package com.vitorpamplona.marmot.features.deviceGroup
 
+import com.vitorpamplona.marmot.appComponents.AccountDevicesV1
 import com.vitorpamplona.marmot.appComponents.GroupProfileV1
 import com.vitorpamplona.marmot.client.ACCEPTING_RELAY
 import com.vitorpamplona.marmot.client.MarmotManager
 import com.vitorpamplona.marmot.client.SnapshotBundleStore
 import com.vitorpamplona.marmot.client.SnapshotMessageStore
 import com.vitorpamplona.marmot.client.SnapshotStateStore
-import com.vitorpamplona.quartz.marmot.mip02Welcome.WelcomeEvent
+import com.vitorpamplona.marmot.client.openWelcomeRumor
 import com.vitorpamplona.quartz.nip01Core.core.toHexKey
 import com.vitorpamplona.quartz.nip01Core.crypto.KeyPair
 import com.vitorpamplona.quartz.nip01Core.signers.NostrSignerInternal
@@ -61,8 +62,8 @@ class DeviceGroupMessagesTest {
         val bob = Device()
         alice.manager.createCurrentProfileGroup(nostrGroupId = "e".repeat(64), relays = listOf("wss://relay.invalid"), profile = GroupProfileV1("w", ""))
         val (_, welcomes) = alice.manager.addMembers("e".repeat(64), listOf(bob.manager.generateKeyPackageEvent(relays = emptyList())), emptyList())
-        val rumor = welcomes.single().giftWrapEvent.unwrapAndUnsealOrNull(bob.signer) as WelcomeEvent
-        return Base64.decode(rumor.welcomeBase64())
+        val rumor = assertNotNull(welcomes.single().giftWrapEvent.unwrapAndUnsealOrNull(bob.signer))
+        return bob.manager.openWelcomeRumor(rumor).mlsWelcome
     }
 
     @Test
@@ -175,8 +176,61 @@ class DeviceGroupMessagesTest {
     }
 
     @Test
+    fun theInventoryCarriesAndRequiresTheClosedCount() {
+        val ref = ByteArray(32) { it.toByte() }
+        val page = LinkChatInventory(a, ref.toHexKey(), 3, 1_800_000_000, 0, 0, emptyList(), closed = 7)
+        assertTrue(page.content().contains("\"closed\":7"))
+        assertEquals(7L, LinkChatInventory.parse(page.content())?.closed)
+        // marmot#527: a page without `closed` is invalid, as MDK 0.21 and later refuse it.
+        assertNull(LinkChatInventory.parse(page.content().replace("\"closed\":7,", "")))
+        assertNull(LinkChatInventory.parse(page.content().replace("\"closed\":7", "\"closed\":-1")))
+        assertNull(LinkChatInventory.parse(page.content().replace("\"closed\":7", "\"closed\":\"7\"")))
+        // MDK's own encoding of an empty inventory parses.
+        val mdk = """{"v":1,"to":"$a","link":"${ref.toHexKey()}","revision":1,"expires_at":1800000000,"total":0,"closed":2,"page":0,"chats":""}"""
+        assertEquals(2L, LinkChatInventory.parse(mdk)?.closed)
+    }
+
+    @Test
     fun theHeartbeatIsVersionOne() {
         assertEquals("""{"v":1}""", DeviceHeartbeat.CONTENT)
         assertEquals(457, DeviceHeartbeat.KIND)
+    }
+
+    @Test
+    fun aHandOffIsSplitToTheSpecsRawPayloadCap() {
+        fun sized(n: Int) = ByteArray(n)
+        // 0x0001 KeyPackages: twenty to a hand-off, as before.
+        assertEquals(listOf(20, 10), PrivateKeyPackageHandOff.batches(List(30) { sized(400) }).map { it.size })
+        // Hybrid post-quantum ones (about 11 KB): two to a hand-off, each under 28 KiB.
+        val pq = PrivateKeyPackageHandOff.batches(List(10) { sized(11_000) })
+        assertEquals(List(5) { 2 }, pq.map { it.size })
+        val a = "a".repeat(64)
+        val b = "b".repeat(64)
+        for (batch in pq) {
+            assertTrue(Base64.decode(PrivateKeyPackageHandOff(a, b, batch).content()).size <= PrivateKeyPackageHandOff.MAX_RAW_BYTES)
+        }
+        // One KeyPackage over the cap still goes, alone.
+        assertEquals(listOf(1, 1), PrivateKeyPackageHandOff.batches(listOf(sized(40_000), sized(100))).map { it.size })
+        assertTrue(PrivateKeyPackageHandOff.batches(emptyList()).isEmpty())
+    }
+
+    @Test
+    fun anInventoryClosesTheChatsThatTakeNoSameAccountAdd() {
+        fun place(
+            requires: Boolean = true,
+            relays: Int = 1,
+            leaves: Int = 1,
+            holds: Boolean = false,
+        ) = MarmotDeviceGroupManager.inventoryPlace(requires, relays, leaves, holds)
+        val listed = MarmotDeviceGroupManager.InventoryPlace.LISTED
+        val closed = MarmotDeviceGroupManager.InventoryPlace.CLOSED
+        assertEquals(listed, place())
+        // marmot#527: the three ways a chat takes no same-account Add of any device.
+        assertEquals(closed, place(requires = false))
+        assertEquals(closed, place(relays = 0))
+        assertEquals(closed, place(leaves = AccountDevicesV1.MAX_LEAVES_PER_ACCOUNT))
+        // One that already holds the new device is listed, even when its Add filled the last leaf.
+        assertEquals(listed, place(leaves = AccountDevicesV1.MAX_LEAVES_PER_ACCOUNT, holds = true))
+        assertEquals(listed, place(leaves = AccountDevicesV1.MAX_LEAVES_PER_ACCOUNT - 1))
     }
 }

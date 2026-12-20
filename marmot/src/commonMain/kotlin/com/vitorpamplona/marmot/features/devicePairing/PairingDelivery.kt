@@ -28,6 +28,7 @@ import com.vitorpamplona.quartz.nip59Giftwrap.rumors.Rumor
 import com.vitorpamplona.quartz.nip59Giftwrap.rumors.RumorAssembler
 import com.vitorpamplona.quartz.nip59Giftwrap.seals.SealEvent
 import com.vitorpamplona.quartz.nip59Giftwrap.wraps.GiftWrapEvent
+import com.vitorpamplona.quartz.nip89AppHandlers.clientTag.withoutClientTag
 import com.vitorpamplona.quartz.utils.TimeUtils
 
 /**
@@ -50,7 +51,9 @@ object PairingDelivery {
         createdAt: Long = TimeUtils.now(),
     ): GiftWrapEvent {
         val rumor = RumorAssembler.assembleRumor<Event>(signer.pubKey, eventTemplate<Event>(kind = message.kind, description = message.content(), createdAt = createdAt) {})
-        val seal = SealEvent.create(rumor = Rumor.create(rumor), encryptTo = signer.pubKey, signer = signer)
+        // NIP-59: a seal carries no tags. An app's client-tag decorator would add one, and MDK drops
+        // a wrap whose seal has any.
+        val seal = SealEvent.create(rumor = Rumor.create(rumor), encryptTo = signer.pubKey, signer = signer.withoutClientTag())
         return GiftWrapEvent.create(event = seal, recipientPubKey = signer.pubKey)
     }
 

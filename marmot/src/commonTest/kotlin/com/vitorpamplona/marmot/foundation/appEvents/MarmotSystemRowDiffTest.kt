@@ -79,6 +79,33 @@ class MarmotSystemRowDiffTest {
     }
 
     @Test
+    fun `a member whose own SelfRemove an admin committed left and is attributed to them`() {
+        // The usual shape of a leave: Bob proposes SelfRemove, Alice (an admin)
+        // commits it. The committer alone reads it as "Alice removed Bob".
+        val before = snapshot(members = setOf(alice, bob, carol))
+        val after = snapshot(members = setOf(alice))
+
+        val rows = MarmotSystemRowDiff.diff(before, after, actor = alice, leavers = setOf(bob))
+        assertEquals(listOf(MarmotSystemType.MEMBER_LEFT, MarmotSystemType.MEMBER_REMOVED), rows.map { it.systemType })
+        assertEquals(bob, rows[0].subject)
+        assertEquals(bob, rows[0].actor, "MDK attributes MemberLeft to the leaver")
+        assertEquals(carol, rows[1].subject)
+        assertEquals(alice, rows[1].actor)
+
+        // Unattributed commits (every inbound one) still tell the two apart.
+        val inbound = MarmotSystemRowDiff.diff(before, after, leavers = setOf(bob))
+        assertEquals(MarmotSystemType.MEMBER_LEFT, inbound[0].systemType)
+        assertEquals(MarmotSystemType.MEMBER_REMOVED, inbound[1].systemType)
+        assertNull(inbound[1].actor)
+    }
+
+    @Test
+    fun `a pooled SelfRemove whose sender stays a member derives nothing`() {
+        // A SelfRemove the commit did not sweep leaves its sender in the tree.
+        assertEquals(emptyList(), MarmotSystemRowDiff.diff(snapshot(members = setOf(alice, bob)), snapshot(members = setOf(alice, bob)), leavers = setOf(bob)))
+    }
+
+    @Test
     fun `admin changes are about the policy and not about presence`() {
         // Bob is added and promoted in one commit: both rows are true, and a
         // client that collapsed them would lose who can act in the group.

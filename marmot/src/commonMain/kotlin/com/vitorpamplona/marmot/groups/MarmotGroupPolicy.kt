@@ -23,13 +23,16 @@ package com.vitorpamplona.marmot.groups
 import com.vitorpamplona.marmot.appComponents.AccountDevicesV1
 import com.vitorpamplona.marmot.appComponents.AdminPolicyV1
 import com.vitorpamplona.marmot.appComponents.AppComponentIds
+import com.vitorpamplona.marmot.appComponents.ComponentReceiverRules
 import com.vitorpamplona.marmot.appComponents.DeviceRosterRules
 import com.vitorpamplona.marmot.appComponents.GroupContextComponents
 import com.vitorpamplona.marmot.appComponents.MarmotProtocolProfile
 import com.vitorpamplona.marmot.appComponents.accountIdentityProof.AccountIdentityProofV2
+import com.vitorpamplona.marmot.appComponents.accountIdentityProof.AccountIdentityProofs
 import com.vitorpamplona.marmot.appComponents.agentTextStream.AgentTextStreamQuicPolicyV1
 import com.vitorpamplona.marmot.groups.MarmotCapabilities
 import com.vitorpamplona.marmot.mip01Groups.MarmotGroupData
+import com.vitorpamplona.marmot.mip01Groups.MlsCiphersuite
 import com.vitorpamplona.mls.components.AppDataDictionary
 import com.vitorpamplona.mls.components.ComponentsList
 import com.vitorpamplona.mls.group.GroupView
@@ -105,6 +108,12 @@ object MarmotGroupPolicy : MlsGroupPolicy {
         proposals: List<PendingProposal>,
         committerLeafIndex: Int,
     ) {
+        // `protocol-core/reinit.md`: a device group never reinitializes; it upgrades by reset and a
+        // fresh link (`features/device-group.md`). A ReInit there is refused as authorization_failed.
+        if (proposals.any { it.proposal is Proposal.ReInit } && DeviceRosterRules.rosterOf(group.extensions) != null) {
+            throw IllegalStateException("authorization_failed: a device group never takes a ReInit")
+        }
+        ComponentReceiverRules.validateProposals(group, proposals)
         AccountDevicesV1.validateProposals(group, proposals)
         rejectAdminSelfRemoves(group, proposals)
         enforceAuthorizedProposalSet(group, proposals, committerLeafIndex)
@@ -126,7 +135,10 @@ object MarmotGroupPolicy : MlsGroupPolicy {
      * - the retired agent text stream's `0x8006` state, when the group still
      *   carries it, is valid (`agent-text-stream-quic-v1.md`, "Validation");
      * - every GroupContext component the commit wrote holds bytes its decoder
-     *   accepts ([GroupContextComponents]), as MDK validates each AppDataUpdate.
+     *   accepts ([GroupContextComponents]), as MDK validates each AppDataUpdate;
+     * - the dictionary rules every member applies whatever it supports
+     *   ([ComponentReceiverRules]): required state stays, no unrequirable id is
+     *   required, and an added KeyPackage's own dictionary is well placed.
      */
     override fun validateResultingState(
         parentExtensions: List<Extension>,
@@ -140,7 +152,23 @@ object MarmotGroupPolicy : MlsGroupPolicy {
         validateAdminLeafCoupling(parentExtensions, resulting)
         validateAgentTextStreamState(resulting)
         GroupContextComponents.validateChanged(parentExtensions, resulting.extensions)
+        rejectNeverRequired(resulting.extensions)
+        ComponentReceiverRules.validateResultingState(parentExtensions, proposals, resulting.extensions)
     }
+
+    /**
+     * `nostr-welcome-wrap-key-v1.md` and `leaf-instance-v1.md`: no group requires `0x8014` (a
+     * KeyPackage's transport key) or `0x8013` (a leaf's instance id). A resulting or joined
+     * GroupContext whose `app_components` lists either is refused.
+     */
+    private fun rejectNeverRequired(extensions: List<Extension>) {
+        val required = ComponentsList.supportedOrRequired(AppDataDictionary.fromExtensionsOrEmpty(extensions))
+        check(AppComponentIds.NOSTR_WELCOME_WRAP_KEY_V1 !in required) { "A GroupContext may not require 0x8014" }
+        check(AppComponentIds.LEAF_INSTANCE_V1 !in required) { "A GroupContext may not require 0x8013" }
+    }
+
+    /** The group's ciphersuite, which a leaf's account proof names (`foundation/identity.md`). */
+    private fun suiteOf(group: GroupView): MlsCiphersuite = MlsCiphersuite.fromId(group.cipherSuite) ?: throw IllegalStateException("The group uses an unknown ciphersuite ${group.cipherSuite}")
 
     /**
      * `agent-text-stream-quic-v1.md`, "What clients keep doing": a client that
@@ -175,24 +203,40 @@ object MarmotGroupPolicy : MlsGroupPolicy {
         resulting: GroupView,
     ) {
         if (!MarmotProtocolProfile.isCurrent(parentExtensions)) return
-        check(MarmotProtocolProfile.isCurrent(resulting.extensions)) { "A commit may not take a group off the current profile" }
+        check(MarmotProtocolProfile.isCurrent(resulting.extensions)) {
+            AccountIdentityProofs.groupContextProblem(resulting.extensions)?.let { "A commit may not take a group off the current profile: $it" }
+                ?: "A commit may not take a group off the current profile"
+        }
+        val parentRequired = AccountIdentityProofs.requiredBy(parentExtensions)
+        val required = AccountIdentityProofs.requiredBy(resulting.extensions)
+        // `account-identity-proof-v3.md`, "Anti-downgrade": once required, 0x8011 is never un-required.
+        check(!parentRequired.v3 || required.v3) { "authorization_failed: a commit may not stop requiring 0x8011" }
+        val suite = suiteOf(resulting)
+        if ((required.v3 && !parentRequired.v3) || (required.v2 && !parentRequired.v2)) {
+            // A newly required proof binds every member: the activation precondition, checked on
+            // the resulting tree so the commit's own Adds and Updates count.
+            for (i in 0 until resulting.leafCount) {
+                val leaf = resulting.leafNode(i) ?: continue
+                AccountIdentityProofs.leafProblem(leaf, suite, required)?.let { throw IllegalStateException("Activation, leaf $i: $it") }
+            }
+        }
         for (pending in proposals) {
             when (val proposal = pending.proposal) {
                 is Proposal.Add -> {
                     val keyPackage = proposal.keyPackage
                     val ciphersuite = AccountIdentityProofV2.ciphersuiteOf(keyPackage) ?: throw IllegalStateException("An added KeyPackage uses an unknown ciphersuite")
-                    AccountIdentityProofV2.leafProblem(keyPackage.leafNode, ciphersuite)?.let { throw IllegalStateException("Add proposal: $it") }
+                    AccountIdentityProofs.keyPackageProblem(keyPackage.leafNode, ciphersuite, required)?.let { throw IllegalStateException("Add proposal: $it") }
                 }
 
                 is Proposal.Update -> {
-                    AccountIdentityProofV2.leafProblem(proposal.leafNode)?.let { throw IllegalStateException("Update proposal: $it") }
+                    AccountIdentityProofs.leafProblem(proposal.leafNode, suite, required)?.let { throw IllegalStateException("Update proposal: $it") }
                 }
 
                 else -> {}
             }
         }
         val committerLeaf = resulting.leafNode(committerLeafIndex) ?: throw IllegalStateException("The committer holds no leaf in the resulting state")
-        AccountIdentityProofV2.leafProblem(committerLeaf)?.let { throw IllegalStateException("Committer leaf: $it") }
+        AccountIdentityProofs.leafProblem(committerLeaf, suite, required)?.let { throw IllegalStateException("Committer leaf: $it") }
     }
 
     /**
@@ -320,10 +364,14 @@ object MarmotGroupPolicy : MlsGroupPolicy {
     ) {
         DeviceRosterRules.validateJoinedState(group)
         AccountDevicesV1.validateJoinedState(group, groupInfoExtensions)
+        rejectNeverRequired(group.extensions)
+        ComponentReceiverRules.validateJoinedState(group.extensions, groupInfoExtensions)
         if (MarmotProtocolProfile.isCurrent(group.extensions)) {
+            val required = AccountIdentityProofs.requiredBy(group.extensions)
+            val suite = suiteOf(group)
             for (i in 0 until group.leafCount) {
                 val leaf = group.leafNode(i) ?: continue
-                AccountIdentityProofV2.leafProblem(leaf)?.let { throw IllegalStateException("Joined tree, leaf $i: $it") }
+                AccountIdentityProofs.leafProblem(leaf, suite, required)?.let { throw IllegalStateException("Joined tree, leaf $i: $it") }
             }
             validateAdminLeafCoupling(group.extensions, group)
         }
@@ -343,10 +391,7 @@ object MarmotGroupPolicy : MlsGroupPolicy {
     }
 
     /** Whether [extensions] are a MIP-era GroupContext: on neither the current nor the legacy-proof profile. */
-    private fun isMipEra(extensions: List<Extension>): Boolean {
-        val dictionary = AppDataDictionary.fromExtensionsOrEmpty(extensions)
-        return AppComponentIds.ACCOUNT_IDENTITY_PROOF_V2 !in ComponentsList.supportedOrRequired(dictionary) && !MarmotProtocolProfile.requiresLegacyProof(extensions)
-    }
+    private fun isMipEra(extensions: List<Extension>): Boolean = !AccountIdentityProofs.requiredBy(extensions).any && !MarmotProtocolProfile.requiresLegacyProof(extensions)
 
     /**
      * The admin set named by [extensions], preferring the current profile.

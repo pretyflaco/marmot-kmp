@@ -22,7 +22,6 @@ package com.vitorpamplona.marmot.client
 
 import com.vitorpamplona.marmot.appComponents.GroupProfileV1
 import com.vitorpamplona.marmot.foundation.appEvents.MarmotAppEvent
-import com.vitorpamplona.quartz.marmot.mip02Welcome.WelcomeEvent
 import com.vitorpamplona.quartz.nip01Core.core.Event
 import com.vitorpamplona.quartz.nip01Core.crypto.KeyPair
 import com.vitorpamplona.quartz.nip01Core.signers.NostrSignerInternal
@@ -30,6 +29,7 @@ import kotlinx.coroutines.runBlocking
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
+import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
 /**
@@ -169,8 +169,8 @@ class MarmotReceiverTest {
             alice.createGroup()
             val (_, bobWelcome) = alice.manager.addMember(nostrGroupId, bob.keyPackage(), emptyList())
             val rumor = bobWelcome!!.giftWrapEvent.unwrapAndUnsealOrNull(bob.signer)
-            assertIs<MarmotIngestResult.JoinedGroup>(bob.manager.ingestWelcome(assertIs<WelcomeEvent>(rumor)))
-            assertIs<MarmotIngestResult.Ignored>(bob.manager.ingestWelcome(rumor), "a replayed Welcome is done")
+            assertIs<MarmotIngestResult.JoinedGroup>(bob.manager.ingestWelcomeRumor(assertNotNull(rumor)))
+            assertIs<MarmotIngestResult.Ignored>(bob.manager.ingestWelcomeRumor(rumor), "a replayed Welcome is done")
 
             val (addCarol, _) = alice.manager.addMember(nostrGroupId, Member().keyPackage(), emptyList())
             bob.manager.ingest(addCarol!!.signedEvent)

@@ -20,8 +20,14 @@
  */
 package com.vitorpamplona.marmot
 
+import com.vitorpamplona.marmot.appComponents.NostrWelcomeWrapKeyV1
+import com.vitorpamplona.marmot.features.ratchetTreeReference.RatchetTreeReference
+import com.vitorpamplona.marmot.features.ratchetTreeReference.WelcomeInspection
+import com.vitorpamplona.marmot.mip02Welcome.MarmotPqWelcomeV1
 import com.vitorpamplona.marmot.mip02Welcome.WelcomeGiftWrap
 import com.vitorpamplona.mls.messages.CommitResult
+import com.vitorpamplona.mls.messages.MlsKeyPackage
+import com.vitorpamplona.quartz.marmot.mip02Welcome.WelcomeEvent
 import com.vitorpamplona.quartz.nip01Core.core.HexKey
 import com.vitorpamplona.quartz.nip01Core.relay.normalizer.NormalizedRelayUrl
 import com.vitorpamplona.quartz.nip01Core.signers.NostrSigner
@@ -35,6 +41,8 @@ import kotlin.io.encoding.ExperimentalEncodingApi
 data class WelcomeDelivery(
     val giftWrapEvent: GiftWrapEvent,
     val recipientPubKey: HexKey,
+    /** The kind of the rumor inside: 444, or 442 for a post-quantum Welcome ([MarmotPqWelcomeV1]). */
+    val welcomeKind: Int = WelcomeEvent.KIND,
 )
 
 /**
@@ -85,27 +93,14 @@ class MarmotWelcomeSender(
         relays: List<NormalizedRelayUrl>,
         nostrGroupId: HexKey? = null,
         awaitCommitAck: suspend () -> Unit = {},
+        /**
+         * The target KeyPackage, decoded: when it carries a `0x8014` wrap key the Welcome goes out
+         * as kind 442 ([WelcomeGiftWrap.wrapPqForRecipient]), never downgraded to kind 444.
+         */
+        keyPackage: MlsKeyPackage? = null,
     ): WelcomeDelivery? {
         val welcomeBytes = commitResult.welcomeBytes ?: return null
-
-        val welcomeBase64 = Base64.encode(welcomeBytes)
-
-        awaitCommitAck()
-
-        val giftWrap =
-            WelcomeGiftWrap.wrapForRecipient(
-                welcomeBase64 = welcomeBase64,
-                keyPackageEventId = keyPackageEventId,
-                relays = relays,
-                recipientPubKey = recipientPubKey,
-                signer = signer,
-                nostrGroupId = nostrGroupId,
-            )
-
-        return WelcomeDelivery(
-            giftWrapEvent = giftWrap,
-            recipientPubKey = recipientPubKey,
-        )
+        return wrapWelcomeBytes(welcomeBytes, recipientPubKey, keyPackageEventId, relays, nostrGroupId, awaitCommitAck, null, keyPackage)
     }
 
     /**
@@ -131,11 +126,44 @@ class MarmotWelcomeSender(
         relays: List<NormalizedRelayUrl>,
         nostrGroupId: HexKey? = null,
         awaitCommitAck: suspend () -> Unit = {},
+        /** The `ratchet_tree` reference, for a Welcome staged without its tree. */
+        ratchetTree: RatchetTreeReference? = null,
+        /** The target KeyPackage, decoded; see [wrapWelcome]. */
+        keyPackage: MlsKeyPackage? = null,
     ): WelcomeDelivery {
-        val welcomeBase64 = Base64.encode(welcomeBytes)
+        // `transports/nostr.md` "Selection, downgrade resistance, and fallback": decided from the
+        // signature-checked KeyPackage, before anything leaves. A malformed entry was refused when
+        // the KeyPackage was chosen; meeting one here still fails closed.
+        val presence = keyPackage?.let { NostrWelcomeWrapKeyV1.presenceIn(it) } ?: NostrWelcomeWrapKeyV1.Presence.Absent
+        require(presence !is NostrWelcomeWrapKeyV1.Presence.Invalid) {
+            "refusing to downgrade a Welcome: ${(presence as NostrWelcomeWrapKeyV1.Presence.Invalid).reason}"
+        }
 
         awaitCommitAck()
 
+        if (presence is NostrWelcomeWrapKeyV1.Presence.Present) {
+            // Receiver step 6 requires `mls_welcome` to hold only the target KeyPackage's single
+            // EncryptedGroupSecrets entry, so a batched Welcome is cut down to this invitee's.
+            val ref = keyPackage!!.reference()
+            val single =
+                requireNotNull(WelcomeInspection.extractFor(welcomeBytes, ref)) {
+                    "the Welcome holds no secrets for the KeyPackage it is sealed to"
+                }
+            return WelcomeDelivery(
+                giftWrapEvent =
+                    WelcomeGiftWrap.wrapPqForRecipient(
+                        mlsWelcome = single,
+                        wrapKey = presence.key,
+                        keyPackageRef = ref,
+                        recipientPubKey = recipientPubKey,
+                        ratchetTree = ratchetTree,
+                    ),
+                recipientPubKey = recipientPubKey,
+                welcomeKind = MarmotPqWelcomeV1.KIND,
+            )
+        }
+
+        val welcomeBase64 = Base64.encode(welcomeBytes)
         val giftWrap =
             WelcomeGiftWrap.wrapForRecipient(
                 welcomeBase64 = welcomeBase64,
@@ -144,6 +172,7 @@ class MarmotWelcomeSender(
                 recipientPubKey = recipientPubKey,
                 signer = signer,
                 nostrGroupId = nostrGroupId,
+                ratchetTree = ratchetTree,
             )
 
         return WelcomeDelivery(

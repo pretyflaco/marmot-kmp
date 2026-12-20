@@ -25,6 +25,7 @@ import com.vitorpamplona.marmot.MarmotInboundProcessor
 import com.vitorpamplona.marmot.WelcomeResult
 import com.vitorpamplona.marmot.appComponents.agentTextStream.AgentTextStreamRetirement
 import com.vitorpamplona.marmot.features.deviceGroup.MarmotDeviceGroupKinds
+import com.vitorpamplona.marmot.mip02Welcome.MarmotPqWelcomeV1
 import com.vitorpamplona.quartz.marmot.mip02Welcome.WelcomeEvent
 import com.vitorpamplona.quartz.marmot.mip03GroupMessages.GroupEvent
 import com.vitorpamplona.quartz.nip01Core.core.Event
@@ -96,6 +97,15 @@ sealed class MarmotIngestResult {
      */
     data class Ignored(
         val reason: String,
+    ) : MarmotIngestResult()
+
+    /**
+     * A Welcome held until the user confirms a member's new post-quantum key
+     * ([WelcomeResult.HeldForPqKeyConfirmation]); [MarmotManager.confirmPeerPqKey] tries it again.
+     */
+    data class HeldWelcome(
+        val nostrGroupId: HexKey,
+        val accounts: List<HexKey>,
     ) : MarmotIngestResult()
 
     /** Something blew up. Callers log. */
@@ -191,6 +201,14 @@ private suspend fun MarmotManager.ingestGiftWrapUncached(wrap: GiftWrapEvent): M
             return MarmotIngestResult.Ignored("gift wrap's rumor claims another author than its seal")
         }
         val rumor = seal.unsealed(unsealed)
+        // `transports/nostr.md` step 3: kind 442 is the post-quantum Welcome, its seal and rumor by an
+        // ephemeral key; kind 444 the legacy one, sealed by the inviter.
+        if (rumor.kind == MarmotPqWelcomeV1.KIND) {
+            // Steps 1 and 2: the wrap names only us, and the ephemeral seal carries no tag.
+            val onlyUs = wrap.tags.size == 1 && wrap.tags[0].size >= 2 && wrap.tags[0][0] == "p" && wrap.tags[0][1] == signer.pubKey
+            if (!onlyUs || seal.tags.isNotEmpty()) return MarmotIngestResult.Ignored("kind 442 gift wrap or seal carries unexpected tags")
+            return joinFromPqWelcome(rumor)
+        }
         if (!MarmotInboundProcessor.isWelcomeEvent(rumor) || rumor !is WelcomeEvent) {
             return MarmotIngestResult.Ignored("gift wrap does not carry a Welcome")
         }
@@ -217,8 +235,48 @@ private suspend fun MarmotManager.joinFromWelcome(welcome: WelcomeEvent): Marmot
     return joinFromOrdinaryWelcome(welcome)
 }
 
-private suspend fun MarmotManager.joinFromOrdinaryWelcome(welcome: WelcomeEvent): MarmotIngestResult =
-    when (val result = processWelcome(welcome, welcome.nostrGroupId())) {
+/**
+ * [ingestWelcome] for a kind 442 post-quantum Welcome rumor ([MarmotPqWelcomeV1]): the same
+ * terminal marking, keyed on the rumor id.
+ */
+suspend fun MarmotManager.ingestPqWelcome(rumor: Event): MarmotIngestResult {
+    if (isTerminallyIngested(rumor.id)) return MarmotIngestResult.Ignored("already ingested")
+    val result =
+        try {
+            joinFromPqWelcome(rumor)
+        } catch (e: Exception) {
+            currentCoroutineContext().ensureActive()
+            MarmotIngestResult.Failure("welcome failed: ${e.message}", e)
+        }
+    if (result.isTerminalForWelcome()) markTerminallyIngested(rumor.id)
+    return result
+}
+
+private suspend fun MarmotManager.joinFromPqWelcome(rumor: Event): MarmotIngestResult {
+    // As for kind 444: a Welcome for the KeyPackage a confirmed link reserved joins only as that link's.
+    deviceGroups?.let { dg ->
+        val opened = openPqWelcome(rumor)
+        val eventId = opened?.first
+        if (opened != null && eventId != null && dg.isReservedForLink(eventId)) {
+            return try {
+                MarmotIngestResult.JoinedGroup(dg.joinLinkWelcome(opened.second), needsKeyPackageRotation = true)
+            } catch (e: Exception) {
+                currentCoroutineContext().ensureActive()
+                MarmotIngestResult.Failure("not the link's Welcome: ${e.message}", e)
+            }
+        }
+    }
+    return afterJoin(processPqWelcome(rumor), rumor) { joinFromPqWelcome(rumor) }
+}
+
+private suspend fun MarmotManager.joinFromOrdinaryWelcome(welcome: WelcomeEvent): MarmotIngestResult = afterJoin(processWelcome(welcome, welcome.nostrGroupId()), welcome) { joinFromOrdinaryWelcome(welcome) }
+
+private suspend fun MarmotManager.afterJoin(
+    result: WelcomeResult,
+    rumor: Event,
+    retry: suspend () -> MarmotIngestResult,
+): MarmotIngestResult =
+    when (result) {
         is WelcomeResult.Joined -> {
             // Establish the baseline for this group's system rows without
             // writing any: a joiner announcing every existing member as
@@ -235,6 +293,12 @@ private suspend fun MarmotManager.joinFromOrdinaryWelcome(welcome: WelcomeEvent)
 
         is WelcomeResult.AlreadyJoined -> {
             MarmotIngestResult.AlreadyInGroup(result.nostrGroupId)
+        }
+
+        is WelcomeResult.HeldForPqKeyConfirmation -> {
+            peerPqKeyPins?.raise(result.alerts)
+            holdWelcome(result.nostrGroupId, rumor, retry)
+            MarmotIngestResult.HeldWelcome(result.nostrGroupId, result.accounts)
         }
 
         is WelcomeResult.Error -> {
@@ -290,7 +354,7 @@ private suspend fun MarmotManager.ingestGroupEventUnrefreshed(ge: GroupEvent): M
             // render time means the rows land in the same log as the messages
             // they sit between, in the order they happened.
             recordRetentionForCurrentEpoch(result.groupId)
-            syncGroupSystemRows(result.groupId)
+            syncGroupSystemRows(result.groupId, leavers = result.departedBySelfRemove)
             MarmotIngestResult.Commit(result)
         }
 

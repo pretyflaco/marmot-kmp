@@ -125,6 +125,22 @@ object AppComponentIds {
     const val DEVICE_TAG_V1 = 0x800f
 
     /**
+     * `marmot.member.account-identity-proof.v3` — leaf-only; the hybrid secp256k1 + ML-DSA-44
+     * account proof. Produced beside `0x8009` on every KeyPackage and leaf once the manager has a
+     * post-quantum identity, and validated (see `AccountIdentityProofV3`, `AccountIdentityProofs`).
+     */
+    const val ACCOUNT_IDENTITY_PROOF_V3 = 0x8011
+
+    /** `marmot.member.leaf-instance.v1` — leaf-only, never in a KeyPackage; see `LeafInstanceV1`. */
+    const val LEAF_INSTANCE_V1 = 0x8013
+
+    /**
+     * `marmot.transport.nostr.welcome-wrap-key.v1` — KeyPackage-level only: the X-Wing key kind 442
+     * post-quantum Welcomes are sealed to. See `NostrWelcomeWrapKeyV1`.
+     */
+    const val NOSTR_WELCOME_WRAP_KEY_V1 = 0x8014
+
+    /**
      * The `0x` + four-lowercase-hex-digit rendering used wherever a component
      * id appears as text: the kind-30443 `app_components` tag values, and the
      * `component` tag inside an authorization-proof signing event.

@@ -117,7 +117,10 @@ data class DeviceRosterV1(
         const val RENAME_ID_SIZE = 16
         const val TEXT_MAX_BYTES = 64
         const val KEY_PACKAGE_REF_MAX_BYTES = 64
-        const val KEY_MAX_BYTES = 255
+
+        // TagSignatureKeyV1 and ReservedKeyV1<1..8192> (`device-roster-v1.md`, "Migration"): room for a
+        // post-quantum leaf key (ML-DSA-44's 1,312 bytes); every <= 255-byte encoding is unchanged.
+        const val KEY_MAX_BYTES = 8_192
 
         /** Decode canonical roster bytes: sorted, unique, valid, nothing left over. */
         fun decode(bytes: ByteArray): DeviceRosterV1 {

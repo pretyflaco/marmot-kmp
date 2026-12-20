@@ -21,7 +21,9 @@
 package com.vitorpamplona.marmot.mip00KeyPackages
 
 import com.vitorpamplona.marmot.appComponents.AppComponentIds
-import com.vitorpamplona.marmot.appComponents.accountIdentityProof.AccountIdentityProofV2
+import com.vitorpamplona.marmot.appComponents.ComponentReceiverRules
+import com.vitorpamplona.marmot.appComponents.NostrWelcomeWrapKeyV1
+import com.vitorpamplona.marmot.appComponents.accountIdentityProof.AccountIdentityProofs
 import com.vitorpamplona.marmot.mip00KeyPackages.KeyPackageUtils.isCryptographicallyValid
 import com.vitorpamplona.marmot.mip00KeyPackages.KeyPackageUtils.isValid
 import com.vitorpamplona.marmot.mip01Groups.MlsCiphersuite
@@ -240,14 +242,83 @@ object KeyPackageUtils {
      *
      * There is no legacy kind 443 fallback: MDK never selects a legacy
      * publication, so an account with only those is not invited.
+     *
+     * A device publishing several ciphersuites is one logical device ([logicalDevices]): it
+     * counts once, by its `0x0001` candidate when [compatible] accepts one, else by its best
+     * other one. A group of a fixed suite says so in [compatible]
+     * (`MarmotManager.inviteCompatibility` does), or calls the overload with a ciphersuite.
      */
-    @OptIn(ExperimentalEncodingApi::class)
     fun selectAllForInvite(
         candidates: Collection<Event>,
         author: HexKey,
         nowSeconds: Long = TimeUtils.now(),
         compatible: (MlsKeyPackage) -> Boolean = { true },
     ): List<PublishedKeyPackage> {
+        val ranked = rankedCandidates(candidates, author, nowSeconds, compatible)
+        val chosen =
+            logicalDevices(ranked)
+                .values
+                .mapTo(HashSet()) { device -> device.firstOrNull { it.ciphersuite == MlsCiphersuite.DEFAULT.id } ?: device.first() }
+        return pickForInvite(ranked.filter { it in chosen }, nowSeconds)
+    }
+
+    /** Fresh first, one per leaf signature key, at most [MAX_PER_ACCOUNT]; the single best with none fresh. */
+    private fun pickForInvite(
+        ranked: List<RankedCandidate>,
+        nowSeconds: Long,
+    ): List<PublishedKeyPackage> {
+        val hasFresh = ranked.any { nowSeconds - it.event.createdAt <= FRESH_SECONDS }
+        val signatureKeys = HashSet<HexKey>()
+        return ranked
+            .asSequence()
+            .filter { !hasFresh || nowSeconds - it.event.createdAt <= FRESH_SECONDS }
+            .filter { signatureKeys.add(it.signatureKey) }
+            .take(if (hasFresh) MAX_PER_ACCOUNT else 1)
+            .map { it.event }
+            .toList()
+    }
+
+    /**
+     * [selectAllForInvite] for a group of [ciphersuite] (step 2 of "Selection and lifecycle"):
+     * only candidates of that suite count. A logical device holds at most one candidate per suite
+     * (its primary slot for `0x0001`, one derived secondary slot for any other), so filtering by
+     * the suite leaves at most one candidate per logical device.
+     */
+    fun selectAllForInvite(
+        candidates: Collection<Event>,
+        author: HexKey,
+        nowSeconds: Long,
+        ciphersuite: Int,
+        compatible: (MlsKeyPackage) -> Boolean,
+    ): List<PublishedKeyPackage> {
+        val ranked = rankedCandidates(candidates, author, nowSeconds) { it.cipherSuite == ciphersuite && compatible(it) }
+        return pickForInvite(ranked, nowSeconds)
+    }
+
+    /** One slot's current, valid, compatible candidate, decoded, with what ranking needs. */
+    class RankedCandidate internal constructor(
+        val event: KeyPackageEvent,
+        val keyPackage: MlsKeyPackage,
+        val lastResort: Boolean,
+        val ref: String,
+        val signatureKey: HexKey,
+    ) {
+        val slot: String get() = event.dTag()
+        val ciphersuite: Int get() = keyPackage.cipherSuite
+    }
+
+    /**
+     * Step 1 of "Selection and lifecycle": [author]'s slots, each with its newest publication as
+     * its candidate, dropping deleted, invalid and incompatible ones, ranked non-last-resort
+     * first, then newest, then lower KeyPackageRef.
+     */
+    @OptIn(ExperimentalEncodingApi::class)
+    fun rankedCandidates(
+        candidates: Collection<Event>,
+        author: HexKey,
+        nowSeconds: Long,
+        compatible: (MlsKeyPackage) -> Boolean,
+    ): List<RankedCandidate> {
         val deletions = candidates.filter { it.kind == DELETION_KIND && it.pubKey == author }
 
         fun namesSlot(
@@ -258,50 +329,140 @@ object KeyPackageUtils {
             return parts.size == 3 && parts[0].toIntOrNull() == KeyPackageEvent.KIND && parts[1].equals(author, ignoreCase = true) && parts[2] == slot
         }
 
+        // A deletion of primary slot `d_p` also covers each secondary slot derived from it.
+        fun coversSecondary(
+            reference: String,
+            slot: String,
+            ciphersuite: Int?,
+        ): Boolean {
+            if (ciphersuite == null || ciphersuite == MlsCiphersuite.DEFAULT.id) return false
+            val parts = reference.split(':', limit = 3)
+            if (parts.size != 3 || parts[0].toIntOrNull() != KeyPackageEvent.KIND || !parts[1].equals(author, ignoreCase = true)) return false
+            val primary = parts[2]
+            return primary.length == 64 && primary.all { it.isHexChar() } && KeyPackageSlots.deriveSuiteSlotHex(primary.lowercase(), ciphersuite) == slot
+        }
+
         fun deleted(event: KeyPackageEvent): Boolean {
             val slot = event.dTag()
+            val ciphersuite = event.mlsCiphersuite()?.let { MlsCiphersuite.fromCode(it)?.id }
             return deletions.any { deletion ->
                 deletion.tags.fastAny { it.size >= 2 && it[0] == "e" && it[1].equals(event.id, ignoreCase = true) } ||
-                    (deletion.createdAt >= event.createdAt && deletion.tags.fastAny { it.size >= 2 && it[0] == "a" && namesSlot(it[1], slot) })
+                    (
+                        deletion.createdAt >= event.createdAt &&
+                            deletion.tags.fastAny { it.size >= 2 && it[0] == "a" && (namesSlot(it[1], slot) || coversSecondary(it[1], slot, ciphersuite)) }
+                    )
             }
         }
 
-        class Ranked(
-            val event: KeyPackageEvent,
-            val lastResort: Boolean,
-            val ref: String,
-            val signatureKey: HexKey,
-        )
+        return candidates
+            .filterIsInstance<KeyPackageEvent>()
+            .filter { it.pubKey == author && it.createdAt <= nowSeconds + MAX_FUTURE_SKEW_SECONDS }
+            // One current publication per slot: the newest, ties to the lower id.
+            .groupBy { it.dTag() }
+            .mapNotNull { (_, slot) -> slot.sortedWith(compareByDescending<KeyPackageEvent> { it.createdAt }.thenBy { it.id }).first() }
+            .filter { !deleted(it) && isCryptographicallyValid(it, nowSeconds) }
+            .mapNotNull { event ->
+                val keyPackage =
+                    try {
+                        decodeKeyPackage(Base64.decode(event.content))
+                    } catch (_: Throwable) {
+                        return@mapNotNull null
+                    }
+                if (!compatible(keyPackage)) return@mapNotNull null
+                val lastResort = AppDataDictionary.fromExtensionsOrEmpty(keyPackage.extensions).contains(ComponentsList.LAST_RESORT_KEY_PACKAGE_ID)
+                RankedCandidate(event, keyPackage, lastResort, event.keyPackageRef().orEmpty().lowercase(), keyPackage.leafNode.signatureKey.toHexKey())
+            }.sortedWith(compareBy<RankedCandidate> { it.lastResort }.thenByDescending { it.event.createdAt }.thenBy { it.ref })
+    }
 
-        val ranked =
-            candidates
-                .filterIsInstance<KeyPackageEvent>()
-                .filter { it.pubKey == author && it.createdAt <= nowSeconds + MAX_FUTURE_SKEW_SECONDS }
-                // One current publication per slot: the newest, ties to the lower id.
-                .groupBy { it.dTag() }
-                .mapNotNull { (_, slot) -> slot.sortedWith(compareByDescending<KeyPackageEvent> { it.createdAt }.thenBy { it.id }).first() }
-                .filter { !deleted(it) && isCryptographicallyValid(it, nowSeconds) }
+    /**
+     * The roster slot of a device whose KeyPackage [keyPackage] sits in [KeyPackageEvent.dTag]
+     * (`features/device-group.md`, "Sign-ins"; MDK `resolve_canonical_roster_slot`): its own slot
+     * for a `0x0001` KeyPackage, else the one primary slot among [accountKeyPackages] (the account's
+     * own kind 30443s) holding a valid `0x0001` KeyPackage that lists the suite and derives this
+     * slot. Null when none does or more than one does: such a sign-in cannot be linked.
+     */
+    @OptIn(ExperimentalEncodingApi::class)
+    fun canonicalSlot(
+        keyPackage: KeyPackageEvent,
+        accountKeyPackages: Collection<KeyPackageEvent>,
+        nowSeconds: Long = TimeUtils.now(),
+    ): String? {
+        val published = keyPackage.dTag()
+        val suite =
+            try {
+                decodeKeyPackage(Base64.decode(keyPackage.content)).cipherSuite
+            } catch (e: Exception) {
+                return null
+            }
+        if (suite == MlsCiphersuite.DEFAULT.id) return published
+        val primaries =
+            accountKeyPackages
+                .asSequence()
+                .filter { it.pubKey == keyPackage.pubKey && isCryptographicallyValid(it, nowSeconds) }
                 .mapNotNull { event ->
-                    val keyPackage =
+                    val kp =
                         try {
                             decodeKeyPackage(Base64.decode(event.content))
-                        } catch (_: Throwable) {
-                            return@mapNotNull null
+                        } catch (e: Exception) {
+                            null
                         }
-                    if (!compatible(keyPackage)) return@mapNotNull null
-                    val lastResort = AppDataDictionary.fromExtensionsOrEmpty(keyPackage.extensions).contains(ComponentsList.LAST_RESORT_KEY_PACKAGE_ID)
-                    Ranked(event, lastResort, event.keyPackageRef().orEmpty().lowercase(), keyPackage.leafNode.signatureKey.toHexKey())
-                }.sortedWith(compareBy<Ranked> { it.lastResort }.thenByDescending { it.event.createdAt }.thenBy { it.ref })
+                    kp?.takeIf { it.cipherSuite == MlsCiphersuite.DEFAULT.id }?.let { event.dTag() to it.leafNode.capabilities.ciphersuites }
+                }.filter { (slot, advertised) -> KeyPackageSlots.pairs(slot, advertised, published, suite) }
+                .map { it.first }
+                .toSet()
+        return primaries.singleOrNull()
+    }
 
-        val hasFresh = ranked.any { nowSeconds - it.event.createdAt <= FRESH_SECONDS }
-        val signatureKeys = HashSet<HexKey>()
-        return ranked
-            .asSequence()
-            .filter { !hasFresh || nowSeconds - it.event.createdAt <= FRESH_SECONDS }
-            .filter { signatureKeys.add(it.signatureKey) }
-            .take(if (hasFresh) MAX_PER_ACCOUNT else 1)
-            .map { it.event }
-            .toList()
+    /**
+     * The logical device each of one account's [ranked] candidates belongs to, as its key (step 1
+     * of "Selection and lifecycle"): a candidate of `cs != 0x0001` in slot `d_s` belongs to the
+     * device of primary slot `d_p` when `d_s == derive_suite_slot(d_p, cs)` and `d_p`'s `0x0001`
+     * candidate lists `cs`; every other candidate is its own device, keyed by its slot.
+     */
+    fun logicalDevices(ranked: List<RankedCandidate>): Map<String, List<RankedCandidate>> {
+        val primaries = ranked.filter { it.ciphersuite == MlsCiphersuite.DEFAULT.id }
+        return ranked.groupBy { candidate ->
+            if (candidate.ciphersuite == MlsCiphersuite.DEFAULT.id) {
+                candidate.slot
+            } else {
+                primaries
+                    .firstOrNull { p -> KeyPackageSlots.pairs(p.slot, p.keyPackage.leafNode.capabilities.ciphersuites, candidate.slot, candidate.ciphersuite) }
+                    ?.slot ?: candidate.slot
+            }
+        }
+    }
+
+    /**
+     * Step 3 of "Selection and lifecycle", founding creation: the creator's most preferred suite in
+     * [preferred] (from [MlsCiphersuite.preferenceOrder]) for which every selected logical device
+     * of every invitee in [candidatesByAccount] has a qualifying candidate, else `0x0001`. An
+     * account's selected devices are those with a fresh candidate (at most 20, best first), or,
+     * with none fresh, its single best device, whose candidate then need not be fresh.
+     */
+    fun foundingCiphersuite(
+        candidatesByAccount: Map<HexKey, Collection<Event>>,
+        preferred: List<Int>,
+        nowSeconds: Long = TimeUtils.now(),
+        compatible: (MlsKeyPackage) -> Boolean = { true },
+    ): Int {
+        val order = preferred.filter { MlsCiphersuite.fromId(it)?.engine != null }.ifEmpty { listOf(MlsCiphersuite.DEFAULT.id) }
+        val needs =
+            candidatesByAccount.map { (author, events) ->
+                val ranked = rankedCandidates(events, author, nowSeconds) { order.contains(it.cipherSuite) && compatible(it) }
+                val devices = logicalDevices(ranked)
+                val fresh = devices.filterValues { list -> list.any { nowSeconds - it.event.createdAt <= FRESH_SECONDS } }
+                if (fresh.isNotEmpty()) {
+                    // A device counts by its best candidate, as ranking does.
+                    val chosen = fresh.entries.sortedBy { (_, list) -> ranked.indexOf(list.first()) }.take(MAX_PER_ACCOUNT)
+                    chosen.map { (_, list) -> list.filter { nowSeconds - it.event.createdAt <= FRESH_SECONDS }.map { it.ciphersuite }.toSet() }
+                } else {
+                    devices.entries
+                        .minByOrNull { (_, list) -> ranked.indexOf(list.first()) }
+                        ?.let { (_, list) -> listOf(list.map { it.ciphersuite }.toSet()) }
+                        .orEmpty()
+                }
+            }
+        return order.firstOrNull { suite -> needs.all { account -> account.all { suite in it } } } ?: MlsCiphersuite.DEFAULT.id
     }
 
     private fun newestValid(
@@ -321,7 +482,8 @@ object KeyPackageUtils {
      *    kind 30443 only — a legacy kind 443 has no `d` and may not claim
      *    the current profile
      *  - `mls_protocol_version` is exactly "1.0"
-     *  - `mls_ciphersuite` is exactly "0x0001"
+     *  - `mls_ciphersuite` is "0x0001" on a MIP-era package, and a suite the engine
+     *    runs on a current-profile one
      *  - `mls_extensions` contains both "0xf2ee" (NostrGroupData) and
      *    "0x000a" (LastResort)
      *  - `mls_proposals` contains "0x000a" (SelfRemove)
@@ -352,8 +514,13 @@ object KeyPackageUtils {
         // mls_protocol_version == "1.0"
         if (event.mlsProtocolVersion() != MlsProtocolVersionTag.CURRENT_VERSION) return false
 
-        // mls_ciphersuite == "0x0001"
-        if (event.mlsCiphersuite() != MlsCiphersuiteTag.DEFAULT_CIPHERSUITE) return false
+        // A MIP-era package is 0x0001 only; a current-profile one names any suite the engine runs
+        // (`foundation/key-packages.md`, secondary suite slots).
+        if (event.isCurrentProfile()) {
+            if (MlsCiphersuite.fromCode(event.mlsCiphersuite() ?: return false)?.engine == null) return false
+        } else if (event.mlsCiphersuite() != MlsCiphersuiteTag.DEFAULT_CIPHERSUITE) {
+            return false
+        }
 
         val extensions = event.mlsExtensions()?.map { it.lowercase() }?.toSet() ?: return false
         val proposals = event.mlsProposals()?.map { it.lowercase() }?.toSet() ?: return false
@@ -421,6 +588,9 @@ object KeyPackageUtils {
         val iTag = event.keyPackageRef()
         if (iTag != null && keyPackage.reference().toHexKey() != iTag.lowercase()) return false
 
+        // The `mls_ciphersuite` tag repeats the KeyPackage's own suite and must not disagree with it.
+        if (AppComponentIds.toHex(keyPackage.cipherSuite) != event.mlsCiphersuite()) return false
+
         // Credential identity MUST equal the event's pubkey (32-byte x-only).
         // MIP-00 requires BasicCredential with the raw 32-byte Nostr pubkey.
         val credential = keyPackage.leafNode.credential
@@ -432,6 +602,15 @@ object KeyPackageUtils {
         if (!keyPackage.verifySignature()) return false
 
         if (!hasValidLifetime(keyPackage, nowSeconds)) return false
+
+        // `nostr-welcome-wrap-key-v1.md` "Validation": a malformed or unsupported wrap key, or a leaf
+        // advertising 0x8014 with no entry, rejects the candidate (fail closed, no kind 444 downgrade).
+        if (NostrWelcomeWrapKeyV1.presenceIn(keyPackage) is NostrWelcomeWrapKeyV1.Presence.Invalid) return false
+
+        // `app-components/README.md` "Which rules apply" and `account-identity-proof-v2.md`
+        // "Validation" (marmot#563, marmot#564): a non-empty last_resort marker, or an account proof in
+        // the KeyPackage's own dictionary instead of its leaf, excludes the candidate.
+        if (ComponentReceiverRules.keyPackageSelectionProblem(keyPackage.extensions) != null) return false
 
         // Current profile: the embedded LeafNode must actually advertise and
         // carry the account identity proof. The app_components TAG is only an
@@ -467,8 +646,10 @@ object KeyPackageUtils {
     }
 
     /**
-     * Validate the LeafNode's `marmot.member.account-identity-proof.v2`
-     * component against that same leaf's credential and signature key.
+     * Validate the LeafNode's account identity proofs against that same leaf's credential and
+     * signature key, in local scope (`account-identity-proof-v3.md`): the leaf advertises `0x8009`,
+     * carries it, and every proof it carries verifies, so a KeyPackage with a malformed `0x8011` or
+     * one advertised without its entry is refused before this device invites it.
      */
     fun hasValidAccountIdentityProof(
         keyPackage: MlsKeyPackage,
@@ -479,13 +660,15 @@ object KeyPackageUtils {
         val supported = dictionary[ComponentsList.APP_COMPONENTS_ID]?.let { ComponentsList.decode(it) } ?: return false
         if (!supported.contains(AppComponentIds.ACCOUNT_IDENTITY_PROOF_V2)) return false
 
-        val ciphersuite = MlsCiphersuite.fromCode(MlsCiphersuiteTag.DEFAULT_CIPHERSUITE) ?: return false
-        return AccountIdentityProofV2.isValid(
-            componentData = dictionary[AppComponentIds.ACCOUNT_IDENTITY_PROOF_V2],
-            credentialIdentity = credentialIdentity,
-            mlsSignatureKey = keyPackage.leafNode.signatureKey,
-            ciphersuite = ciphersuite,
-        )
+        val ciphersuite = MlsCiphersuite.fromId(keyPackage.cipherSuite) ?: return false
+        val identity = (keyPackage.leafNode.credential as? Credential.Basic)?.identity ?: return false
+        if (!identity.contentEquals(credentialIdentity)) return false
+        return AccountIdentityProofs.leafProblem(
+            keyPackage.leafNode,
+            ciphersuite,
+            AccountIdentityProofs.ProofSet.V2_ONLY,
+            AccountIdentityProofs.Scope.LOCAL,
+        ) == null
     }
 
     private fun Char.isHexChar(): Boolean = this in '0'..'9' || this in 'a'..'f' || this in 'A'..'F'

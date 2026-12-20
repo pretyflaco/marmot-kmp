@@ -163,7 +163,10 @@ class DeviceRosterV1Test {
         val shared = DeviceRosterV1(key, listOf(DeviceEntryV1(slot(1), linkedAt = 0, tagSignatureKey = rep("0a", 32)), DeviceEntryV1(slot(2), linkedAt = 0, tagSignatureKey = rep("0a", 32))))
         assertFailsWith<IllegalArgumentException> { shared.encode() }
         assertFailsWith<IllegalArgumentException> { DeviceEntryV1(slot(1), linkedAt = 0, tagSignatureKey = "") }
-        assertFailsWith<IllegalArgumentException> { DeviceEntryV1(slot(1), linkedAt = 0, tagSignatureKey = rep("0c", 256)) }
+        assertFailsWith<IllegalArgumentException> { DeviceEntryV1(slot(1), linkedAt = 0, tagSignatureKey = rep("0c", 8_193)) }
+        // An ML-DSA-44 key (0x0020) fits, and round-trips.
+        val pq = DeviceRosterV1(key, listOf(DeviceEntryV1(slot(1), linkedAt = 0, tagSignatureKey = rep("0d", 1_312))))
+        assertEquals(pq, DeviceRosterV1.decode(pq.encode()))
         // A removed slot keeps its device's key, and may share it with a device: the signature covers the slot.
         val device = DeviceEntryV1(slot(1), linkedAt = 0, tagSignatureKey = rep("06", 32))
         DeviceRosterV1(key, listOf(device), listOf(RejectedSlotV1(slot(2), RejectionReasonV1.REMOVED, 0, rep("06", 32)))).encode()

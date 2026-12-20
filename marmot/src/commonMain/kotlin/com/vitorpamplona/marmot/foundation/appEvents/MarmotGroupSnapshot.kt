@@ -193,6 +193,12 @@ object MarmotSystemRowDiff {
      * A row whose actor is unknown is still a true row — the change happened —
      * so it is emitted unattributed rather than dropped.
      *
+     * [leavers] are the accounts the commit removed under their own `SelfRemove`
+     * proposal. An admin commits a member's departure, so the committer alone
+     * cannot tell a leave from a removal; a departing account in [leavers] (or
+     * the committer itself) left, and the row is attributed to it, as MDK
+     * attributes `MemberLeft` to the leaver.
+     *
      * Ordering is deliberate and fixed: departures before arrivals, membership
      * before admin rights, and the group-wide changes last. Two clients that
      * derive rows in different orders would show the same history differently.
@@ -201,16 +207,20 @@ object MarmotSystemRowDiff {
         before: MarmotGroupSnapshot,
         after: MarmotGroupSnapshot,
         actor: HexKey? = null,
+        leavers: Set<HexKey> = emptySet(),
     ): List<MarmotSystemEvent> {
         val rows = ArrayList<MarmotSystemEvent>()
 
         // A member who left under their own SelfRemove proposal is not the
-        // same event as one an admin removed, and the registry has both. We
-        // can only tell them apart when the actor is the departing account
-        // itself — anything else is a removal by someone.
+        // same event as one an admin removed, and the registry has both. The
+        // commit that realizes a leave is usually an admin's, so the committer
+        // says nothing about which it was: the swept SelfRemove proposals do.
         for (gone in (before.members - after.members).sorted()) {
-            val type = if (actor != null && actor == gone) MarmotSystemType.MEMBER_LEFT else MarmotSystemType.MEMBER_REMOVED
-            rows.add(MarmotSystemEvent(type, actor = actor, subject = gone))
+            if (gone in leavers || (actor != null && actor == gone)) {
+                rows.add(MarmotSystemEvent(MarmotSystemType.MEMBER_LEFT, actor = gone, subject = gone))
+            } else {
+                rows.add(MarmotSystemEvent(MarmotSystemType.MEMBER_REMOVED, actor = actor, subject = gone))
+            }
         }
         for (added in (after.members - before.members).sorted()) {
             rows.add(MarmotSystemEvent(MarmotSystemType.MEMBER_ADDED, actor = actor, subject = added))

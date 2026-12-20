@@ -22,14 +22,17 @@ package com.vitorpamplona.marmot.groups
 
 import com.vitorpamplona.marmot.appComponents.AccountDevicesV1
 import com.vitorpamplona.marmot.appComponents.AdminPolicyV1
+import com.vitorpamplona.marmot.appComponents.AppComponentIds
 import com.vitorpamplona.marmot.appComponents.CurrentProfileGroupFactory
 import com.vitorpamplona.marmot.appComponents.GroupLifecycleV1
 import com.vitorpamplona.marmot.appComponents.MarmotProtocolProfile
+import com.vitorpamplona.marmot.appComponents.accountIdentityProof.AccountIdentityProofs
 import com.vitorpamplona.marmot.appComponents.agentTextStream.AgentTextStreamQuicPolicyV1
 import com.vitorpamplona.marmot.groups.MlsGroupManager.Companion.EPOCH_RETENTION_WINDOW
 import com.vitorpamplona.marmot.groups.currentAdminIdentities
 import com.vitorpamplona.marmot.groups.currentNostrGroupId
 import com.vitorpamplona.marmot.groups.isLocalAdmin
+import com.vitorpamplona.marmot.mip01Groups.MlsCiphersuite
 import com.vitorpamplona.mls.codec.TlsReader
 import com.vitorpamplona.mls.codec.TlsWriter
 import com.vitorpamplona.mls.components.AppDataDictionary
@@ -47,6 +50,7 @@ import com.vitorpamplona.mls.group.RetainedEpochSecrets
 import com.vitorpamplona.mls.messages.CommitResult
 import com.vitorpamplona.mls.messages.ExternalJoinResult
 import com.vitorpamplona.mls.messages.KeyPackageBundle
+import com.vitorpamplona.mls.messages.Proposal
 import com.vitorpamplona.mls.schedule.KeySchedule
 import com.vitorpamplona.mls.tree.Credential
 import com.vitorpamplona.mls.tree.Extension
@@ -141,6 +145,14 @@ class MlsGroupManager(
     constructor(store: MlsGroupStateStore) : this(store, CurrentProfileGroupFactory.SUPPORTED_COMPONENTS)
 
     private val mutex = Mutex()
+
+    /**
+     * The ciphersuite ids this client runs, which a refreshed leaf lists in its
+     * `capabilities.ciphersuites` beside what it listed before. Set by
+     * [com.vitorpamplona.marmot.client.MarmotManager.supportedCiphersuites].
+     */
+    @Volatile
+    var supportedCiphersuites: List<Int> = listOf(MlsCiphersuite.DEFAULT.id)
 
     /**
      * Groups by nostr group id. Replaced, never mutated, and only under [mutex]:
@@ -458,9 +470,19 @@ class MlsGroupManager(
         welcomeBytes: ByteArray,
         bundle: KeyPackageBundle,
         hintNostrGroupId: HexKey? = null,
+        /**
+         * The ratchet tree delivered out of band, for a Welcome whose GroupInfo carries none
+         * (`features/ratchet-tree-reference.md`); null for an inline Welcome.
+         */
+        ratchetTree: ByteArray? = null,
+        /**
+         * A local check of the joined state before it is installed (the post-quantum key pins): it
+         * throws to refuse the join, which then leaves nothing behind.
+         */
+        admit: ((group: MlsGroup, nostrGroupId: HexKey) -> Unit)? = null,
     ): Pair<MlsGroup, HexKey> =
         mutex.withLock {
-            val group = MlsGroup.processWelcome(welcomeBytes, bundle, MarmotGroupPolicy)
+            val group = MlsGroup.processWelcome(welcomeBytes, bundle, MarmotGroupPolicy, ratchetTree)
 
             val derivedId =
                 group.currentNostrGroupId()
@@ -482,6 +504,7 @@ class MlsGroupManager(
             // device was removed from is no live member state, so a re-invite
             // still joins.
             if (groups[derivedId]?.isLocalMember() == true) throw MarmotAlreadyMemberException(derivedId)
+            admit?.invoke(group, derivedId)
 
             putGroup(derivedId, group)
 
@@ -620,6 +643,21 @@ class MlsGroupManager(
     ): StagedCommit = stage(nostrGroupId) { it.addMembers(keyPackagesBytes) }
 
     /**
+     * [stageAddMembers] whose Welcome's GroupInfo leaves out the `ratchet_tree` extension: the joiners
+     * get the tree by reference (`features/ratchet-tree-reference.md`). Every added KeyPackage must
+     * advertise `0xf2e1`; the caller checks.
+     */
+    suspend fun stageAddMembersTreeByReference(
+        nostrGroupId: HexKey,
+        keyPackagesBytes: List<ByteArray>,
+    ): StagedCommit =
+        stage(nostrGroupId) { clone ->
+            require(keyPackagesBytes.isNotEmpty()) { "addMembers needs at least one KeyPackage" }
+            keyPackagesBytes.forEach { clone.proposeAdd(it) }
+            clone.commit(includeRatchetTreeInWelcome = false)
+        }
+
+    /**
      * Stage the founding Add Commit, and — when [requireAccountDevices] — make
      * the group require `marmot.group.account-devices.v1` in that same commit
      * (`protocol-core/group-setup.md`: a supporting creator MUST require it
@@ -635,15 +673,26 @@ class MlsGroupManager(
         nostrGroupId: HexKey,
         keyPackagesBytes: List<ByteArray>,
         requireAccountDevices: Boolean,
+        /** Leave the tree out of the Welcome, for joiners that take it by reference. */
+        treeByReference: Boolean = false,
+        /**
+         * Make the founded group require `{0x8011}` in place of `{0x8009}` ("New group selection"):
+         * only when the creator's leaf and every invitee carry a valid `0x8011`.
+         */
+        requirePqIdentity: Boolean = false,
     ): StagedCommit =
         stage(nostrGroupId) { clone ->
             keyPackagesBytes.forEach { clone.proposeAdd(it) }
-            if (requireAccountDevices) {
+            if (requireAccountDevices || requirePqIdentity) {
                 val required = ComponentsList.supportedOrRequired(clone.appDataDictionary()).toMutableSet()
-                required.add(AccountDevicesV1.COMPONENT_ID)
+                if (requireAccountDevices) required.add(AccountDevicesV1.COMPONENT_ID)
+                if (requirePqIdentity) {
+                    required.add(AppComponentIds.ACCOUNT_IDENTITY_PROOF_V3)
+                    required.remove(AppComponentIds.ACCOUNT_IDENTITY_PROOF_V2)
+                }
                 clone.proposeAppDataUpdate(ComponentsList.APP_COMPONENTS_ID, ComponentsList.encode(required))
             }
-            clone.commit()
+            clone.commit(includeRatchetTreeInWelcome = !treeByReference)
         }
 
     /**
@@ -814,6 +863,11 @@ class MlsGroupManager(
                 "the agent text stream component 0x8006 is retired: it is never added to the required components"
             }
         }
+        // `app-components/README.md`, "Opaque GroupContext updates" (marmot#563): a `remove` of an
+        // entry the GroupContext does not hold makes the Commit invalid at every member.
+        require(data != null || group.appDataDictionary().contains(componentId)) {
+            "the group holds no ${AppComponentIds.toHex(componentId)} state to remove"
+        }
         return stage(nostrGroupId) { clone ->
             if (data == null) clone.proposeAppDataRemoval(componentId) else clone.proposeAppDataUpdate(componentId, data)
             clone.commit()
@@ -893,30 +947,135 @@ class MlsGroupManager(
     }
 
     /**
+     * The ciphersuites this client runs that its own leaf in [nostrGroupId] does
+     * not list in `capabilities.ciphersuites`; empty when it is not a member.
+     */
+    fun ownLeafMissingCiphersuites(nostrGroupId: HexKey): Set<Int> {
+        val group = groups[nostrGroupId] ?: return emptySet()
+        val mine = group.members().firstOrNull { it.first == group.leafIndex }?.second ?: return emptySet()
+        return supportedCiphersuites.filterNot { it in mine.capabilities.ciphersuites }.toSet()
+    }
+
+    /**
      * Stage a self-update Commit whose UpdatePath leaf advertises every
      * component this client supports (`app-components/README.md`, "Advertising
      * support"). Everything else on the leaf, the account identity proof
      * included, is kept: the proof is bound to the leaf's signature key, which
      * this commit does not rotate.
      */
-    suspend fun stageLeafRefresh(nostrGroupId: HexKey): StagedCommit =
+    suspend fun stageLeafRefresh(nostrGroupId: HexKey): StagedCommit = stageLeafRefresh(nostrGroupId, null)
+
+    /**
+     * [stageLeafRefresh] that also puts [accountProofV3] (an encoded `0x8011` proof over this leaf's
+     * signature key, [ownLeafSignatureKey]) on the leaf, adding or replacing its entry and advertising
+     * `0x8011` (`account-identity-proof-v3.md`, rule 2). Null keeps the leaf's `0x8011` as it is.
+     */
+    suspend fun stageLeafRefresh(
+        nostrGroupId: HexKey,
+        accountProofV3: ByteArray?,
+    ): StagedCommit =
         stage(nostrGroupId) { clone ->
-            val mine =
-                clone.members().firstOrNull { it.first == clone.leafIndex }?.second
-                    ?: throw IllegalStateException("Group $nostrGroupId has no local leaf")
-            val dictionary = AppDataDictionary.fromExtensionsOrEmpty(mine.extensions)
-            // Added to what the leaf already advertises, as MDK's refresh does: a refresh must never
-            // withdraw support the group may require, or the downgrade check refuses it every time.
-            val refreshed =
-                dictionary.with(
-                    ComponentsList.APP_COMPONENTS_ID,
-                    ComponentsList.encode((leafSupportedComponents(mine) + supportedComponents).toList()),
-                )
-            val extensions =
-                mine.extensions.filterNot { it.extensionType == AppDataDictionary.EXTENSION_TYPE } + refreshed.toExtension()
-            clone.advertiseInNextCommit(MarmotCapabilities.currentProfileLeaf(), extensions)
+            refreshOwnLeaf(clone, nostrGroupId, accountProofV3)
             clone.commit()
         }
+
+    /**
+     * Put this device's refreshed leaf into [clone]'s next Commit: every component this client
+     * supports, plus [accountProofV3] when given.
+     */
+    private fun refreshOwnLeaf(
+        clone: MlsGroup,
+        nostrGroupId: HexKey,
+        accountProofV3: ByteArray?,
+    ) {
+        val mine =
+            clone.members().firstOrNull { it.first == clone.leafIndex }?.second
+                ?: throw IllegalStateException("Group $nostrGroupId has no local leaf")
+        var dictionary = AppDataDictionary.fromExtensionsOrEmpty(mine.extensions)
+        if (accountProofV3 != null) dictionary = dictionary.with(AppComponentIds.ACCOUNT_IDENTITY_PROOF_V3, accountProofV3)
+        val carriesV3 = dictionary.contains(AppComponentIds.ACCOUNT_IDENTITY_PROOF_V3)
+        // Added to what the leaf already advertises, as MDK's refresh does: a refresh must never
+        // withdraw support the group may require, or the downgrade check refuses it every time.
+        // `0x8011` is advertised exactly when the leaf carries its entry.
+        val advertised = (leafSupportedComponents(mine) + supportedComponents).toList()
+        val refreshed =
+            dictionary.with(
+                ComponentsList.APP_COMPONENTS_ID,
+                ComponentsList.encode(CurrentProfileGroupFactory.withPqAdvertisement(advertised, carriesV3)),
+            )
+        val extensions =
+            mine.extensions.filterNot { it.extensionType == AppDataDictionary.EXTENSION_TYPE } + refreshed.toExtension()
+        // Ciphersuites too: never withdrawn, and every suite this client now runs added
+        // (`features/device-group.md`, "Slot announcements": a device-group leaf lists a suite
+        // before its device publishes a KeyPackage of it).
+        val ciphersuites = (listOf(MlsCiphersuite.DEFAULT.id, clone.cipherSuite.id) + mine.capabilities.ciphersuites + supportedCiphersuites).distinct()
+        clone.advertiseInNextCommit(MarmotCapabilities.currentProfileLeaf(ciphersuites), extensions)
+    }
+
+    /**
+     * The accounts whose leaf in [nostrGroupId] does not both advertise and carry a valid `0x8011`
+     * (MDK's `app_component_support_blockers` for it): while any remains the group cannot require
+     * `0x8011`. [exceptOwnLeaf] skips this device's leaf, which the activation Commit refreshes.
+     */
+    fun pqActivationBlockers(
+        nostrGroupId: HexKey,
+        exceptOwnLeaf: Boolean = false,
+    ): List<HexKey> {
+        val group = requireGroup(nostrGroupId)
+        val blockers = LinkedHashSet<HexKey>()
+        val suite = MlsCiphersuite.fromId(group.cipherSuite.id) ?: throw IllegalStateException("The group uses an unknown ciphersuite ${group.cipherSuite.id}")
+        for ((leafIndex, leaf) in group.members()) {
+            if (exceptOwnLeaf && leafIndex == group.leafIndex) continue
+            if (!AccountIdentityProofs.carriesValidV3(leaf, suite)) group.memberIdentityHex(leafIndex)?.let { blockers.add(it) }
+        }
+        return blockers.toList()
+    }
+
+    /**
+     * Stage the Commit that makes [nostrGroupId] require `0x8011` (`account-identity-proof-v3.md`,
+     * "Enabling in an existing group"): `0x8011` added to the required list, `0x8009` removed too when
+     * [dropV2], a stray GroupContext `0x8011` entry removed, and, with [ownProofV3], this device's leaf
+     * refreshed to carry it in the same Commit. Admin only; refused while [pqActivationBlockers] names
+     * an account. Nothing from the pending pool rides along.
+     */
+    suspend fun stageRequireAccountIdentityProofV3(
+        nostrGroupId: HexKey,
+        dropV2: Boolean,
+        ownProofV3: ByteArray?,
+    ): StagedCommit {
+        val live = requireGroup(nostrGroupId)
+        requireAdminForExtensionChange(live)
+        check(MarmotProtocolProfile.isCurrent(live.extensions)) { "Only a current-profile group can require 0x8011" }
+        val required0 = AccountIdentityProofs.requiredBy(live.extensions)
+        check(!required0.v3 || (dropV2 && required0.v2)) { "The group already requires 0x8011" }
+        val blockers = pqActivationBlockers(nostrGroupId, exceptOwnLeaf = ownProofV3 != null)
+        check(blockers.isEmpty()) { "Cannot require 0x8011: ${blockers.size} member(s) carry no valid post-quantum proof" }
+        return stage(nostrGroupId, sweepPool = false) { clone ->
+            if (ownProofV3 != null) refreshOwnLeaf(clone, nostrGroupId, ownProofV3)
+            val required = ComponentsList.supportedOrRequired(clone.appDataDictionary()).toMutableSet()
+            required.add(AppComponentIds.ACCOUNT_IDENTITY_PROOF_V3)
+            if (dropV2) required.remove(AppComponentIds.ACCOUNT_IDENTITY_PROOF_V2)
+            clone.proposeAppDataUpdate(ComponentsList.APP_COMPONENTS_ID, ComponentsList.encode(required))
+            if (clone.appDataDictionary().contains(AppComponentIds.ACCOUNT_IDENTITY_PROOF_V3)) clone.proposeAppDataRemoval(AppComponentIds.ACCOUNT_IDENTITY_PROOF_V3)
+            clone.commit()
+        }
+    }
+
+    /** This device's leaf signature key in [nostrGroupId], which a `0x8011` proof for the leaf covers. */
+    fun ownLeafSignatureKey(nostrGroupId: HexKey): ByteArray? {
+        val group = groups[nostrGroupId] ?: return null
+        return group
+            .members()
+            .firstOrNull { it.first == group.leafIndex }
+            ?.second
+            ?.signatureKey
+    }
+
+    /** This device's leaf in [nostrGroupId]. */
+    fun ownLeaf(nostrGroupId: HexKey): LeafNode? {
+        val group = groups[nostrGroupId] ?: return null
+        return group.members().firstOrNull { it.first == group.leafIndex }?.second
+    }
 
     private fun leafSupportedComponents(leaf: LeafNode): Set<Int> =
         AppDataDictionary
@@ -1457,12 +1616,14 @@ class MlsGroupManager(
         val retained = retainedEpochs[nostrGroupId]
         val withExporter = retained.orEmpty().filter { it.exporterSecret.isNotEmpty() }
         val retainedMedia = LinkedHashMap<Long, ByteArray>()
+        // A group never changes suite (a ReInit founds a new group), so its retained epochs share it.
+        val suite = group.cipherSuite
         // Oldest first, first one kept: after a same-epoch rewind the list holds
         // two records of one epoch number, and the older is the one this
         // device's own messages of that epoch used.
         for (epochSecrets in withExporter) {
             if (epochSecrets.epoch !in retainedMedia) {
-                retainedMedia[epochSecrets.epoch] = KeySchedule.mlsExporter(epochSecrets.exporterSecret, "marmot", MEDIA_LABEL, 32)
+                retainedMedia[epochSecrets.epoch] = KeySchedule.mlsExporter(epochSecrets.exporterSecret, "marmot", MEDIA_LABEL, 32, suite)
             }
         }
         val leafCount = group.view().leafCount
@@ -1475,7 +1636,7 @@ class MlsGroupManager(
             retainedGroupEventKeys =
                 withExporter
                     .sortedByDescending { it.epoch }
-                    .map { KeySchedule.mlsExporter(it.exporterSecret, "marmot", GROUP_EVENT_LABEL, 32) },
+                    .map { KeySchedule.mlsExporter(it.exporterSecret, "marmot", GROUP_EVENT_LABEL, 32, suite) },
             retainedMediaKeys = retainedMedia,
             identities = Array(leafCount) { group.memberIdentityHex(it) },
         )
@@ -1678,6 +1839,32 @@ class MlsGroupManager(
 }
 
 /**
+ * The accounts whose own `SelfRemove` waits in [state]'s proposal pool, read off the tree of that
+ * same state (the leaf index a pooled proposal names is a leaf of the epoch it was sent in).
+ *
+ * A Commit that sweeps the pool removes these members because they asked to leave, not because the
+ * committer removed them: `MarmotSystemRowDiff` needs the difference to write "left" rather than
+ * "removed", as MDK does (`GroupStateChange::MemberLeft`, attributed to the leaver). Capture it from
+ * the state BEFORE the Commit: the pool is empty after one merges.
+ */
+fun selfRemoveSenders(state: MlsGroupState): Set<HexKey> {
+    val leaves = state.pendingProposals.filter { it.proposal is Proposal.SelfRemove }.map { it.senderLeafIndex }
+    if (leaves.isEmpty()) return emptySet()
+    val tree =
+        try {
+            RatchetTree.decodeTls(TlsReader(state.treeBytes))
+        } catch (e: Exception) {
+            Log.w("MlsGroupManager", "could not read the tree for pooled SelfRemove senders", e)
+            return emptySet()
+        }
+    return leaves
+        .mapNotNull { leaf ->
+            if (leaf !in 0 until tree.leafCount) return@mapNotNull null
+            (tree.getLeaf(leaf)?.credential as? Credential.Basic)?.identity?.toHexKey()
+        }.toSet()
+}
+
+/**
  * A message [MlsGroupManager.decryptAndAttribute] opened, and the BasicCredential identity (hex) its
  * sender leaf held in the epoch it was sent in; null when that leaf has no Basic credential.
  */
@@ -1694,6 +1881,15 @@ class AttributedMessage(
 class MarmotAlreadyMemberException(
     val nostrGroupId: HexKey,
 ) : IllegalStateException("Already a member of group $nostrGroupId; the Welcome was not applied")
+
+/**
+ * A ReInit was committed in [nostrGroupId], so it takes no more messages or Commits (RFC 9420
+ * section 11.2). marmot-kmp does not follow a ReInit into the successor group yet: the chat is
+ * read-only on this device until its members start a new one.
+ */
+class MarmotGroupReInitializedException(
+    val nostrGroupId: HexKey,
+) : IllegalStateException("Group $nostrGroupId was reinitialized; it takes no more messages")
 
 /**
  * The exporter secret alone: a former epoch's messages open through mls-kmp's own receiver data, so

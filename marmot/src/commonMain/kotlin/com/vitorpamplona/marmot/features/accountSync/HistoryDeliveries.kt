@@ -27,10 +27,13 @@ import com.vitorpamplona.crypto.sha2.sha256
 import com.vitorpamplona.marmot.appComponents.EncryptedMediaReferenceV2
 import com.vitorpamplona.marmot.appComponents.EncryptedMediaV2
 import com.vitorpamplona.marmot.features.deviceGroup.MarmotDeviceGroupKinds
+import com.vitorpamplona.mls.DelicateMlsApi
 import com.vitorpamplona.mls.codec.TlsReader
 import com.vitorpamplona.mls.codec.TlsWriter
 import com.vitorpamplona.mls.crypto.Hpke
 import com.vitorpamplona.mls.crypto.HpkeCiphertext
+import com.vitorpamplona.mls.crypto.HpkeKeyPair
+import com.vitorpamplona.mls.crypto.MlsCipherSuite
 import com.vitorpamplona.mls.crypto.MlsCryptoProvider
 import com.vitorpamplona.quartz.nip01Core.core.Event
 import com.vitorpamplona.quartz.nip01Core.core.HexKey
@@ -62,6 +65,42 @@ object HistoryKeys {
     fun keyPair(seed: ByteArray): X25519KeyPair = Hpke.deriveKeyPair(MlsCryptoProvider.hkdfExtract(SALT, seed))
 
     fun publicKeyHex(seed: ByteArray): HexKey = keyPair(seed).publicKey.toHexKey()
+
+    /**
+     * The history key under [suite]'s KEM (`account-sync.md` "History keys": the device group's
+     * ciphersuite): `0x0001` is [keyPair], byte for byte, so rosters written before stay valid. Any
+     * other suite derives through its own HKDF and `DeriveKeyPair` (X-Wing for `0x0020`, a 1,216-byte
+     * public key) from the same seed under a label of its own, so the two keys share nothing. MDK
+     * draws a random key per suite and stores it; the private half never leaves the device, so the
+     * derivation is each client's own, and a deterministic one needs no new store.
+     *
+     * Opts in to [DelicateMlsApi]: The suite's raw Extract under a label of our own, then its labeled DeriveKeyPair.
+     */
+    @OptIn(DelicateMlsApi::class)
+    fun keyPair(
+        seed: ByteArray,
+        suite: MlsCipherSuite,
+    ): HpkeKeyPair {
+        if (suite.id == MlsCipherSuite.DEFAULT.id) return keyPair(seed).let { HpkeKeyPair(it.privateKey, it.publicKey) }
+        val salt = "marmot-kmp history key v1 ciphersuite 0x${suite.id.toString(16).padStart(4, '0')}".encodeToByteArray()
+        val prk = suite.hkdfExtract(salt, seed)
+        return try {
+            suite.deriveHpkeKeyPair(prk)
+        } finally {
+            prk.fill(0)
+        }
+    }
+
+    fun publicKeyHex(
+        seed: ByteArray,
+        suite: MlsCipherSuite,
+    ): HexKey = keyPair(seed, suite).publicKey.toHexKey()
+
+    /** Whether [historyKey] (hex, from a roster entry) is a public key of [suite]'s KEM; another one gets no history. */
+    fun fits(
+        historyKey: String?,
+        suite: MlsCipherSuite,
+    ): Boolean = historyKey != null && historyKey.length == suite.kemPublicKeyLength * 2 && historyKey.all { it in '0'..'9' || it in 'a'..'f' }
 }
 
 /** A place in chat order (`account-sync.md` "Items"): epoch, then `created_at`, then id as bytes. */
@@ -129,6 +168,15 @@ object HistoryBundles {
 
     /** A bundle whose plaintext is at most this long always fits a delivery inline. */
     const val INLINE_MAX_PLAINTEXT = 23_552
+
+    /**
+     * [INLINE_MAX_PLAINTEXT] under an `MLKEM768-X25519` history key, whose 1,204-byte `sealed` takes
+     * more of the 32 KiB content (MDK `INLINE_BUNDLE_MAX_PLAINTEXT_MLKEM768_X25519`).
+     */
+    const val INLINE_MAX_PLAINTEXT_MLKEM768_X25519 = 22_528
+
+    /** The inline bound of a delivery sealed under [suite]'s KEM. */
+    fun inlineMaxPlaintext(suite: MlsCipherSuite): Int = if (suite.id == MlsCipherSuite.DEFAULT.id) INLINE_MAX_PLAINTEXT else INLINE_MAX_PLAINTEXT_MLKEM768_X25519
 
     private val AAD = "marmot history bundle v1".encodeToByteArray()
     private val NONCE = ByteArray(12)
@@ -523,8 +571,10 @@ class HistoryDelivery(
             chat: HexKey,
             key: ByteArray,
             ciphertextHash: ByteArray,
+            /** The device group's ciphersuite, whose HPKE the history key is under. */
+            suite: MlsCipherSuite = MlsCipherSuite.DEFAULT,
         ): ByteArray {
-            val ct = MlsCryptoProvider.encryptWithLabel(historyKey, HistoryKeys.LABEL, context(from, to, chat), key + ciphertextHash)
+            val ct = suite.encryptWithLabel(historyKey, HistoryKeys.LABEL, context(from, to, chat), key + ciphertextHash)
             return TlsWriter().also { ct.encodeTls(it) }.toByteArray()
         }
 
@@ -535,12 +585,14 @@ class HistoryDelivery(
             to: HexKey,
             chat: HexKey,
             sealed: ByteArray,
+            /** The device group's ciphersuite, whose HPKE the history key is under. */
+            suite: MlsCipherSuite = MlsCipherSuite.DEFAULT,
         ): Pair<ByteArray, ByteArray>? =
             runCatching {
                 val reader = TlsReader(sealed)
                 val ct = HpkeCiphertext.decodeTls(reader)
                 if (reader.hasRemaining) return null
-                val plain = MlsCryptoProvider.decryptWithLabel(privateKey, HistoryKeys.LABEL, context(from, to, chat), ct.kemOutput, ct.ciphertext)
+                val plain = suite.decryptWithLabel(privateKey, HistoryKeys.LABEL, context(from, to, chat), ct.kemOutput, ct.ciphertext)
                 if (plain.size != 64) return null
                 plain.copyOfRange(0, 32) to plain.copyOfRange(32, 64)
             }.getOrNull()

@@ -20,6 +20,7 @@
  */
 package com.vitorpamplona.marmot.client
 
+import com.vitorpamplona.crypto.mldsa.MlDsaKeyPair
 import com.vitorpamplona.crypto.sha2.sha256
 import com.vitorpamplona.marmot.GroupEventResult
 import com.vitorpamplona.marmot.MarmotInboundProcessor
@@ -32,6 +33,8 @@ import com.vitorpamplona.marmot.WelcomeDelivery
 import com.vitorpamplona.marmot.WelcomeResult
 import com.vitorpamplona.marmot.appComponents.AccountDevicesV1
 import com.vitorpamplona.marmot.appComponents.AdminPolicyV1
+import com.vitorpamplona.marmot.appComponents.AppComponentIds
+import com.vitorpamplona.marmot.appComponents.ComponentReceiverRules
 import com.vitorpamplona.marmot.appComponents.CurrentProfileGroupFactory
 import com.vitorpamplona.marmot.appComponents.EncryptedMediaPolicyV2
 import com.vitorpamplona.marmot.appComponents.EncryptedMediaReferenceV2
@@ -44,11 +47,30 @@ import com.vitorpamplona.marmot.appComponents.GroupProfileV1
 import com.vitorpamplona.marmot.appComponents.MarmotGroupState
 import com.vitorpamplona.marmot.appComponents.MarmotProtocolProfile
 import com.vitorpamplona.marmot.appComponents.MessageRetentionV1
+import com.vitorpamplona.marmot.appComponents.NostrWelcomeWrapKeyV1
+import com.vitorpamplona.marmot.appComponents.accountIdentityProof.AccountIdentityProofV2
+import com.vitorpamplona.marmot.appComponents.accountIdentityProof.AccountIdentityProofV3
+import com.vitorpamplona.marmot.appComponents.accountIdentityProof.AccountIdentityProofs
+import com.vitorpamplona.marmot.appComponents.accountIdentityProof.AccountPqIdentity
+import com.vitorpamplona.marmot.appComponents.accountIdentityProof.AccountPqSeedUnavailableException
+import com.vitorpamplona.marmot.appComponents.accountIdentityProof.PeerPqKeyPins
+import com.vitorpamplona.marmot.appComponents.accountIdentityProof.PeerPqKeyUnconfirmedException
 import com.vitorpamplona.marmot.client.MarmotGroupImage
 import com.vitorpamplona.marmot.features.deviceGroup.MarmotDeviceGroupConfig
 import com.vitorpamplona.marmot.features.deviceGroup.MarmotDeviceGroupKinds
 import com.vitorpamplona.marmot.features.deviceGroup.MarmotDeviceGroupManager
+import com.vitorpamplona.marmot.features.ratchetTreeReference.RatchetTreeBlob
+import com.vitorpamplona.marmot.features.ratchetTreeReference.RatchetTreeBlobLedger
+import com.vitorpamplona.marmot.features.ratchetTreeReference.RatchetTreeBlobRecord
+import com.vitorpamplona.marmot.features.ratchetTreeReference.RatchetTreeBlobs
+import com.vitorpamplona.marmot.features.ratchetTreeReference.RatchetTreeLocator
+import com.vitorpamplona.marmot.features.ratchetTreeReference.RatchetTreeReference
+import com.vitorpamplona.marmot.features.ratchetTreeReference.RatchetTreeSendPolicy
+import com.vitorpamplona.marmot.features.ratchetTreeReference.WelcomeInspection
 import com.vitorpamplona.marmot.foundation.appEvents.MarmotAdminDeletion
+import com.vitorpamplona.marmot.foundation.appEvents.MarmotAgentItem
+import com.vitorpamplona.marmot.foundation.appEvents.MarmotAgentRequest
+import com.vitorpamplona.marmot.foundation.appEvents.MarmotAgentVersions
 import com.vitorpamplona.marmot.foundation.appEvents.MarmotAppEvent
 import com.vitorpamplona.marmot.foundation.appEvents.MarmotGroupSnapshot
 import com.vitorpamplona.marmot.foundation.appEvents.MarmotMessageEdit
@@ -56,19 +78,24 @@ import com.vitorpamplona.marmot.foundation.appEvents.MarmotReport
 import com.vitorpamplona.marmot.foundation.appEvents.MarmotReportDismissal
 import com.vitorpamplona.marmot.foundation.appEvents.MarmotSystemEvent
 import com.vitorpamplona.marmot.foundation.appEvents.MarmotSystemRowDiff
+import com.vitorpamplona.marmot.groups.MarmotCapabilities
 import com.vitorpamplona.marmot.groups.MarmotEpochMovedException
 import com.vitorpamplona.marmot.groups.MarmotGroupPolicy
+import com.vitorpamplona.marmot.groups.MarmotGroupReInitializedException
 import com.vitorpamplona.marmot.groups.MarmotMessageStore
 import com.vitorpamplona.marmot.groups.MlsGroupManager
 import com.vitorpamplona.marmot.groups.MlsGroupStateStore
 import com.vitorpamplona.marmot.groups.currentGroupState
 import com.vitorpamplona.marmot.groups.currentMarmotData
+import com.vitorpamplona.marmot.groups.selfRemoveSenders
 import com.vitorpamplona.marmot.mip00KeyPackages.KeyPackageBundleStore
 import com.vitorpamplona.marmot.mip00KeyPackages.KeyPackageRotationManager
+import com.vitorpamplona.marmot.mip00KeyPackages.KeyPackageSlots
 import com.vitorpamplona.marmot.mip00KeyPackages.KeyPackageUtils
 import com.vitorpamplona.marmot.mip00KeyPackages.buildCurrentProfileFrom
 import com.vitorpamplona.marmot.mip01Groups.MarmotGroupData
 import com.vitorpamplona.marmot.mip01Groups.MlsCiphersuite
+import com.vitorpamplona.marmot.mip02Welcome.MarmotPqWelcomeV1
 import com.vitorpamplona.marmot.mip03GroupMessages.GroupEventEncryption
 import com.vitorpamplona.marmot.protocolCore.GroupLifecycleState
 import com.vitorpamplona.marmot.protocolCore.LocalOutboundGate
@@ -76,6 +103,8 @@ import com.vitorpamplona.marmot.protocolCore.MarmotPublishGate
 import com.vitorpamplona.marmot.protocolCore.MarmotPublishObligation
 import com.vitorpamplona.marmot.protocolCore.MarmotPublishObligationStore
 import com.vitorpamplona.marmot.protocolCore.PublishOutcome
+import com.vitorpamplona.mls.codec.TlsWriter
+import com.vitorpamplona.mls.components.AppDataDictionary
 import com.vitorpamplona.mls.components.ComponentsList
 import com.vitorpamplona.mls.group.MlsGroup
 import com.vitorpamplona.mls.group.MlsGroupState
@@ -83,14 +112,17 @@ import com.vitorpamplona.mls.messages.CommitResult
 import com.vitorpamplona.mls.messages.KeyPackageBundle
 import com.vitorpamplona.mls.messages.MlsKeyPackage
 import com.vitorpamplona.mls.tree.Credential
+import com.vitorpamplona.mls.tree.LeafNode
 import com.vitorpamplona.quartz.marmot.mip00KeyPackages.KeyPackageEvent
 import com.vitorpamplona.quartz.marmot.mip00KeyPackages.PublishedKeyPackage
 import com.vitorpamplona.quartz.marmot.mip02Welcome.WelcomeEvent
 import com.vitorpamplona.quartz.marmot.mip03GroupMessages.GroupEvent
 import com.vitorpamplona.quartz.nip01Core.core.Event
 import com.vitorpamplona.quartz.nip01Core.core.HexKey
+import com.vitorpamplona.quartz.nip01Core.core.TagArray
 import com.vitorpamplona.quartz.nip01Core.core.hexToByteArray
 import com.vitorpamplona.quartz.nip01Core.core.toHexKey
+import com.vitorpamplona.quartz.nip01Core.crypto.KeyPair
 import com.vitorpamplona.quartz.nip01Core.relay.normalizer.NormalizedRelayUrl
 import com.vitorpamplona.quartz.nip01Core.relay.normalizer.RelayUrlNormalizer
 import com.vitorpamplona.quartz.nip01Core.signers.NostrSigner
@@ -109,13 +141,18 @@ import com.vitorpamplona.quartz.utils.TimeUtils
 import com.vitorpamplona.quartz.utils.concurrent.PlatformLock
 import com.vitorpamplona.quartz.utils.concurrent.withLock
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlin.concurrent.Volatile
 import kotlin.coroutines.cancellation.CancellationException
 import kotlin.io.encoding.Base64
 import kotlin.io.encoding.ExperimentalEncodingApi
@@ -214,10 +251,63 @@ class MarmotManager(
 
     val groupManager = MlsGroupManager(store, this.supportedComponents)
     val keyPackageRotationManager = KeyPackageRotationManager(keyPackageStore, this.supportedComponents)
+
+    /**
+     * The MLS ciphersuite ids this client runs, `0x0001` first and always present
+     * (`foundation/key-packages.md`, "Devices and publication slots"). Only `0x0001` by default;
+     * adding the post-quantum `0x0020` makes every KeyPackage and refreshed leaf list it,
+     * [replaceStaleKeyPackages] publish a `0x0020` KeyPackage into its derived secondary slot, and
+     * [foundingCiphersuite] found groups on it when every invitee runs it. Set it before the first
+     * KeyPackage is published; a suite the engine cannot run is refused.
+     */
+    var supportedCiphersuites: List<Int> = listOf(MlsCiphersuite.DEFAULT.id)
+        set(value) {
+            val suites = (listOf(MlsCiphersuite.DEFAULT.id) + value).distinct()
+            for (id in suites) {
+                require(MlsCiphersuite.fromId(id)?.engine != null) { "ciphersuite 0x${id.toString(16).padStart(4, '0')} is not one this client runs" }
+            }
+            field = suites
+            groupManager.supportedCiphersuites = suites
+            keyPackageRotationManager.supportedCiphersuites = suites
+        }
     val subscriptionManager = MarmotSubscriptionManager(signer.pubKey)
     val inboundProcessor = MarmotInboundProcessor(groupManager, keyPackageRotationManager)
     val outboundProcessor = MarmotOutboundProcessor(groupManager)
     val welcomeSender = MarmotWelcomeSender(signer)
+
+    /**
+     * Ratchet trees by reference (`features/ratchet-tree-reference.md`): where this client stores the
+     * encrypted tree of a Welcome it sends and fetches the one a Welcome names. Null (the default) keeps
+     * every Welcome inline, refuses a Welcome that names a tree, and keeps the `0xf2e1` marker off this
+     * client's KeyPackages; set it before the first KeyPackage is published.
+     */
+    var ratchetTreeBlobs: RatchetTreeBlobs? = null
+        set(value) {
+            field = value
+            inboundProcessor.ratchetTreeBlobs = value
+            keyPackageRotationManager.advertiseRatchetTreeReference = value != null
+        }
+
+    /**
+     * The tree blobs this device uploaded and keeps available ("Availability and lifetime"): each with
+     * its own ephemeral key, so [maintainRatchetTreeBlobs] can upload it again where it was lost and
+     * delete it after its 30 days. Null keeps no record: blobs are left to expire on their hosts.
+     */
+    var ratchetTreeBlobLedger: RatchetTreeBlobLedger? = null
+
+    /**
+     * One pass over [ratchetTreeBlobLedger] at [now]: delete every blob past its deadline from every
+     * endpoint, and store again, byte for byte, one an endpoint lost. Null without blobs or a ledger.
+     * An app runs it periodically; it never deletes a blob early because its invitees joined.
+     */
+    suspend fun maintainRatchetTreeBlobs(now: Long = TimeUtils.now()): RatchetTreeBlobLedger.Maintenance? {
+        val blobs = ratchetTreeBlobs ?: return null
+        return ratchetTreeBlobLedger?.maintain(blobs, now)
+    }
+
+    /** When an invite sends its tree by reference, given [ratchetTreeBlobs]. */
+    @Volatile
+    var ratchetTreeSendPolicy: RatchetTreeSendPolicy = RatchetTreeSendPolicy.WHEN_LARGE
 
     /** Device groups, when [deviceGroupConfig] turns them on. Call its `start()` once at launch. */
     val deviceGroups: MarmotDeviceGroupManager? = deviceGroupConfig?.let { MarmotDeviceGroupManager(this, it) }
@@ -248,6 +338,7 @@ class MarmotManager(
     suspend fun restoreAll() {
         Log.d("MarmotManager") { "restoreAll(): begin for ${signer.pubKey.take(8)}…" }
         try {
+            peerPqKeyPins?.restore()
             groupManager.restoreAll()
             val activeIds = groupManager.activeGroupIds()
             // Register restored groups with a seeded `since` BEFORE
@@ -284,6 +375,8 @@ class MarmotManager(
                 createdLocallyLock.withLock { createdLocally.addAll(created) }
             }
             retryPendingPublishObligations()
+            // Welcomes held for a post-quantum key confirmation before the restart, for the screen.
+            restoreHeldWelcomes()
             Log.d("MarmotManager") { "restoreAll(): done, ${activeIds.size} groups: $activeIds" }
         } catch (e: Exception) {
             currentCoroutineContext().ensureActive()
@@ -443,7 +536,7 @@ class MarmotManager(
             )
         }
         recordRetentionForCurrentEpoch(obligation.groupId)
-        syncGroupSystemRows(obligation.groupId, actor = signer.pubKey)
+        syncGroupSystemRows(obligation.groupId, actor = signer.pubKey, leavers = selfRemoveSenders(obligation.priorState))
         return state
     }
 
@@ -553,7 +646,11 @@ class MarmotManager(
         pendingObligationEchoed(groupEvent)?.let { obligation ->
             confirmObligation(obligation, groupEvent)
             subscriptionManager.updateGroupSince(obligation.groupId, groupEvent.createdAt)
-            return GroupEventResult.CommitProcessed(obligation.groupId, obligation.pendingState.groupContext.epoch)
+            return GroupEventResult.CommitProcessed(
+                obligation.groupId,
+                obligation.pendingState.groupContext.epoch,
+                selfRemoveSenders(obligation.priorState),
+            )
         }
 
         // Record the admin set of the epoch this event may close, BEFORE a
@@ -647,7 +744,32 @@ class MarmotManager(
         // The h-tag value (hintNostrGroupId) is validated against the MLS content inside
         // inboundProcessor, so senders that omit the h-tag are handled transparently.
         val result = inboundProcessor.processWelcome(welcomeEvent, hintNostrGroupId)
+        afterWelcome(result)
+        return result
+    }
 
+    /**
+     * Process a kind 442 post-quantum Welcome rumor (`MarmotPqWelcomeV1`) after NIP-59 unwrapping:
+     * the inbound processor finds the local KeyPackage whose `0x8014` wrap key opens it.
+     */
+    suspend fun processPqWelcome(rumor: Event): WelcomeResult {
+        val result = inboundProcessor.processPqWelcome(rumor, signer.pubKey)
+        afterWelcome(result)
+        return result
+    }
+
+    /**
+     * Opens a kind 442 [rumor] without joining: the event id this device published the target
+     * KeyPackage as (null when unknown) and the MLS Welcome inside. For a caller that routes a
+     * Welcome by its KeyPackage (a device link reserves one) before joining. Null when it does not
+     * open or is malformed.
+     */
+    suspend fun openPqWelcome(rumor: Event): Pair<HexKey?, ByteArray>? =
+        inboundProcessor.pqWelcomeTarget(rumor, signer.pubKey).getOrNull()?.let { (bundle, payload) ->
+            keyPackageRotationManager.eventIdForRef(bundle.keyPackage.reference()) to payload.mlsWelcome
+        }
+
+    private suspend fun afterWelcome(result: WelcomeResult) {
         if (result is WelcomeResult.Joined) {
             // Joined now: only what is sent from here on has to decrypt.
             desync.seed(result.nostrGroupId, TimeUtils.now())
@@ -663,8 +785,6 @@ class MarmotManager(
             deviceGroups?.onChatAdmitted(result.nostrGroupId, founded = false)
             Log.d("MarmotManager") { "Joined group ${result.nostrGroupId}" }
         }
-
-        return result
     }
 
     // --- Outbound Operations ---
@@ -1123,8 +1243,40 @@ class MarmotManager(
                 require(credential.identity.toHexKey() == invite.memberPubKey) {
                     "KeyPackage credential identity does not match memberPubKey"
                 }
+                // `nostr-welcome-wrap-key-v1.md` "Validation": a malformed wrap key, or one advertised
+                // and missing, rejects the candidate before the Commit, never a silent kind 444.
+                (NostrWelcomeWrapKeyV1.presenceIn(kp) as? NostrWelcomeWrapKeyV1.Presence.Invalid)?.let {
+                    throw IllegalArgumentException("KeyPackage rejected: ${it.reason}")
+                }
+                ComponentReceiverRules.keyPackageSelectionProblem(kp.extensions)?.let {
+                    throw IllegalArgumentException("KeyPackage rejected: $it")
+                }
+                // `account-identity-proof-v3.md`, local scope: every proof a KeyPackage this device
+                // invites carries must verify, a 0x8011 included; and a current-profile KeyPackage
+                // carries the v2 proof 0x8009 whatever the group requires (marmot#564).
+                val suite = AccountIdentityProofV2.ciphersuiteOf(kp) ?: throw IllegalArgumentException("KeyPackage rejected: unknown ciphersuite")
+                val dictionary = AppDataDictionary.fromExtensions(kp.leafNode.extensions)
+                val currentProfile = dictionary?.let { ComponentsList.supportedOrRequired(it) }.orEmpty().let { AppComponentIds.ACCOUNT_IDENTITY_PROOF_V2 in it || AppComponentIds.ACCOUNT_IDENTITY_PROOF_V3 in it }
+                if (currentProfile) {
+                    AccountIdentityProofs.keyPackageProblem(kp.leafNode, suite, AccountIdentityProofs.ProofSet.NONE, AccountIdentityProofs.Scope.LOCAL)?.let {
+                        throw IllegalArgumentException("KeyPackage rejected: $it")
+                    }
+                }
                 kp
             }
+
+        // Post-quantum key pins: a KeyPackage whose key differs from the pin, or that dropped
+        // 0x8011 while pinned, is refused until the user confirms the new key.
+        // One selection per account: first contact pins every key its devices show (marmot#562).
+        peerPqKeyPins?.let { pins ->
+            val byAccount =
+                decoded.groupBy({ kp -> (kp.leafNode.credential as Credential.Basic).identity.toHexKey() }) { kp ->
+                    val suite = AccountIdentityProofV2.ciphersuiteOf(kp) ?: throw IllegalArgumentException("KeyPackage rejected: unknown ciphersuite")
+                    verifiedPqHash(kp.leafNode, suite)
+                }
+            val conflicts = byAccount.flatMap { (account, hashes) -> pins.checkKeyPackages(account, hashes) }
+            if (conflicts.isNotEmpty()) throw PeerPqKeyUnconfirmedException(conflicts)
+        }
 
         // The BARE KeyPackages, not the bytes as published. Transport framing
         // is the Marmot layer's business; MLS takes the struct.
@@ -1141,6 +1293,13 @@ class MarmotManager(
         // authentication, so it never commits a same-account Add after founding.
         require(invites.none { it.memberPubKey == signer.pubKey }) {
             "addMemberInvites: this client does not add devices of its own account to an existing group"
+        }
+
+        // `features/ratchet-tree-reference.md`: one tree source per Commit. A reference only when every
+        // added KeyPackage can follow one; if no endpoint stores the blob, the Commit was abandoned
+        // before its publish obligation started and the invitees are added inline instead.
+        if (wantsTreeByReference(nostrGroupId, decoded, keyPackageBytes)) {
+            addMembersByTreeReference(nostrGroupId, invites, relays, keyPackageBytes)?.let { return it }
         }
 
         // Per RFC 9420 §12.4 (and MDK), the outbound kind:445 MUST be
@@ -1166,6 +1325,7 @@ class MarmotManager(
                         keyPackageEventId = invite.keyPackageEventId,
                         relays = relays,
                         nostrGroupId = nostrGroupId,
+                        keyPackage = KeyPackageUtils.decodeKeyPackage(invite.keyPackageBytes),
                     )
                 }
             } else {
@@ -1173,6 +1333,189 @@ class MarmotManager(
             }
 
         return Pair(publication.event, welcomeDeliveries)
+    }
+
+    /** The blob a tree-by-reference Commit uploaded, before any delivery names it. */
+    private class UploadedTree(
+        val locators: List<RatchetTreeLocator>,
+        val blobSha256: HexKey,
+        val blobSize: Long,
+    ) {
+        /** The reference a delivery released now carries: available for 30 days from release. */
+        fun releasedNow(): RatchetTreeReference = RatchetTreeReference(locators, blobSha256, blobSize, (TimeUtils.now() + RatchetTreeSendPolicy.AVAILABILITY_SECS).toULong())
+    }
+
+    private class RatchetTreeUploadFailedException : Exception("no blob endpoint stored the ratchet tree")
+
+    private class GroupMovedDuringUploadException : Exception("the group moved while its tree was uploaded")
+
+    /** Deletes [tree]'s blob from every endpoint now: no Commit will name it. */
+    private suspend fun abandonTree(tree: UploadedTree?) {
+        val uploaded = tree ?: return
+        val blobs = ratchetTreeBlobs ?: return
+        try {
+            ratchetTreeBlobLedger?.abandon(uploaded.blobSha256, blobs)
+        } catch (e: Exception) {
+            currentCoroutineContext().ensureActive()
+            // Kept in the ledger: its deadline deletes it.
+            Log.w("MarmotManager", "could not delete an abandoned tree blob", e)
+        }
+    }
+
+    /**
+     * Whether an Add of [keyPackages] into [nostrGroupId] sends its tree by reference: [ratchetTreeBlobs]
+     * is set, every KeyPackage lists `0xf2e1`, and [ratchetTreeSendPolicy] asks for it.
+     */
+    private fun wantsTreeByReference(
+        nostrGroupId: HexKey,
+        keyPackages: List<MlsKeyPackage>,
+        keyPackageBytes: List<ByteArray>,
+    ): Boolean {
+        if (ratchetTreeBlobs == null || keyPackages.isEmpty()) return false
+        if (!keyPackages.all { MarmotCapabilities.joinsFromTreeReference(it) }) return false
+        return when (ratchetTreeSendPolicy) {
+            RatchetTreeSendPolicy.INLINE -> {
+                false
+            }
+
+            RatchetTreeSendPolicy.WHEN_SUPPORTED -> {
+                true
+            }
+
+            RatchetTreeSendPolicy.WHEN_LARGE -> {
+                // The tree grows by roughly each added leaf; a Welcome travels base64 inside two NIP-44
+                // layers, each again base64: about 7/3 of the MLS bytes on the wire.
+                val group = groupManager.getGroup(nostrGroupId) ?: return false
+                val treeBytes = inlineTreeBytes(group)?.size ?: return false
+                (treeBytes.toLong() + keyPackageBytes.sumOf { it.size.toLong() }) * 7 / 3 > RatchetTreeSendPolicy.INLINE_THRESHOLD_BYTES
+            }
+        }
+    }
+
+    /** The `ratchet_tree` extension data [group]'s GroupInfo carries: what an inline Welcome would. */
+    private fun inlineTreeBytes(group: MlsGroup): ByteArray? =
+        group
+            .groupInfo()
+            .extensions
+            .firstOrNull { it.extensionType == WelcomeInspection.RATCHET_TREE_EXTENSION_TYPE }
+            ?.extensionData
+
+    /**
+     * Encrypt the tree of [staged]'s resulting epoch and store it (`features/ratchet-tree-reference.md`,
+     * "Blob" and "Upload"): the group's default media endpoints first, then the app's servers.
+     * Null when no endpoint stored it.
+     */
+    private suspend fun uploadTree(
+        nostrGroupId: HexKey,
+        staged: MlsGroupManager.StagedCommit,
+    ): UploadedTree? {
+        val blobs = ratchetTreeBlobs ?: return null
+        val resulting = MlsGroup.restore(staged.pendingState, MarmotGroupPolicy)
+        val tree = inlineTreeBytes(resulting) ?: return null
+        val treeKey = RatchetTreeBlob.treeKey(resulting)
+        val blob =
+            try {
+                RatchetTreeBlob.seal(tree, treeKey)
+            } finally {
+                treeKey.fill(0)
+            }
+        val hash = RatchetTreeBlob.hashOf(blob)
+        val preferred = encryptedMediaPolicy(nostrGroupId)?.defaultBlobEndpoints?.map { it.baseUrl }.orEmpty()
+        // A fresh key for this blob alone: it authorizes the upload, any re-upload and the deletion.
+        val authKey = KeyPair().privKey ?: return null
+        val roots =
+            blobs
+                .upload(blob, preferred, authKey)
+                .map { RatchetTreeLocator.normalizeRoot(it) }
+                .distinct()
+                .take(RatchetTreeReference.MAX_LOCATORS)
+        if (roots.isEmpty()) return null
+        ratchetTreeBlobLedger?.add(RatchetTreeBlobRecord.of(blob, hash, roots, authKey, TimeUtils.now()))
+        return UploadedTree(roots.map { RatchetTreeLocator.blossom(it, hash) }, hash, blob.size.toLong())
+    }
+
+    /**
+     * One delivery per invitee, each Welcome holding only that invitee's `EncryptedGroupSecrets` (a
+     * reference delivery MUST) and naming the uploaded tree in a `ratchet_tree` tag.
+     */
+    private suspend fun treeReferenceWelcomes(
+        welcomeBytes: ByteArray,
+        invites: List<MemberInvite>,
+        uploaded: UploadedTree,
+        relays: List<NormalizedRelayUrl>,
+        nostrGroupId: HexKey,
+    ): List<WelcomeDelivery> {
+        val byRef = WelcomeInspection.splitPerRecipient(welcomeBytes).associate { (ref, bytes) -> ref.toHexKey() to bytes }
+        val reference = uploaded.releasedNow()
+        ratchetTreeBlobLedger?.released(uploaded.blobSha256, reference.availableUntil.toLong())
+        return invites.mapNotNull { invite ->
+            val keyPackage = KeyPackageUtils.decodeKeyPackage(invite.keyPackageBytes)
+            val single = byRef[keyPackage.reference().toHexKey()] ?: return@mapNotNull null
+            welcomeSender.wrapWelcomeBytes(
+                welcomeBytes = single,
+                recipientPubKey = invite.memberPubKey,
+                keyPackageEventId = invite.keyPackageEventId,
+                relays = relays,
+                nostrGroupId = nostrGroupId,
+                ratchetTree = reference,
+                keyPackage = keyPackage,
+            )
+        }
+    }
+
+    /**
+     * [addMemberInvites] with the tree by reference, for a group past its founding. Null when no endpoint
+     * stored the blob: nothing was published, and the caller adds the invitees inline.
+     */
+    private suspend fun addMembersByTreeReference(
+        nostrGroupId: HexKey,
+        invites: List<MemberInvite>,
+        relays: List<NormalizedRelayUrl>,
+        keyPackageBytes: List<ByteArray>,
+    ): Pair<OutboundGroupEvent?, List<WelcomeDelivery>>? {
+        var uploaded: UploadedTree? = null
+        var published: CommitPublication? = null
+        for (attempt in 1..TREE_REFERENCE_ATTEMPTS) {
+            uploaded = null
+            try {
+                published =
+                    commitAndPublish(nostrGroupId, relays) {
+                        val staged = groupManager.stageAddMembersTreeByReference(nostrGroupId, keyPackageBytes)
+                        // The blob is stored before the Commit's publish obligation starts, so a Welcome
+                        // naming it never goes out unless it was stored.
+                        val tree = uploadTree(nostrGroupId, staged) ?: throw RatchetTreeUploadFailedException()
+                        uploaded = tree
+                        // The upload ran on the network while a peer's Commit could land: a Commit staged
+                        // on the epoch the group left would only compete with it. Nothing is durable yet,
+                        // so it is dropped, with its blob, and staged again on the group as it is now.
+                        if (!isCurrentState(nostrGroupId, staged.priorState)) throw GroupMovedDuringUploadException()
+                        staged
+                    }
+                break
+            } catch (e: RatchetTreeUploadFailedException) {
+                Log.w("MarmotManager") { "addMembers($nostrGroupId): ${e.message}; adding the invitees with an inline tree" }
+                return null
+            } catch (e: GroupMovedDuringUploadException) {
+                abandonTree(uploaded)
+                Log.d("MarmotManager") { "addMembers($nostrGroupId): the group moved during the tree upload (attempt $attempt)" }
+                if (attempt == TREE_REFERENCE_ATTEMPTS) return null
+            } catch (e: Exception) {
+                // No Commit names the blob: "an inviter that abandons a Commit deletes its blob". A
+                // cancelled one is left to the ledger, whose deadline deletes it.
+                if (e !is CancellationException) abandonTree(uploaded)
+                throw e
+            }
+        }
+        val tree = uploaded ?: return null
+        val publication = published ?: return null
+        val welcomeBytes = publication.commitResult.welcomeBytes
+        val deliveries =
+            if (publication.confirmed && welcomeBytes != null) {
+                treeReferenceWelcomes(welcomeBytes, invites, tree, relays, nostrGroupId)
+            } else {
+                emptyList()
+            }
+        return Pair(publication.event, deliveries)
     }
 
     /**
@@ -1222,12 +1565,23 @@ class MarmotManager(
     ): Pair<OutboundGroupEvent?, List<WelcomeDelivery>> {
         requireOutboundAllowed(nostrGroupId, "add the founding members")
         val requireAccountDevices = foundingRequiresAccountDevices(nostrGroupId, keyPackages)
+        val requirePq = foundingRequiresPqIdentity(nostrGroupId, keyPackages)
         Log.d("MarmotManager") {
             "commitFoundingAdd($nostrGroupId): ${invites.size} founding invitee(s), merging locally" +
-                if (requireAccountDevices) ", requiring account-devices" else ""
+                (if (requireAccountDevices) ", requiring account-devices" else "") +
+                if (requirePq) ", requiring 0x8011" else ""
         }
 
-        val staged = groupManager.stageFoundingAdd(nostrGroupId, keyPackageBytes, requireAccountDevices)
+        // A founding creation uploads its tree before its canonical write, and uses the inline source
+        // when no endpoint stores it (`features/ratchet-tree-reference.md`, "Upload").
+        var uploaded: UploadedTree? = null
+        var byReference: MlsGroupManager.StagedCommit? = null
+        if (wantsTreeByReference(nostrGroupId, keyPackages, keyPackageBytes)) {
+            val candidate = groupManager.stageFoundingAdd(nostrGroupId, keyPackageBytes, requireAccountDevices, treeByReference = true, requirePqIdentity = requirePq)
+            uploaded = uploadTree(nostrGroupId, candidate)
+            if (uploaded != null) byReference = candidate
+        }
+        val staged = byReference ?: groupManager.stageFoundingAdd(nostrGroupId, keyPackageBytes, requireAccountDevices, requirePqIdentity = requirePq)
 
         // Straight to canonical. No obligation is prepared, so there is no
         // record that could later be retried or resolved — which is the point:
@@ -1246,15 +1600,22 @@ class MarmotManager(
         // and unlike the published path they are sent unconditionally: the Add
         // is already canonical, so there is no "commit nobody accepted" case in
         // which a Welcome would invite someone into a group that exists nowhere.
+        val foundingTree = uploaded
+        val foundingWelcome = staged.result.welcomeBytes
         val welcomeDeliveries =
-            invites.mapNotNull { invite ->
-                welcomeSender.wrapWelcome(
-                    commitResult = staged.result,
-                    recipientPubKey = invite.memberPubKey,
-                    keyPackageEventId = invite.keyPackageEventId,
-                    relays = relays,
-                    nostrGroupId = nostrGroupId,
-                )
+            if (foundingTree != null && foundingWelcome != null) {
+                treeReferenceWelcomes(foundingWelcome, invites, foundingTree, relays, nostrGroupId)
+            } else {
+                invites.mapNotNull { invite ->
+                    welcomeSender.wrapWelcome(
+                        commitResult = staged.result,
+                        recipientPubKey = invite.memberPubKey,
+                        keyPackageEventId = invite.keyPackageEventId,
+                        relays = relays,
+                        nostrGroupId = nostrGroupId,
+                        keyPackage = KeyPackageUtils.decodeKeyPackage(invite.keyPackageBytes),
+                    )
+                }
             }
 
         lastFoundingWelcome = staged.result.welcomeBytes
@@ -1366,12 +1727,16 @@ class MarmotManager(
         return if (publication.confirmed) publication.event else null
     }
 
-    /** The kind 444 for a device group's Add, to this account itself (`device-group.md` "Approving"). */
+    /**
+     * The Welcome for a device group's Add, to this account itself (`device-group.md` "Approving"):
+     * kind 444, or kind 442 when the linked device's [keyPackage] carries a `0x8014` wrap key.
+     */
     internal suspend fun wrapDeviceGroupWelcome(
         nostrGroupId: HexKey,
         welcomeBytes: ByteArray,
         keyPackageEventId: HexKey,
-    ): WelcomeDelivery = welcomeSender.wrapWelcomeBytes(welcomeBytes, signer.pubKey, keyPackageEventId, groupRelays(nostrGroupId), nostrGroupId)
+        keyPackage: MlsKeyPackage? = null,
+    ): WelcomeDelivery = welcomeSender.wrapWelcomeBytes(welcomeBytes, signer.pubKey, keyPackageEventId, groupRelays(nostrGroupId), nostrGroupId, keyPackage = keyPackage)
 
     /** Drops a device group this device was removed from, or reset. */
     internal suspend fun discardDeviceGroup(nostrGroupId: HexKey) {
@@ -1399,6 +1764,29 @@ class MarmotManager(
             syncGroupSystemRows(result.nostrGroupId)
         }
         return result
+    }
+
+    /**
+     * `account-identity-proof-v3.md`, "New group selection": the founded group requires `{0x8011}`
+     * when the creator's leaf and every founding invitee carry a valid `0x8011`, unless
+     * [newGroupPqSelection] keeps new groups of a classical suite on `{0x8009}`. A post-quantum
+     * suite always takes `{0x8011}` then: push v1 is impossible there, as in MDK.
+     */
+    private fun foundingRequiresPqIdentity(
+        nostrGroupId: HexKey,
+        keyPackages: List<MlsKeyPackage>,
+    ): Boolean {
+        if (pqIdentity == null) return false
+        val group = groupManager.getGroup(nostrGroupId) ?: return false
+        if (!MarmotProtocolProfile.isCurrent(group.extensions)) return false
+        if (AccountIdentityProofs.requiredBy(group.extensions).v3) return false
+        val groupSuite = suiteOf(group)
+        if (!groupSuite.isPostQuantum && newGroupPqSelection != NewGroupPqSelection.REQUIRE_PQ_WHEN_ALL_CARRY) return false
+        if (group.members().any { !AccountIdentityProofs.carriesValidV3(it.second, groupSuite) }) return false
+        return keyPackages.all { kp ->
+            val suite = AccountIdentityProofV2.ciphersuiteOf(kp) ?: return@all false
+            AccountIdentityProofs.carriesValidV3(kp.leafNode, suite)
+        }
     }
 
     /**
@@ -1480,7 +1868,13 @@ class MarmotManager(
         profile: GroupProfileV1? = null,
         additionalAdmins: List<ByteArray> = emptyList(),
         retention: MessageRetentionV1? = null,
+        /**
+         * The group's ciphersuite, fixed for its lifetime: one of [supportedCiphersuites], and one every
+         * founding invitee has a KeyPackage of ([foundingCiphersuite] picks it).
+         */
+        ciphersuite: MlsCiphersuite = MlsCiphersuite.DEFAULT,
     ): HexKey {
+        require(ciphersuite.id in supportedCiphersuites) { "ciphersuite ${ciphersuite.code} is not turned on" }
         Log.d("MarmotManager") { "createCurrentProfileGroup($nostrGroupId): by ${signer.pubKey.take(8)}…" }
         val group =
             CurrentProfileGroupFactory.createGroup(
@@ -1491,8 +1885,10 @@ class MarmotManager(
                 additionalAdmins = additionalAdmins,
                 retention = retention,
                 encryptedMedia = null,
-                ciphersuite = MlsCiphersuite.DEFAULT,
+                ciphersuite = ciphersuite,
                 supportedComponents = supportedComponents,
+                supportedCiphersuites = supportedCiphersuites,
+                pqIdentity = pqKeyPairOrNull(),
                 leafComponents = { key -> deviceGroups?.ownTagComponents(key).orEmpty() },
             )
         groupManager.adoptGroup(nostrGroupId, group)
@@ -1508,6 +1904,31 @@ class MarmotManager(
         deviceGroups?.onChatAdmitted(nostrGroupId, founded = true)
         return nostrGroupId
     }
+
+    /** The signature before [createCurrentProfileGroup] took a ciphersuite, kept so code compiled against it still links. */
+    @Deprecated("Use the overload with ciphersuite. Removed in 3.0.0.", level = DeprecationLevel.HIDDEN)
+    suspend fun createCurrentProfileGroup(
+        nostrGroupId: HexKey,
+        relays: List<String>,
+        profile: GroupProfileV1?,
+        additionalAdmins: List<ByteArray>,
+        retention: MessageRetentionV1?,
+    ): HexKey = createCurrentProfileGroup(nostrGroupId, relays, profile, additionalAdmins, retention, MlsCiphersuite.DEFAULT)
+
+    /**
+     * The ciphersuite to found a group with the accounts of [candidatesByAccount] on
+     * (`foundation/key-packages.md`, "Selection and lifecycle", step 3): this client's most preferred
+     * suite of [supportedCiphersuites] that every account's chosen logical devices have a fresh
+     * candidate of, else `0x0001`. [compatible] is the same check an invite applies.
+     */
+    fun foundingCiphersuite(
+        candidatesByAccount: Map<HexKey, List<KeyPackageEvent>>,
+        nowSeconds: Long = TimeUtils.now(),
+        compatible: (MlsKeyPackage) -> Boolean = { true },
+    ): MlsCiphersuite =
+        KeyPackageUtils
+            .foundingCiphersuite(candidatesByAccount, MlsCiphersuite.preferenceOrder(supportedCiphersuites), nowSeconds, compatible)
+            .let { MlsCiphersuite.fromId(it) ?: MlsCiphersuite.DEFAULT }
 
     /** A locally prepared commit, published and resolved. */
     class CommitPublication(
@@ -1645,10 +2066,10 @@ class MarmotManager(
             )
             // Our own change is canonical state now, so it gets the same
             // derived rows a peer's commit would. The actor is known here in a
-            // way it is not for an inbound commit, which is what lets a
-            // self-removal read as "left" rather than "removed".
+            // way it is not for an inbound commit. A member whose own SelfRemove
+            // this commit swept left: we committed it, we did not remove them.
             recordRetentionForCurrentEpoch(nostrGroupId)
-            syncGroupSystemRows(nostrGroupId, actor = signer.pubKey)
+            syncGroupSystemRows(nostrGroupId, actor = signer.pubKey, leavers = selfRemoveSenders(staged.priorState))
         } else {
             Log.w("MarmotManager") {
                 "commitAndPublish($nostrGroupId): no relay acknowledged the commit — pending state " +
@@ -1683,6 +2104,15 @@ class MarmotManager(
                 Log.d("MarmotManager") {
                     "convergence settled group=${resolution.groupId.take(8)}… " +
                         "epoch=${resolution.canonicalEpoch} rewound=${resolution.rewound}"
+                }
+                // The chosen branch is canonical state now, and none of its Commits went through
+                // ingest's CommitProcessed: derive its system rows and scan its leaves' post-quantum
+                // keys here, or a key change on that branch raises no alert.
+                try {
+                    syncGroupSystemRows(resolution.groupId)
+                } catch (e: Exception) {
+                    currentCoroutineContext().ensureActive()
+                    Log.w("MarmotManager", "Could not derive the settled state of ${resolution.groupId}", e)
                 }
                 // The device group's own branch lost: what it sent on it is owed again.
                 if (resolution.rewound) deviceGroups?.onDeviceGroupRewound(resolution.groupId)
@@ -1770,6 +2200,7 @@ class MarmotManager(
         what: String,
         ignoringGate: LocalOutboundGate? = null,
     ) {
+        if (isReInitialized(nostrGroupId)) throw MarmotGroupReInitializedException(nostrGroupId)
         when (val state = lifecycle(nostrGroupId)) {
             GroupLifecycleState.DISBANDED -> {
                 throw IllegalStateException("Group $nostrGroupId is disbanded; cannot $what")
@@ -1959,6 +2390,7 @@ class MarmotManager(
             moderationVerdicts.remove(nostrGroupId)
         }
         staleLeafLock.withLock { staleLeafDeadlines.remove(nostrGroupId) }
+        peerPqKeyPins?.forgetGroup(nostrGroupId)
         try {
             messageStore?.delete(nostrGroupId)
         } catch (e: Exception) {
@@ -2061,6 +2493,77 @@ class MarmotManager(
             MarmotMessageEdit.selectOverlay(authorized)?.let { overlays[targetId] = it.replacement }
         }
         return overlays
+    }
+
+    /**
+     * The current version of every agent item in [messages] that has one.
+     *
+     * Returns `first event id → current version` (a kind 1009 carrying the whole item
+     * again), by [MarmotAgentVersions.current]: only the item's own author's ACCOUNT may
+     * version it, a higher `v` wins, and a version its author retracted no longer counts.
+     * An item whose first event is still current is absent. Unlike [editOverlays], the
+     * version's tags replace the item's too, and it is not shown as an edit.
+     */
+    fun agentItemVersions(messages: List<Event>): Map<HexKey, Event> {
+        val versions = HashMap<HexKey, MutableList<Event>>()
+        for (event in messages) {
+            if (event.kind != MarmotAppEvent.KIND_EDIT) continue
+            val target = MarmotAgentVersions.targetOf(event) ?: continue
+            versions.getOrPut(target) { mutableListOf() }.add(event)
+        }
+        if (versions.isEmpty()) return emptyMap()
+        val retracted = deletedIds(messages)
+        val result = HashMap<HexKey, Event>()
+        for (event in messages) {
+            if (event.kind != MarmotAgentItem.KIND) continue
+            val candidates = versions[event.id] ?: continue
+            MarmotAgentVersions.current(event, candidates, retracted)?.let { result[event.id] = it }
+        }
+        return result
+    }
+
+    /**
+     * The rumor with which this account, as an agent, sends one version of an item: its kind
+     * 1201 first event, or with [versionOf] (the first event's id) a kind 1009 version that
+     * carries the whole item again with a higher `v`. [tags] are the item's own tags, without
+     * the version's `e`. Null when receivers could not read it as an item.
+     */
+    suspend fun buildAgentItemRumor(
+        tags: TagArray,
+        content: String,
+        versionOf: HexKey? = null,
+    ): Event? {
+        val kind = if (versionOf == null) MarmotAgentItem.KIND else MarmotAppEvent.KIND_EDIT
+        val all = if (versionOf == null) tags else arrayOf(arrayOf("e", versionOf)) + tags
+        val rumor =
+            RumorAssembler.assembleRumor(
+                signer.pubKey,
+                eventTemplate<Event>(kind = kind, description = content) { all.forEach { add(it) } },
+            )
+        val readable =
+            if (versionOf == null) MarmotAgentItem.fromFirstEvent(rumor) else MarmotAgentVersions.versionItem(rumor)
+        return rumor.takeIf { readable != null }
+    }
+
+    /**
+     * The kind-1202 rumor with which this account answers or controls [agent]: "Allow once",
+     * "Stop". [detailsJson] is the request's `details` object (its `action` and fields) and
+     * [item] the first event of the item it acts on, when it names one. Null when the agent
+     * could not read it. It changes nothing by itself; the agent settles it.
+     */
+    suspend fun buildAgentRequestRumor(
+        agent: HexKey,
+        detailsJson: String,
+        item: HexKey?,
+        content: String,
+    ): Event? {
+        val tags = MarmotAgentRequest.tags(agent, detailsJson, item) ?: return null
+        return RumorAssembler.assembleRumor(
+            signer.pubKey,
+            eventTemplate<Event>(kind = MarmotAgentRequest.KIND, description = content) {
+                tags.forEach { add(it) }
+            },
+        )
     }
 
     /**
@@ -2339,7 +2842,16 @@ class MarmotManager(
         nostrGroupId: HexKey,
         /** The committer, when the caller knows it. An unattributed row is still true. */
         actor: HexKey? = null,
+        /** Accounts the commit removed under their own SelfRemove ([selfRemoveSenders]): they left. */
+        leavers: Set<HexKey> = emptySet(),
     ): List<MarmotSystemEvent> {
+        // Every state change ends here, so the post-quantum pins are scanned here too.
+        try {
+            scanPqPins(nostrGroupId, PeerPqKeyPins.AlertSource.COMMIT)
+        } catch (e: Exception) {
+            currentCoroutineContext().ensureActive()
+            Log.w("MarmotManager", "Could not scan post-quantum keys in $nostrGroupId", e)
+        }
         val store = messageStore ?: return emptyList()
         val current = groupSnapshot(nostrGroupId) ?: return emptyList()
         return try {
@@ -2349,7 +2861,7 @@ class MarmotManager(
                 store.recordGroupSnapshot(nostrGroupId, current.encode())
                 return emptyList()
             }
-            val rows = MarmotSystemRowDiff.diff(baseline, current, actor)
+            val rows = MarmotSystemRowDiff.diff(baseline, current, actor, leavers)
             val now = TimeUtils.now()
             for (row in rows) {
                 // The row is attributed to the committer when there is one.
@@ -2753,7 +3265,9 @@ class MarmotManager(
     fun inviteCompatibility(nostrGroupId: HexKey): (MlsKeyPackage) -> Boolean {
         val group = groupManager.getGroup(nostrGroupId) ?: return { true }
         val required = ComponentsList.supportedOrRequired(group.appDataDictionary()).toSet()
-        return { keyPackage -> AccountDevicesV1.advertised(keyPackage.leafNode.extensions).containsAll(required) }
+        // "Selection and lifecycle", step 2: only a candidate of the group's own ciphersuite.
+        val suite = group.cipherSuite.id
+        return { keyPackage -> keyPackage.cipherSuite == suite && AccountDevicesV1.advertised(keyPackage.leafNode.extensions).containsAll(required) }
     }
 
     /** Whether [nostrGroupId] requires `marmot.group.account-devices.v1`. */
@@ -3491,6 +4005,22 @@ class MarmotManager(
     ): KeyPackageEvent = mintKeyPackageEventForSlot(keyPackageRotationManager.getOrCreateSlotDTag(slotName), relays, currentProfile)
 
     /**
+     * A new KeyPackage of [ciphersuite] in its slot of this device (`foundation/key-packages.md`,
+     * "Devices and publication slots"): the primary slot for `0x0001`, else the secondary slot
+     * derived from it. The primary must already list [ciphersuite]: publish it first
+     * ([generateKeyPackageEvent], [replaceStaleKeyPackages]). A device linking with its strongest
+     * suite names this one in its link request.
+     */
+    suspend fun generateKeyPackageEvent(
+        relays: List<NormalizedRelayUrl>,
+        ciphersuite: MlsCiphersuite,
+    ): KeyPackageEvent {
+        require(ciphersuite.id in supportedCiphersuites) { "ciphersuite ${ciphersuite.code} is not turned on" }
+        val primary = keyPackageRotationManager.getOrCreateSlotDTag(KeyPackageUtils.PRIMARY_SLOT)
+        return mintKeyPackageEventForSlot(KeyPackageSlots.slotFor(primary, ciphersuite.id), relays, currentProfile = true)
+    }
+
+    /**
      * Mint, sign and index a KeyPackage for an already-resolved d-tag slot.
      *
      * Both the first publication and every rotation go through here, and that
@@ -3507,7 +4037,7 @@ class MarmotManager(
         val identity = signer.pubKey.hexToByteArray()
         val bundle =
             if (currentProfile) {
-                keyPackageRotationManager.generateCurrentProfileKeyPackage(signer, dTag)
+                keyPackageRotationManager.generateCurrentProfileKeyPackage(signer, dTag, keyPackageRotationManager.ciphersuiteOfSlot(dTag))
             } else {
                 keyPackageRotationManager.generateKeyPackage(identity, dTag)
             }
@@ -3564,7 +4094,8 @@ class MarmotManager(
         relays: List<NormalizedRelayUrl>,
         currentProfile: Boolean = true,
     ): List<KeyPackageEvent> {
-        val pendingSlots = keyPackageRotationManager.pendingRotationSlots()
+        // A consumed slot of a suite this device turned off is deleted ([droppedCiphersuiteSlotDeletion]), not refilled.
+        val pendingSlots = keyPackageRotationManager.pendingRotationSlots() - keyPackageRotationManager.slotsOfDroppedCiphersuites()
         if (pendingSlots.isEmpty()) return emptyList()
 
         // Same mint path as the first publication. MIP-00 makes us replace a
@@ -3607,15 +4138,518 @@ class MarmotManager(
      * KeyPackage goes into the same slot, so it supersedes the old publication;
      * the old bundle stays retained (it was never consumed) until `not_after`.
      */
-    suspend fun replaceStaleKeyPackages(relays: List<NormalizedRelayUrl>): List<KeyPackageEvent> =
-        keyPackageRotationManager
-            .slotsAdvertisingLessThan(supportedComponents)
-            .map { slot -> mintKeyPackageEventForSlot(slot, relays, currentProfile = true) }
+    suspend fun replaceStaleKeyPackages(relays: List<NormalizedRelayUrl>): List<KeyPackageEvent> {
+        // A KeyPackage without the account's current post-quantum key is stale too (first run of a
+        // release that carries 0x8011, or a lost seed). While the seed store cannot answer nothing
+        // can be minted, so nothing is replaced.
+        val pqKey =
+            try {
+                pqKeyPairOrNull()?.publicKey
+            } catch (e: AccountPqSeedUnavailableException) {
+                Log.w("MarmotManager", "KeyPackages not replaced: ${e.message}", e)
+                return emptyList()
+            }
+        // A primary minted before a suite was turned on is stale too: its capabilities are what
+        // pairs the new secondary slot with this device ("Devices and publication slots").
+        val stale =
+            keyPackageRotationManager.slotsAdvertisingLessThan(advertisedComponents) +
+                keyPackageRotationManager.slotsWithStalePqKey(pqKey) +
+                keyPackageRotationManager.slotsAdvertisingFewerCiphersuites() +
+                // And one minted while a suite this device has since turned off was on: it would still
+                // pair that suite's secondary slot with this device ("Stopping publication").
+                keyPackageRotationManager.slotsAdvertisingDroppedCiphersuites() -
+                // The slot of a suite turned off is deleted ([droppedCiphersuiteSlotDeletion]), never re-minted.
+                keyPackageRotationManager.slotsOfDroppedCiphersuites()
+        return stale.map { slot -> mintKeyPackageEventForSlot(slot, relays, currentProfile = true) } + generateSuiteKeyPackageEvents(relays)
+    }
+
+    /**
+     * The NIP-09 deletion of every KeyPackage slot of a ciphersuite this device no longer runs (one
+     * [supportedCiphersuites] dropped), signed; null when there is none. `foundation/key-packages.md`,
+     * "Stopping publication": a device that stops supporting `cs` while signed in deletes
+     * `derive_suite_slot(d_primary, cs)`, and [replaceStaleKeyPackages] omits `cs` from its next
+     * primary KeyPackage. Publish it, then call [confirmDroppedCiphersuiteSlotsDeleted]; until then
+     * the slots stay active and the next pass builds the deletion again.
+     */
+    suspend fun droppedCiphersuiteSlotDeletion(): DeletionRequestEvent? {
+        val slots = keyPackageRotationManager.slotsOfDroppedCiphersuites()
+        if (slots.isEmpty()) return null
+        return signer.sign(
+            eventTemplate<DeletionRequestEvent>(DeletionRequestEvent.KIND, "") {
+                slots.sorted().forEach { add(arrayOf("a", "${KeyPackageEvent.KIND}:${signer.pubKey}:$it")) }
+                add(arrayOf("k", KeyPackageEvent.KIND.toString()))
+            },
+        )
+    }
+
+    /**
+     * A relay took [deletion] ([droppedCiphersuiteSlotDeletion]): the slots it names are no longer
+     * published into. Their keys stay until each KeyPackage's `not_after`, since deletion does not
+     * revoke a copy an inviter already fetched.
+     */
+    suspend fun confirmDroppedCiphersuiteSlotsDeleted(deletion: DeletionRequestEvent) {
+        val prefix = "${KeyPackageEvent.KIND}:${signer.pubKey}:"
+        val slots = deletion.tags.mapNotNull { tag -> tag.takeIf { it.size >= 2 && it[0] == "a" && it[1].startsWith(prefix) }?.get(1)?.removePrefix(prefix) }
+        keyPackageRotationManager.retireSlots(slots.filter { it in keyPackageRotationManager.slotsOfDroppedCiphersuites() })
+    }
+
+    /**
+     * Mint the first KeyPackage of each supported ciphersuite other than `0x0001` into its derived
+     * secondary slot `derive_suite_slot(d_primary, cs)` (`foundation/key-packages.md`), once the
+     * primary slot holds one; [replaceStaleKeyPackages] calls it. In a device group, a suite this
+     * device's own leaf there does not list yet waits for a self-update that lists it
+     * (`features/device-group.md`, "Slot announcements"): this commits one, and publishes the
+     * suite's KeyPackage only after it went out.
+     */
+    suspend fun generateSuiteKeyPackageEvents(relays: List<NormalizedRelayUrl>): List<KeyPackageEvent> {
+        val toFill = keyPackageRotationManager.secondarySlotsToFill()
+        if (toFill.isEmpty()) return emptyList()
+        val deviceGroupId = deviceGroups?.trust()?.trustedNostrGroupId?.takeIf { groupManager.isMember(it) }
+        if (deviceGroupId != null && groupManager.ownLeafMissingCiphersuites(deviceGroupId).any { id -> toFill.keys.any { it.id == id } }) {
+            val published =
+                try {
+                    commitAndPublish(deviceGroupId, groupRelays(deviceGroupId)) { groupManager.stageLeafRefresh(deviceGroupId, if (ownLeafPqStale(deviceGroupId)) ownLeafProofV3IfStale(deviceGroupId) else null) }.confirmed
+                } catch (e: Exception) {
+                    currentCoroutineContext().ensureActive()
+                    Log.w("MarmotManager", "Could not list the new ciphersuites in the device group", e)
+                    false
+                }
+            if (!published) return emptyList()
+        }
+        val listed = deviceGroupId?.let { id -> groupManager.ownLeafMissingCiphersuites(id) }.orEmpty()
+        return toFill.filterKeys { it.id !in listed }.values.map { slot -> mintKeyPackageEventForSlot(slot, relays, currentProfile = true) }
+    }
+
+    // ── Post-quantum account identity (`account-identity-proof-v3.md`) ──
+
+    /**
+     * The account's post-quantum identity. Set, it is on: every KeyPackage, new group and refreshed
+     * leaf carries a `0x8011` proof beside `0x8009`, and a founding Add whose invitees all carry one
+     * makes the group require `0x8011` ([newGroupPqSelection]). The seed store fails closed: while it
+     * cannot answer, nothing is minted (see [AccountPqIdentity]). Set it before the first KeyPackage.
+     */
+    var pqIdentity: AccountPqIdentity? = null
+        set(value) {
+            field = value
+            keyPackageRotationManager.pqKeyPair = value?.let { id -> suspend { id.keyPair() } }
+        }
+
+    /**
+     * Pins of peers' post-quantum keys ([PeerPqKeyPins]): KeyPackages and Welcomes that conflict
+     * with a pin are refused or held, and Commits that change or drop a pinned key raise alerts.
+     * Null pins nothing. Call its `restore()` before setting it.
+     */
+    var peerPqKeyPins: PeerPqKeyPins? = null
+        set(value) {
+            field = value
+            inboundProcessor.welcomeAdmission = value?.let { pins -> { group, groupId -> admitWelcome(pins, group, groupId) } }
+        }
+
+    /** What a founding Add requires when every invitee carries a valid `0x8011`. */
+    enum class NewGroupPqSelection {
+        /** `{0x8011}`, the spec's SHOULD ("New group selection"): push v1 is then off in the group. */
+        REQUIRE_PQ_WHEN_ALL_CARRY,
+
+        /**
+         * `{0x8009}` for a classical suite, as MDK's app does until push v2 is everywhere; a
+         * post-quantum suite still takes `{0x8011}`.
+         */
+        KEEP_V2,
+        ;
+
+        companion object {
+            /**
+             * The selection every client starts with: [KEEP_V2], so a released White Noise (MDK before
+             * 0.24, which publishes no `0x8011` proof, mdk#4210) can still be added to a classical group
+             * founded alone or with Amethyst invitees only. Back to [REQUIRE_PQ_WHEN_ALL_CARRY] once
+             * White Noise ships MDK 0.24. An admin can still require `0x8011` in a group later.
+             */
+            val DEFAULT = KEEP_V2
+        }
+    }
+
+    @Volatile
+    var newGroupPqSelection: NewGroupPqSelection = NewGroupPqSelection.DEFAULT
+
+    /** The ids this client's leaves and KeyPackages advertise, `0x8011` included when [pqIdentity] is set. */
+    val advertisedComponents: List<Int>
+        get() = CurrentProfileGroupFactory.withPqAdvertisement(supportedComponents, pqIdentity != null)
+
+    /** [group]'s ciphersuite, the one its leaves' `0x8011` proofs are bound under. */
+    private fun suiteOf(group: MlsGroup): MlsCiphersuite = MlsCiphersuite.fromId(group.cipherSuite.id) ?: throw IllegalStateException("The group uses an unknown ciphersuite ${group.cipherSuite.id}")
+
+    /** The keypair, or null with no [pqIdentity]; throws [AccountPqSeedUnavailableException] while the store cannot answer. */
+    internal suspend fun pqKeyPairOrNull(): MlDsaKeyPair? = pqIdentity?.keyPair()
+
+    private fun admitWelcome(
+        pins: PeerPqKeyPins,
+        group: MlsGroup,
+        nostrGroupId: HexKey,
+    ) {
+        val suite = suiteOf(group)
+        val leaves =
+            group.members().mapNotNull { (index, leaf) ->
+                val account = group.memberIdentityHex(index) ?: return@mapNotNull null
+                PeerPqKeyPins.LeafObservation(index, account, verifiedPqHash(leaf, suite))
+            }
+        val conflicts = pins.welcomeConflicts(nostrGroupId, leaves)
+        if (conflicts.isNotEmpty()) throw PeerPqKeyUnconfirmedException(conflicts)
+    }
+
+    /**
+     * Suite + the whole leaf's hash → its verified key hash ("" for none), so a scan verifies each
+     * proof once. The verdict reads the leaf's credential, its other proofs and its advertisement as
+     * well as its `0x8011`, so the key covers all of it: a KeyPackage that copies another member's
+     * signature key and `0x8011` under its own identity caches nothing for that member's leaf.
+     */
+    private val verifiedPqCache = LinkedHashMap<String, String>()
+    private val verifiedPqCacheLock = PlatformLock()
+
+    private fun verifiedPqHash(
+        leaf: LeafNode,
+        suite: MlsCiphersuite,
+    ): HexKey? {
+        if (AppDataDictionary.fromExtensions(leaf.extensions)?.get(AppComponentIds.ACCOUNT_IDENTITY_PROOF_V3) == null) return null
+        val key = suite.code + ":" + sha256(TlsWriter().also { leaf.encodeTls(it) }.toByteArray()).toHexKey()
+        verifiedPqCacheLock.withLock { verifiedPqCache[key] }?.let { return it.ifEmpty { null } }
+        val hash = AccountIdentityProofs.verifiedPqPubKey(leaf, suite)?.let { AccountIdentityProofV3.pqPubKeyHash(it).toHexKey() }
+        verifiedPqCacheLock.withLock {
+            verifiedPqCache[key] = hash ?: ""
+            if (verifiedPqCache.size > VERIFIED_PQ_CACHE_SIZE) verifiedPqCache.remove(verifiedPqCache.keys.first())
+        }
+        return hash
+    }
+
+    /** One member leaf's post-quantum standing, for group info. */
+    class PqMemberStatus(
+        val leafIndex: Int,
+        val account: HexKey,
+        /** SHA-256 of the leaf's verified `pq_pubkey`, null when it carries no valid `0x8011`. */
+        val pqPubKeyHash: HexKey?,
+        /** This device's pin for the account; null for none (and always for the own account). */
+        val pin: PeerPqKeyPins.Pin?,
+        /** Open alerts about this account in this group. */
+        val alerts: List<PeerPqKeyPins.Alert>,
+    ) {
+        val matchesPin: Boolean get() = pin == null || pqPubKeyHash in pin
+    }
+
+    /** A group's post-quantum standing. */
+    class PqGroupStatus(
+        /** The proofs the group requires: `{0x8009}`, `{0x8009, 0x8011}` or `{0x8011}`. */
+        val required: AccountIdentityProofs.ProofSet,
+        val members: List<PqMemberStatus>,
+        /** Accounts holding the group back from requiring `0x8011` (this device's own leaf excepted: the activation refreshes it). */
+        val activationBlockers: List<HexKey>,
+        /** Whether this device's account may require `0x8011` here. */
+        val isAdmin: Boolean,
+    )
+
+    /** [nostrGroupId]'s post-quantum standing, null for a group this device is not in. */
+    fun pqGroupStatus(nostrGroupId: HexKey): PqGroupStatus? {
+        val group = groupManager.getGroup(nostrGroupId) ?: return null
+        val pins = peerPqKeyPins
+        val groupAlerts = pins?.alertsFor(nostrGroupId).orEmpty()
+        val suite = suiteOf(group)
+        val members =
+            group.members().mapNotNull { (index, leaf) ->
+                val account = group.memberIdentityHex(index) ?: return@mapNotNull null
+                PqMemberStatus(
+                    leafIndex = index,
+                    account = account,
+                    pqPubKeyHash = verifiedPqHash(leaf, suite),
+                    pin = if (account == signer.pubKey) null else pins?.pinFor(account),
+                    alerts = groupAlerts.filter { it.account == account },
+                )
+            }
+        val blockers =
+            if (MarmotProtocolProfile.isCurrent(group.extensions)) {
+                groupManager.pqActivationBlockers(nostrGroupId, exceptOwnLeaf = pqIdentity != null)
+            } else {
+                emptyList()
+            }
+        return PqGroupStatus(AccountIdentityProofs.requiredBy(group.extensions), members, blockers, isGroupAdmin(nostrGroupId))
+    }
+
+    /** Pins and alerts for [nostrGroupId]'s current leaves; called after every change of its state. */
+    private suspend fun scanPqPins(
+        nostrGroupId: HexKey,
+        source: PeerPqKeyPins.AlertSource,
+    ) {
+        val pins = peerPqKeyPins ?: return
+        val group = groupManager.getGroup(nostrGroupId) ?: return
+        val suite = suiteOf(group)
+        val leaves =
+            group.members().mapNotNull { (index, leaf) ->
+                val account = group.memberIdentityHex(index) ?: return@mapNotNull null
+                PeerPqKeyPins.LeafObservation(index, account, verifiedPqHash(leaf, suite))
+            }
+        val raised = pins.scanGroup(nostrGroupId, leaves, source)
+        raised.forEach { Log.w("MarmotManager") { "post-quantum key ${it.kind} for ${it.account.take(8)}… in ${nostrGroupId.take(8)}…" } }
+    }
+
+    /**
+     * Why [nostrGroupId] cannot require `0x8011` now, or null when it can: not an admin, not a
+     * current-profile group, already required, no post-quantum identity here, or members whose leaf
+     * carries no valid `0x8011` ([PqGroupStatus.activationBlockers]).
+     */
+    fun pqActivationBlocker(nostrGroupId: HexKey): String? {
+        val group = groupManager.getGroup(nostrGroupId) ?: return "not a member"
+        if (!isGroupAdmin(nostrGroupId)) return "only an admin can require post-quantum identities"
+        if (!MarmotProtocolProfile.isCurrent(group.extensions)) return "the group is not on the current profile"
+        if (AccountIdentityProofs.requiredBy(group.extensions).v3) return "the group already requires 0x8011"
+        if (pqIdentity == null) return "this device has no post-quantum identity"
+        val blockers = groupManager.pqActivationBlockers(nostrGroupId, exceptOwnLeaf = true)
+        if (blockers.isNotEmpty()) return "${blockers.size} member(s) carry no valid post-quantum proof"
+        return null
+    }
+
+    /**
+     * Make [nostrGroupId] require `0x8011` (`account-identity-proof-v3.md`, "Enabling in an existing
+     * group"), and drop `0x8009` from it too when [dropV2]. This device's leaf gets a fresh `0x8011`
+     * in the same Commit when it does not already carry one for the current key. Admin only, and
+     * refused with nothing published while [pqActivationBlocker] names a reason. Requiring `0x8011`
+     * stops push v1 in the group: [MarmotPushCoordinator.forbidsV1].
+     */
+    suspend fun requirePostQuantumIdentity(
+        nostrGroupId: HexKey,
+        dropV2: Boolean = false,
+        relays: List<NormalizedRelayUrl> = groupRelays(nostrGroupId),
+    ): OutboundGroupEvent {
+        val required = groupManager.getGroup(nostrGroupId)?.let { AccountIdentityProofs.requiredBy(it.extensions) }
+        if (!(required?.v3 == true && dropV2 && required.v2)) {
+            pqActivationBlocker(nostrGroupId)?.let { throw IllegalStateException("Cannot require post-quantum identities: $it") }
+        }
+        val ownProof = ownLeafProofV3IfStale(nostrGroupId)
+        return commitAndPublish(nostrGroupId, relays) {
+            groupManager.stageRequireAccountIdentityProofV3(nostrGroupId, dropV2, ownProof)
+        }.event
+    }
+
+    /** A fresh `0x8011` for this device's leaf in [nostrGroupId] when it lacks one for the current key; null otherwise. */
+    private suspend fun ownLeafProofV3IfStale(nostrGroupId: HexKey): ByteArray? {
+        val keyPair = pqKeyPairOrNull() ?: return null
+        val leaf = groupManager.ownLeaf(nostrGroupId) ?: return null
+        val suite = suiteOf(groupManager.getGroup(nostrGroupId) ?: return null)
+        val current = AccountIdentityProofs.verifiedPqPubKey(leaf, suite)
+        if (current != null && current.contentEquals(keyPair.publicKey)) return null
+        return AccountIdentityProofV3.create(signer, keyPair, suite, leaf.signatureKey).encode()
+    }
+
+    /**
+     * Whether this device's leaf in [nostrGroupId] should get a new `0x8011`: it carries none, or
+     * one for another key (the seed was lost or replaced). Uses only a key already loaded.
+     */
+    private fun ownLeafPqStale(nostrGroupId: HexKey): Boolean {
+        val identity = pqIdentity ?: return false
+        val key = identity.loadedPublicKey() ?: return false
+        val group = groupManager.getGroup(nostrGroupId) ?: return false
+        if (!MarmotProtocolProfile.isCurrent(group.extensions)) return false
+        val leaf = groupManager.ownLeaf(nostrGroupId) ?: return false
+        return AccountIdentityProofs.verifiedPqPubKey(leaf, suiteOf(group))?.contentEquals(key) != true
+    }
+
+    /** Whether this device's leaf carries a `0x8011` for another key than the current one. */
+    private fun ownLeafPqKeyChanged(nostrGroupId: HexKey): Boolean {
+        val key = pqIdentity?.loadedPublicKey() ?: return false
+        val leaf = groupManager.ownLeaf(nostrGroupId) ?: return false
+        val suite = suiteOf(groupManager.getGroup(nostrGroupId) ?: return false)
+        val carried = AccountIdentityProofs.verifiedPqPubKey(leaf, suite) ?: return false
+        return !carried.contentEquals(key)
+    }
+
+    // Held Welcomes: joined once the user confirms the new keys their trees show.
+    private val heldWelcomes = LinkedHashMap<HexKey, suspend () -> MarmotIngestResult>()
+
+    // The Welcome rumor (JSON) behind each held group, for [heldWelcomeStore].
+    private val heldWelcomeRumors = LinkedHashMap<HexKey, String>()
+    private val heldWelcomesLock = Mutex()
+    private var heldWelcomesRestored = false
+
+    private val heldWelcomeGroupsFlow = MutableStateFlow<Set<HexKey>>(emptySet())
+
+    /**
+     * Where held Welcomes outlive a restart. A relay `since` cursor moves past a wrap once it was
+     * seen, and the wrap is not terminally ingested while held, so without it a restart could lose
+     * the invite. The rumors are decrypted plaintext: the app encrypts the blob at rest.
+     */
+    @Volatile
+    var heldWelcomeStore: MarmotHeldWelcomeStore? = null
+
+    /** [heldWelcomeGroups] as a flow, for a screen. Filled from [heldWelcomeStore] by [restoreHeldWelcomes]. */
+    val heldWelcomeGroupIds: StateFlow<Set<HexKey>> = heldWelcomeGroupsFlow.asStateFlow()
+
+    internal suspend fun holdWelcome(
+        nostrGroupId: HexKey,
+        rumor: Event,
+        retry: suspend () -> MarmotIngestResult,
+    ) = heldWelcomesLock.withLock {
+        restoreHeldWelcomesUnlocked()
+        heldWelcomes[nostrGroupId] = retry
+        heldWelcomeRumors[nostrGroupId] = rumor.toJson()
+        heldWelcomeGroupsFlow.value = heldWelcomes.keys.toSet()
+        persistHeldWelcomesUnlocked()
+    }
+
+    /** Loads the Welcomes held before a restart. Idempotent; the other held-Welcome calls run it too. */
+    suspend fun restoreHeldWelcomes() = heldWelcomesLock.withLock { restoreHeldWelcomesUnlocked() }
+
+    private suspend fun restoreHeldWelcomesUnlocked() {
+        if (heldWelcomesRestored) return
+        val store = heldWelcomeStore ?: return
+        val bytes =
+            try {
+                store.load()
+            } catch (e: Exception) {
+                currentCoroutineContext().ensureActive()
+                // Retried at the next call; the Welcomes are still on the relays meanwhile.
+                Log.w("MarmotManager", "Could not read the held Welcomes", e)
+                return
+            }
+        heldWelcomesRestored = true
+        val stored = decodeHeldWelcomes(bytes)
+        for ((groupId, json) in stored) {
+            if (groupId in heldWelcomes) continue
+            heldWelcomes[groupId] = { reingestHeldWelcome(json) }
+            heldWelcomeRumors[groupId] = json
+        }
+        heldWelcomeGroupsFlow.value = heldWelcomes.keys.toSet()
+        // Held while the store could not be read: written now, beside the ones read back.
+        if (!stored.keys.containsAll(heldWelcomeRumors.keys)) persistHeldWelcomesUnlocked()
+    }
+
+    private suspend fun persistHeldWelcomesUnlocked() {
+        val store = heldWelcomeStore ?: return
+        // Until the store was read, a save would replace the Welcomes held before the restart with
+        // only this run's: they stay in memory, and the write after the first good read has them all.
+        if (!heldWelcomesRestored) return
+        try {
+            store.save(encodeHeldWelcomes(heldWelcomeRumors))
+        } catch (e: Exception) {
+            currentCoroutineContext().ensureActive()
+            // Kept in memory; the next change writes again.
+            Log.w("MarmotManager", "Could not save the held Welcomes", e)
+        }
+    }
+
+    /** A Welcome rumor [restoreHeldWelcomes] read back, through the ingest path it first took. */
+    private suspend fun reingestHeldWelcome(json: String): MarmotIngestResult {
+        val rumor =
+            try {
+                Event.fromJson(json)
+            } catch (e: Exception) {
+                currentCoroutineContext().ensureActive()
+                return MarmotIngestResult.Failure("a held Welcome does not parse: ${e.message}", e)
+            }
+        return when {
+            rumor.kind == MarmotPqWelcomeV1.KIND -> ingestPqWelcome(rumor)
+            rumor is WelcomeEvent -> ingestWelcome(rumor)
+            else -> MarmotIngestResult.Failure("a held Welcome is kind ${rumor.kind}")
+        }
+    }
+
+    /** Groups whose Welcome waits for the user to confirm a member's new post-quantum key. */
+    suspend fun heldWelcomeGroups(): Set<HexKey> =
+        heldWelcomesLock.withLock {
+            restoreHeldWelcomesUnlocked()
+            heldWelcomes.keys.toSet()
+        }
+
+    /** Try every held Welcome again; returns what each did. Those still conflicting stay held. */
+    suspend fun retryHeldWelcomes(): Map<HexKey, MarmotIngestResult> {
+        val pending =
+            heldWelcomesLock.withLock {
+                restoreHeldWelcomesUnlocked()
+                heldWelcomes.toMap().also {
+                    heldWelcomes.clear()
+                    heldWelcomeGroupsFlow.value = emptySet()
+                }
+            }
+        val results = LinkedHashMap<HexKey, MarmotIngestResult>()
+        val failed = HashMap<HexKey, suspend () -> MarmotIngestResult>()
+        try {
+            for ((groupId, retry) in pending) {
+                results[groupId] =
+                    try {
+                        retry()
+                    } catch (e: Exception) {
+                        currentCoroutineContext().ensureActive()
+                        // Still held: the next retry tries it again.
+                        failed[groupId] = retry
+                        MarmotIngestResult.Failure("the held Welcome could not be retried: ${e.message}", e)
+                    }
+            }
+        } finally {
+            // One still held was put back by its own ingest; one that threw, or was not reached
+            // before a cancellation, goes back as it was. The store then names only those.
+            withContext(NonCancellable) {
+                heldWelcomesLock.withLock {
+                    for ((groupId, retry) in pending) {
+                        if ((groupId in failed || groupId !in results) && groupId !in heldWelcomes) heldWelcomes[groupId] = retry
+                    }
+                    heldWelcomeGroupsFlow.value = heldWelcomes.keys.toSet()
+                    heldWelcomeRumors.keys.retainAll(heldWelcomes.keys)
+                    persistHeldWelcomesUnlocked()
+                }
+            }
+        }
+        return results
+    }
+
+    /**
+     * The user confirmed [observedHash] as one of [account]'s post-quantum keys (null clears its
+     * pins): it joins the account's pinned set, its alerts go, and every held Welcome is tried again.
+     */
+    suspend fun confirmPeerPqKey(
+        account: HexKey,
+        observedHash: HexKey?,
+    ): Map<HexKey, MarmotIngestResult> {
+        val pins = checkNotNull(peerPqKeyPins) { "post-quantum key pinning is off" }
+        pins.confirm(account, observedHash)
+        return retryHeldWelcomes()
+    }
 
     // ── Stale own leaves (`app-components/README.md`, "Advertising support") ──
 
     /** Group → when this client replaces its stale leaf there, Unix seconds. */
     private val staleLeafDeadlines = mutableMapOf<HexKey, Long>()
+
+    /** Group → when this client replaces its leaf there that carries an earlier `0x8011` key. */
+    private val pqKeyChangeDeadlines = mutableMapOf<HexKey, Long>()
+
+    /**
+     * The window of the random delay before a leaf whose `0x8011` carries another key than the
+     * current one is refreshed (the account's key was taken from the linking device, or the seed was
+     * lost): MDK's self-update contention jitter, up to 15 minutes. Memory only, like the deadline it
+     * draws. A front end that runs one process per command (`amy`) sets 0, since its next run draws a
+     * fresh delay anyway.
+     */
+    @Volatile
+    var pqKeyChangeRefreshWindowSecs: Long = PQ_KEY_CHANGE_REFRESH_WINDOW_SECS
+
+    private val accountPqKeyAdoptedAtFlow = MutableStateFlow(0L)
+
+    /**
+     * When this device last took the account's post-quantum key from the device that linked it (kind
+     * 478), Unix seconds; 0 for never in this run. The KeyPackages and leaves under the old key are
+     * stale from then on ([replaceStaleKeyPackages], [refreshStaleLeaves]); an app collects this to
+     * run both now rather than at its next timer. They are state-driven, so a restart finishes them.
+     */
+    val accountPqKeyAdoptedAt: StateFlow<Long> = accountPqKeyAdoptedAtFlow.asStateFlow()
+
+    /** The device group took a kind 478 seed: everything under the old key is stale now. */
+    internal fun onAccountPqKeyAdopted(now: Long) {
+        accountPqKeyAdoptedAtFlow.value = now
+    }
+
+    /**
+     * Whether a ReInit was committed in [nostrGroupId] (RFC 9420 section 11.2): the group is frozen,
+     * nothing more is sent or committed in it, and marmot-kmp does not follow a ReInit into its
+     * successor yet, so the chat is read-only. [MarmotGroupReInitializedException] is what a send
+     * there throws.
+     */
+    fun isReInitialized(nostrGroupId: HexKey): Boolean = groupManager.getGroup(nostrGroupId)?.reInitPending != null
+
     private val staleLeafLock = Mutex()
 
     /**
@@ -3640,22 +4674,42 @@ class MarmotManager(
         // out: nothing else runs on a long-lived client between two rotations.
         keyPackageRotationManager.pruneExpired()
         val due = mutableListOf<HexKey>()
+        // Loads the post-quantum key, so a leaf without it counts as stale; unavailable, it does not.
+        try {
+            pqKeyPairOrNull()
+        } catch (e: AccountPqSeedUnavailableException) {
+            Log.w("MarmotManager", "Leaves not checked for post-quantum proofs: ${e.message}", e)
+        }
         staleLeafLock.withLock {
             for (groupId in groupManager.activeGroupIds()) {
-                if (groupManager.ownLeafMissingComponents(groupId).isEmpty()) {
+                // A reinitialized group takes no Commit (RFC 9420 section 11.2): nothing to refresh there.
+                if (isReInitialized(groupId) || (groupManager.ownLeafMissingComponents(groupId).isEmpty() && !ownLeafPqStale(groupId))) {
                     staleLeafDeadlines.remove(groupId)
+                    pqKeyChangeDeadlines.remove(groupId)
                     continue
                 }
-                val deadline = staleLeafDeadlines.getOrPut(groupId) { now + random.nextLong(0, LEAF_REFRESH_WINDOW_SECS + 1) }
+                // A leaf carrying a lost or replaced key (a seed taken from the linking device, kind 478)
+                // goes after a short random delay, MDK's self-update jitter, so the devices of a group do
+                // not all commit at once; a leaf that only lacks a component waits its longer window.
+                val deadline =
+                    if (ownLeafPqKeyChanged(groupId)) {
+                        pqKeyChangeDeadlines.getOrPut(groupId) { now + random.nextLong(0, pqKeyChangeRefreshWindowSecs.coerceAtLeast(0) + 1) }
+                    } else {
+                        staleLeafDeadlines.getOrPut(groupId) { now + random.nextLong(0, LEAF_REFRESH_WINDOW_SECS + 1) }
+                    }
                 if (now >= deadline) due.add(groupId)
             }
         }
         val refreshed = mutableListOf<HexKey>()
         for (groupId in due) {
-            if (groupManager.ownLeafMissingComponents(groupId).isEmpty()) continue
+            if (groupManager.ownLeafMissingComponents(groupId).isEmpty() && !ownLeafPqStale(groupId)) continue
             try {
-                commitAndPublish(groupId, groupRelays(groupId)) { groupManager.stageLeafRefresh(groupId) }
-                staleLeafLock.withLock { staleLeafDeadlines.remove(groupId) }
+                val proof = if (ownLeafPqStale(groupId)) ownLeafProofV3IfStale(groupId) else null
+                commitAndPublish(groupId, groupRelays(groupId)) { groupManager.stageLeafRefresh(groupId, proof) }
+                staleLeafLock.withLock {
+                    staleLeafDeadlines.remove(groupId)
+                    pqKeyChangeDeadlines.remove(groupId)
+                }
                 refreshed.add(groupId)
             } catch (e: Exception) {
                 currentCoroutineContext().ensureActive()
@@ -3840,6 +4894,15 @@ class MarmotManager(
          * `app-components/README.md` asks for "at least several hours".
          */
         const val LEAF_REFRESH_WINDOW_SECS: Long = 12L * 60 * 60
+
+        /** [pqKeyChangeRefreshWindowSecs]'s default: MDK's `POST_JOIN_CONTENTION_JITTER_MAX_MS`, 15 minutes. */
+        const val PQ_KEY_CHANGE_REFRESH_WINDOW_SECS: Long = 15L * 60
+
+        /** Verified `0x8011` results kept, so a group scan does not verify a leaf's proofs again. */
+        private const val VERIFIED_PQ_CACHE_SIZE = 4096
+
+        /** Stagings of a tree-by-reference Add before it falls back inline, when the group keeps moving during the upload. */
+        private const val TREE_REFERENCE_ATTEMPTS = 2
 
         /**
          * Overlap window (seconds) subtracted from the newest persisted

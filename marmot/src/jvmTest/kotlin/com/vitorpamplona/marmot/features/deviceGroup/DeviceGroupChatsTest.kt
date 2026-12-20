@@ -37,6 +37,7 @@ import com.vitorpamplona.marmot.features.devicePairing.ConfirmedLink
 import com.vitorpamplona.marmot.features.devicePairing.ExistingDevicePairing
 import com.vitorpamplona.marmot.features.devicePairing.NewDevicePairing
 import com.vitorpamplona.marmot.mip00KeyPackages.KeyPackageUtils
+import com.vitorpamplona.marmot.mip01Groups.MlsCiphersuite
 import com.vitorpamplona.mls.messages.KeyPackageBundle
 import com.vitorpamplona.quartz.marmot.mip00KeyPackages.KeyPackageEvent
 import com.vitorpamplona.quartz.nip01Core.core.Event
@@ -50,6 +51,7 @@ import kotlin.io.encoding.ExperimentalEncodingApi
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
@@ -153,6 +155,20 @@ class DeviceGroupChatsTest {
             .filter { it.kind == 9 }
             .map { it.content }
     }
+
+    @Test
+    fun aChatWithNobodyToAddIsAGroupOfOne() =
+        runBlocking<Unit> {
+            val (a, b, _) = linkedPair()
+            // No member picked and no private KeyPackage of B held: nothing to commit, no throw.
+            val chat = "c0".repeat(32)
+            val created = a.groups.createChat(chat, relays, GroupProfileV1("solo", ""), emptyList(), now)
+            assertTrue(a.manager.groupManager.isMember(chat))
+            assertEquals(null, created.result.event)
+            assertTrue(created.result.welcomes.isEmpty())
+            assertTrue(created.deviceGroupEvents.isEmpty())
+            assertEquals(listOf(b.slot()), created.missing, "B is owed an Add once it hands A a KeyPackage")
+        }
 
     @Test
     fun aLinkedDeviceGetsItsChatsAndLeavesThemWithItsAccount() =
@@ -584,6 +600,22 @@ class DeviceGroupChatsTest {
             assertNull(b.groups.trust().trustedGroupId)
             assertNull(b.manager.groupManager.getGroup(founding.nostrGroupId))
             assertTrue(b.manager.groupManager.isMember(chat))
+        }
+
+    @Test
+    fun aChatWhoseInvitesDoNotFitItsSuiteIsRefusedBeforeTheGroupExists() =
+        runBlocking<Unit> {
+            val (a, _, _) = linkedPair()
+            // The device group is classical, so a chat asked for on 0x0020 falls back to 0x0001.
+            assertEquals(listOf(MlsCiphersuite.DEFAULT.id), a.groups.chatCiphersuites())
+            val c = Device(KeyPair(), deviceGroups = false)
+            c.manager.supportedCiphersuites = listOf(MlsCiphersuite.DEFAULT.id, MlsCiphersuite.PQ.id)
+            c.manager.generateKeyPackageEvent(relays = emptyList())
+            val pqKeyPackage = c.manager.replaceStaleKeyPackages(emptyList()).single { it.mlsCiphersuite() == "0x0020" }
+            val pqInvite = MarmotManager.MemberInvite(c.signer.pubKey, Base64.decode(pqKeyPackage.content), pqKeyPackage.id)
+            val chat = "e5".repeat(32)
+            assertFailsWith<IllegalArgumentException> { a.groups.createChat(chat, relays, null, listOf(pqInvite), now, MlsCiphersuite.PQ) }
+            assertNull(a.manager.groupManager.getGroup(chat), "no local group is left behind")
         }
 
     @Test
