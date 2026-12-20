@@ -180,6 +180,9 @@ class MarmotDeviceGroupManager internal constructor(
     /** The `closed` count of the current [inventory] revision (marmot#527). */
     private var inventoryClosed: Long = 0
 
+    /** The `expires_at` of the current [inventory] revision, which its every page carries. */
+    private var inventoryExpiresAt: Long = 0
+
     /**
      * Loads the trust record, resolves this device's slot (its primary KeyPackage `d`), and makes the
      * KeyPackages it mints carry its device tag.
@@ -1273,6 +1276,7 @@ class MarmotDeviceGroupManager internal constructor(
         claims.clear()
         inventory = null
         inventoryClosed = 0
+        inventoryExpiresAt = 0
         Log.d(TAG) { "moved this device to device group ${move.nostrGroupId.take(8)}" }
         // Destination activation broadcasts the small state and asks the new siblings for theirs.
         if (manager != null) outbox.addAll(broadcastDue(TimeUtils.now(), start = true))
@@ -1761,6 +1765,18 @@ class MarmotDeviceGroupManager internal constructor(
     ): SiblingAdd {
         val m = checkNotNull(manager)
         val suite = if (ciphersuite.id in chatCiphersuites()) ciphersuite else MlsCiphersuite.DEFAULT
+        // Checked before the group exists: an invite the Add would refuse must not leave a local group
+        // behind, nor a chat silently founded on a suite other than the one its invitees were picked for.
+        for (invite in invites) {
+            val inviteSuite = runCatching { KeyPackageUtils.decodeKeyPackage(invite.keyPackageBytes).cipherSuite }.getOrNull()
+            require(inviteSuite == suite.id) {
+                if (suite.id != ciphersuite.id) {
+                    "a linked device does not run ${ciphersuite.code}, so the chat would be ${suite.code}, and ${invite.memberPubKey.take(8)}'s KeyPackage is not"
+                } else {
+                    "${invite.memberPubKey.take(8)}'s KeyPackage is not ${suite.code}"
+                }
+            }
+        }
         m.createCurrentProfileGroup(nostrGroupId, chatRelays, profile, ciphersuite = suite)
         val included = ArrayList<Pair<HexKey, PrivateKeyPackages.Held>>()
         val missing = ArrayList<HexKey>()
@@ -2224,23 +2240,41 @@ class MarmotDeviceGroupManager internal constructor(
         if (entry.linkedBy != ownSlot) return emptyList()
         val ref = entry.announcedKeyPackage ?: return emptyList()
         val deviceGroupId = trust().trustedNostrGroupId
-        val (open, closed) =
-            groupManager
-                .activeGroupIds()
-                .filter { it != deviceGroupId }
-                .mapNotNull { groupManager.getGroup(it) }
-                .partition { AccountDevicesV1.isRequired(it.view().extensions) }
+        val open = ArrayList<ByteArray>()
+        var closed = 0L
+        for (chat in groupManager.activeGroupIds()) {
+            if (chat == deviceGroupId) continue
+            val group = groupManager.getGroup(chat) ?: continue
+            val extensions = group.view().extensions
+            val accountLeaves = leafClaims(chat).map { it.second }
+            val routing = AppDataDictionary.fromExtensionsOrEmpty(extensions)[NostrRoutingV1.COMPONENT_ID]
+            val relays = routing?.let { runCatching { NostrRoutingV1.decode(it).relays }.getOrNull() }.orEmpty()
+            when (
+                inventoryPlace(
+                    requiresAccountDevices = AccountDevicesV1.isRequired(extensions),
+                    siblingWelcomeRelays = relays.count { runCatching { NostrRoutingV1.requireValidRelayUrl(it) }.isSuccess },
+                    accountLeaves = accountLeaves.size,
+                    holdsNewDevice = DeviceTagV1.Claim.Device(slot) in accountLeaves,
+                )
+            ) {
+                InventoryPlace.LISTED -> open.add(group.groupId)
+                InventoryPlace.CLOSED -> closed++
+            }
+        }
         val tokens =
             open
-                .map { LinkChatInventory.token(ref.hexToByteArray(), it.groupId).toHexKey() }
+                .map { LinkChatInventory.token(ref.hexToByteArray(), it).toHexKey() }
                 .sorted()
         val pages = if (tokens.isEmpty()) listOf(emptyList()) else tokens.chunked(LinkChatInventory.PAGE_SIZE)
         // marmot#527: `closed` counts the chats that take no same-account Add, so the new device can
         // tell its user how many stayed behind. Every page of one revision carries the same count.
         return pages.mapIndexed { i, page ->
-            deviceGroupEvent(LinkChatInventory.KIND, LinkChatInventory(slot, ref, revision, now + INVENTORY_LIFETIME_SECS, tokens.size.toLong(), i.toLong(), page, closed.size.toLong()).content(), now)
+            deviceGroupEvent(LinkChatInventory.KIND, LinkChatInventory(slot, ref, revision, now + INVENTORY_LIFETIME_SECS, tokens.size.toLong(), i.toLong(), page, closed).content(), now)
         }
     }
+
+    /** Where one of the approver's chats goes in a post-link inventory. */
+    enum class InventoryPlace { LISTED, CLOSED }
 
     private suspend fun onInventory(
         sender: HexKey,
@@ -2256,9 +2290,10 @@ class MarmotDeviceGroupManager internal constructor(
         if (current == null || page.revision > current.first) {
             inventory = Triple(page.revision, page.total, page.chats.toMutableSet())
             inventoryClosed = page.closed
+            inventoryExpiresAt = page.expiresAt
         } else if (page.revision == current.first) {
-            // Pages of one revision agree on total and closed; a page that does not is dropped.
-            if (page.total != current.second || page.closed != inventoryClosed) return
+            // Pages of one revision agree on total, closed and deadline; a page that does not is dropped.
+            if (page.total != current.second || page.closed != inventoryClosed || page.expiresAt != inventoryExpiresAt) return
             current.third.addAll(page.chats)
         }
     }
@@ -3080,6 +3115,25 @@ class MarmotDeviceGroupManager internal constructor(
     }
 
     companion object {
+        /**
+         * `device-group.md` "Post-link chat inventory", marmot#527: a chat that already holds the new device
+         * is listed, even one its Add filled to the last account leaf; otherwise it is closed (takes no
+         * same-account Add of any device) when it does not require `0x800d`, names no relay a sibling
+         * Welcome can carry, or already holds `max_leaves_per_account` of the account's leaves. Every other
+         * chat is listed: a wait for a Commit or for private stock keeps it pending, not closed.
+         */
+        fun inventoryPlace(
+            requiresAccountDevices: Boolean,
+            siblingWelcomeRelays: Int,
+            accountLeaves: Int,
+            holdsNewDevice: Boolean,
+        ): InventoryPlace =
+            when {
+                holdsNewDevice -> InventoryPlace.LISTED
+                !requiresAccountDevices || siblingWelcomeRelays == 0 || accountLeaves >= AccountDevicesV1.MAX_LEAVES_PER_ACCOUNT -> InventoryPlace.CLOSED
+                else -> InventoryPlace.LISTED
+            }
+
         private const val TAG = "MarmotDeviceGroup"
 
         /** How long a new device waits for its link's Welcome after its Confirm. */

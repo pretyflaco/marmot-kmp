@@ -1347,6 +1347,21 @@ class MarmotManager(
 
     private class RatchetTreeUploadFailedException : Exception("no blob endpoint stored the ratchet tree")
 
+    private class GroupMovedDuringUploadException : Exception("the group moved while its tree was uploaded")
+
+    /** Deletes [tree]'s blob from every endpoint now: no Commit will name it. */
+    private suspend fun abandonTree(tree: UploadedTree?) {
+        val uploaded = tree ?: return
+        val blobs = ratchetTreeBlobs ?: return
+        try {
+            ratchetTreeBlobLedger?.abandon(uploaded.blobSha256, blobs)
+        } catch (e: Exception) {
+            currentCoroutineContext().ensureActive()
+            // Kept in the ledger: its deadline deletes it.
+            Log.w("MarmotManager", "could not delete an abandoned tree blob", e)
+        }
+    }
+
     /**
      * Whether an Add of [keyPackages] into [nostrGroupId] sends its tree by reference: [ratchetTreeBlobs]
      * is set, every KeyPackage lists `0xf2e1`, and [ratchetTreeSendPolicy] asks for it.
@@ -1459,20 +1474,40 @@ class MarmotManager(
         keyPackageBytes: List<ByteArray>,
     ): Pair<OutboundGroupEvent?, List<WelcomeDelivery>>? {
         var uploaded: UploadedTree? = null
-        val publication =
+        var published: CommitPublication? = null
+        for (attempt in 1..TREE_REFERENCE_ATTEMPTS) {
+            uploaded = null
             try {
-                commitAndPublish(nostrGroupId, relays) {
-                    val staged = groupManager.stageAddMembersTreeByReference(nostrGroupId, keyPackageBytes)
-                    // The blob is stored before the Commit's publish obligation starts, so a Welcome
-                    // naming it never goes out unless it was stored.
-                    uploaded = uploadTree(nostrGroupId, staged) ?: throw RatchetTreeUploadFailedException()
-                    staged
-                }
+                published =
+                    commitAndPublish(nostrGroupId, relays) {
+                        val staged = groupManager.stageAddMembersTreeByReference(nostrGroupId, keyPackageBytes)
+                        // The blob is stored before the Commit's publish obligation starts, so a Welcome
+                        // naming it never goes out unless it was stored.
+                        val tree = uploadTree(nostrGroupId, staged) ?: throw RatchetTreeUploadFailedException()
+                        uploaded = tree
+                        // The upload ran on the network while a peer's Commit could land: a Commit staged
+                        // on the epoch the group left would only compete with it. Nothing is durable yet,
+                        // so it is dropped, with its blob, and staged again on the group as it is now.
+                        if (!isCurrentState(nostrGroupId, staged.priorState)) throw GroupMovedDuringUploadException()
+                        staged
+                    }
+                break
             } catch (e: RatchetTreeUploadFailedException) {
                 Log.w("MarmotManager") { "addMembers($nostrGroupId): ${e.message}; adding the invitees with an inline tree" }
                 return null
+            } catch (e: GroupMovedDuringUploadException) {
+                abandonTree(uploaded)
+                Log.d("MarmotManager") { "addMembers($nostrGroupId): the group moved during the tree upload (attempt $attempt)" }
+                if (attempt == TREE_REFERENCE_ATTEMPTS) return null
+            } catch (e: Exception) {
+                // No Commit names the blob: "an inviter that abandons a Commit deletes its blob". A
+                // cancelled one is left to the ledger, whose deadline deletes it.
+                if (e !is CancellationException) abandonTree(uploaded)
+                throw e
             }
+        }
         val tree = uploaded ?: return null
+        val publication = published ?: return null
         val welcomeBytes = publication.commitResult.welcomeBytes
         val deliveries =
             if (publication.confirmed && welcomeBytes != null) {
@@ -4865,6 +4900,9 @@ class MarmotManager(
 
         /** Verified `0x8011` results kept, so a group scan does not verify a leaf's proofs again. */
         private const val VERIFIED_PQ_CACHE_SIZE = 4096
+
+        /** Stagings of a tree-by-reference Add before it falls back inline, when the group keeps moving during the upload. */
+        private const val TREE_REFERENCE_ATTEMPTS = 2
 
         /**
          * Overlap window (seconds) subtracted from the newest persisted

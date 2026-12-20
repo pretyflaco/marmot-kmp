@@ -108,6 +108,13 @@ class RatchetTreeBlobLedger(
 ) {
     private val mutex = Mutex()
 
+    /**
+     * The records as last read or written, under [mutex]. The document holds every kept blob (up to
+     * 30 days of them, each up to MiBs, as base64), so it is parsed once, not on every call; writes
+     * go through to the store.
+     */
+    private var cached: List<RatchetTreeBlobRecord>? = null
+
     /** What one [maintain] pass did. */
     class Maintenance(
         /** Blobs whose deadline passed, deleted from every endpoint that held them. */
@@ -210,8 +217,10 @@ class RatchetTreeBlobLedger(
         write(transform(records))
     }
 
-    /** The records, or null when the stored document cannot be read (logged). */
-    private suspend fun read(): List<RatchetTreeBlobRecord>? =
+    /** The records, or null when the stored document cannot be read (logged). Caller holds [mutex]. */
+    private suspend fun read(): List<RatchetTreeBlobRecord>? = cached ?: load()?.also { cached = it }
+
+    private suspend fun load(): List<RatchetTreeBlobRecord>? =
         try {
             val array = store.load()?.let { Json.parseToJsonElement(it) as? JsonArray ?: throw IllegalArgumentException("the ledger is not a JSON array") }.orEmpty()
             array.mapNotNull { element ->
@@ -231,7 +240,14 @@ class RatchetTreeBlobLedger(
             null
         }
 
-    private suspend fun write(records: List<RatchetTreeBlobRecord>) =
+    private suspend fun write(records: List<RatchetTreeBlobRecord>) {
+        // Dropped first: a save that throws leaves the next read to the store, not to records it may not hold.
+        cached = null
+        save(records)
+        cached = records
+    }
+
+    private suspend fun save(records: List<RatchetTreeBlobRecord>) =
         store.save(
             buildJsonArray {
                 for (r in records) {

@@ -20,6 +20,7 @@
  */
 package com.vitorpamplona.marmot.features.deviceGroup
 
+import com.vitorpamplona.marmot.appComponents.AccountDevicesV1
 import com.vitorpamplona.marmot.appComponents.GroupProfileV1
 import com.vitorpamplona.marmot.client.ACCEPTING_RELAY
 import com.vitorpamplona.marmot.client.MarmotManager
@@ -211,5 +212,25 @@ class DeviceGroupMessagesTest {
         // One KeyPackage over the cap still goes, alone.
         assertEquals(listOf(1, 1), PrivateKeyPackageHandOff.batches(listOf(sized(40_000), sized(100))).map { it.size })
         assertTrue(PrivateKeyPackageHandOff.batches(emptyList()).isEmpty())
+    }
+
+    @Test
+    fun anInventoryClosesTheChatsThatTakeNoSameAccountAdd() {
+        fun place(
+            requires: Boolean = true,
+            relays: Int = 1,
+            leaves: Int = 1,
+            holds: Boolean = false,
+        ) = MarmotDeviceGroupManager.inventoryPlace(requires, relays, leaves, holds)
+        val listed = MarmotDeviceGroupManager.InventoryPlace.LISTED
+        val closed = MarmotDeviceGroupManager.InventoryPlace.CLOSED
+        assertEquals(listed, place())
+        // marmot#527: the three ways a chat takes no same-account Add of any device.
+        assertEquals(closed, place(requires = false))
+        assertEquals(closed, place(relays = 0))
+        assertEquals(closed, place(leaves = AccountDevicesV1.MAX_LEAVES_PER_ACCOUNT))
+        // One that already holds the new device is listed, even when its Add filled the last leaf.
+        assertEquals(listed, place(leaves = AccountDevicesV1.MAX_LEAVES_PER_ACCOUNT, holds = true))
+        assertEquals(listed, place(leaves = AccountDevicesV1.MAX_LEAVES_PER_ACCOUNT - 1))
     }
 }

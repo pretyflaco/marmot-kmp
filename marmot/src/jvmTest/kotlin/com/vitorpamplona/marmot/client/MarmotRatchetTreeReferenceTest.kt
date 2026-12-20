@@ -57,11 +57,18 @@ class MarmotRatchetTreeReferenceTest {
         var uploads = 0
         var fetches = 0
 
+        /** Runs once, inside the next upload: what lands while the inviter waits on the network. */
+        var duringNextUpload: (suspend () -> Unit)? = null
+
         override suspend fun upload(
             blob: ByteArray,
             preferredServers: List<String>,
         ): List<String> {
             uploads++
+            duringNextUpload?.let {
+                duringNextUpload = null
+                it()
+            }
             if (refuseUploads) return emptyList()
             stored["$ROOT/${RatchetTreeBlob.hashOf(blob)}"] = blob
             return listOf("$ROOT/")
@@ -154,6 +161,29 @@ class MarmotRatchetTreeReferenceTest {
             assertIs<MarmotIngestResult.Commit>(alice.manager.ingest(update.signedEvent))
             assertIs<MarmotIngestResult.Commit>(bob.manager.ingest(update.signedEvent))
             assertEquals(carol.manager.groupEpoch(nostrGroupId), bob.manager.groupEpoch(nostrGroupId))
+        }
+
+    @Test
+    fun anAddWhoseGroupMovesDuringTheUploadIsStagedAgainOnTheNewEpoch() =
+        runBlocking<Unit> {
+            val server = MemoryBlobs()
+            val alice = Member(server)
+            val bob = Member(server)
+            val carol = Member(server)
+            found(alice)
+            val (_, welcomes) = alice.manager.addMembers(nostrGroupId, listOf(bob.manager.generateKeyPackageEvent(relays = emptyList())), emptyList())
+            assertIs<MarmotIngestResult.JoinedGroup>(bob.manager.ingest(welcomes.single().giftWrapEvent))
+
+            // Bob's Commit reaches alice while her tree upload for carol's Add is on the network.
+            val bobsUpdate = bob.manager.selfUpdate(nostrGroupId, emptyList())
+            server.duringNextUpload = { assertIs<MarmotIngestResult.Commit>(alice.manager.ingest(bobsUpdate.signedEvent)) }
+            val (commit, later) = alice.manager.addMembers(nostrGroupId, listOf(carol.manager.generateKeyPackageEvent(relays = emptyList())), emptyList())
+            assertEquals(2 + 1, server.uploads, "the Add was staged and its tree uploaded again")
+            // Her Commit follows bob's, so bob applies it as the next epoch, not as a competitor.
+            assertIs<MarmotIngestResult.Commit>(bob.manager.ingest(assertNotNull(commit).signedEvent))
+            assertIs<MarmotIngestResult.JoinedGroup>(carol.manager.ingest(later.single().giftWrapEvent))
+            assertEquals(alice.manager.groupEpoch(nostrGroupId), bob.manager.groupEpoch(nostrGroupId))
+            assertEquals(alice.manager.groupEpoch(nostrGroupId), carol.manager.groupEpoch(nostrGroupId))
         }
 
     @Test

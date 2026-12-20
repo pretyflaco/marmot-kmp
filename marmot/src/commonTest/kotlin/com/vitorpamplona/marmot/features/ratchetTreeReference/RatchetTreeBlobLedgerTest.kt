@@ -190,4 +190,27 @@ class RatchetTreeBlobLedgerTest {
             ledger.add(RatchetTreeBlobRecord.of(blob, hash, roots, key, t0))
             assertEquals("{not json", store.load(), "every other blob's deletion key is still there to recover")
         }
+
+    @Test
+    fun theDocumentIsParsedOnceNotOnEveryCall() =
+        runTest {
+            val store =
+                object : RatchetTreeBlobLedgerStore {
+                    val inner = InMemoryRatchetTreeBlobLedgerStore()
+                    var loads = 0
+
+                    override suspend fun load(): String? = inner.load().also { loads++ }
+
+                    override suspend fun save(document: String) = inner.save(document)
+                }
+            RatchetTreeBlobLedger(store).add(RatchetTreeBlobRecord.of(blob, hash, roots, key, t0))
+            store.loads = 0
+            val ledger = RatchetTreeBlobLedger(store)
+            ledger.released(hash, t0 + 10)
+            ledger.released(hash, t0 + 20)
+            ledger.maintain(FakeHosts().also { it.upload(blob, roots, key) }, now = t0 + 1)
+            assertEquals(t0 + 20, ledger.all().single().availableUntil)
+            assertEquals(1, store.loads)
+            assertEquals(t0 + 20, RatchetTreeBlobLedger(store).all().single().availableUntil, "writes still reach the store")
+        }
 }
