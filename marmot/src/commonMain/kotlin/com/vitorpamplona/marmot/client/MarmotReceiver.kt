@@ -20,6 +20,7 @@
  */
 package com.vitorpamplona.marmot.client
 
+import com.vitorpamplona.marmot.MarmotAheadOfEpochException
 import com.vitorpamplona.marmot.MarmotMissingProposalException
 import com.vitorpamplona.marmot.OutboundGroupEvent
 import com.vitorpamplona.quartz.marmot.mip03GroupMessages.GroupEvent
@@ -107,7 +108,11 @@ class MarmotReceiver(
 
             is MarmotIngestResult.Failure -> {
                 val missing = result.cause as? MarmotMissingProposalException
-                if (missing != null && event is GroupEvent) hold(missing.groupId, event, waitingForProposal = true)
+                val ahead = result.cause as? MarmotAheadOfEpochException
+                if ((missing != null || ahead != null) && event is GroupEvent) {
+                    val holdGroupId = missing?.groupId ?: ahead!!.groupId
+                    hold(holdGroupId, event, waitingForProposal = missing != null)
+                }
             }
 
             is MarmotIngestResult.Commit -> {
