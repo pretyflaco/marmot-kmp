@@ -1,0 +1,369 @@
+/*
+ * Copyright (c) 2025 Vitor Pamplona
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy of
+ * this software and associated documentation files (the "Software"), to deal in
+ * the Software without restriction, including without limitation the rights to use,
+ * copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the
+ * Software, and to permit persons to whom the Software is furnished to do so,
+ * subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in all
+ * copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS
+ * FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
+ * COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN
+ * AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
+ * WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+ */
+package com.vitorpamplona.marmot.features.deviceGroup
+
+import com.vitorpamplona.marmot.OutboundGroupEvent
+import com.vitorpamplona.marmot.appComponents.GroupProfileV1
+import com.vitorpamplona.marmot.client.ACCEPTING_RELAY
+import com.vitorpamplona.marmot.client.MarmotIngestResult
+import com.vitorpamplona.marmot.client.MarmotManager
+import com.vitorpamplona.marmot.client.SnapshotBundleStore
+import com.vitorpamplona.marmot.client.SnapshotMessageStore
+import com.vitorpamplona.marmot.client.SnapshotStateStore
+import com.vitorpamplona.marmot.client.ingest
+import com.vitorpamplona.marmot.features.accountSync.InMemoryAccountSyncStore
+import com.vitorpamplona.marmot.features.accountSync.SmallStateItem
+import com.vitorpamplona.marmot.features.devicePairing.ConfirmedLink
+import com.vitorpamplona.marmot.features.devicePairing.ExistingDevicePairing
+import com.vitorpamplona.marmot.features.devicePairing.NewDevicePairing
+import com.vitorpamplona.marmot.mip00KeyPackages.KeyPackageUtils
+import com.vitorpamplona.quartz.marmot.mip03GroupMessages.GroupEvent
+import com.vitorpamplona.quartz.nip01Core.core.toHexKey
+import com.vitorpamplona.quartz.nip01Core.crypto.KeyPair
+import com.vitorpamplona.quartz.nip01Core.signers.NostrSignerInternal
+import com.vitorpamplona.quartz.nip01Core.signers.NostrSignerSync
+import kotlinx.coroutines.runBlocking
+import java.io.IOException
+import kotlin.io.encoding.Base64
+import kotlin.io.encoding.ExperimentalEncodingApi
+import kotlin.test.Test
+import kotlin.test.assertContentEquals
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
+import kotlin.test.assertIs
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+
+@OptIn(ExperimentalEncodingApi::class)
+class DeviceGroupOutboxTest {
+    private val now = 1_800_000_000L
+    private val relays = listOf("wss://relay.invalid")
+
+    private class FailOnceOutboxStore(
+        private var persisted: ByteArray? = null,
+    ) : DeviceGroupOutboxStore {
+        var failNextSave: Boolean = false
+
+        override suspend fun load(): DeviceGroupOutbox? = persisted?.let(DeviceGroupOutbox::decode)
+
+        override suspend fun save(outbox: DeviceGroupOutbox) {
+            if (failNextSave) {
+                failNextSave = false
+                throw IOException("simulated disk failure")
+            }
+            persisted = outbox.encode()
+        }
+    }
+
+    private inner class PersistentDevice(
+        val keys: KeyPair,
+        val stateStore: SnapshotStateStore = SnapshotStateStore(),
+        val messageStore: SnapshotMessageStore = SnapshotMessageStore(),
+        val bundleStore: SnapshotBundleStore = SnapshotBundleStore(),
+        val trustStore: InMemoryDeviceGroupTrustStore = InMemoryDeviceGroupTrustStore(),
+        val kpStore: InMemoryPrivateKeyPackageStore = InMemoryPrivateKeyPackageStore(),
+        val syncStore: InMemoryAccountSyncStore = InMemoryAccountSyncStore(),
+        val workStore: InMemoryDeviceGroupWorkStore = InMemoryDeviceGroupWorkStore(),
+        val outboxStore: DeviceGroupOutboxStore = FailOnceOutboxStore(),
+    ) {
+        val signer = NostrSignerInternal(keys)
+        var manager = buildManager()
+        val groups get() = manager.deviceGroups!!
+
+        private fun buildManager() =
+            MarmotManager(
+                signer,
+                stateStore,
+                messageStore,
+                bundleStore,
+                publisher = ACCEPTING_RELAY,
+                deviceGroupConfig =
+                    MarmotDeviceGroupConfig(
+                        trustStore = trustStore,
+                        privateKeyPackageStore = kpStore,
+                        relays = relays,
+                        accountSyncStore = syncStore,
+                        workStore = workStore,
+                        outboxStore = outboxStore,
+                    ),
+            )
+
+        suspend fun restart() {
+            manager = buildManager()
+            manager.restoreAll()
+            manager.deviceGroups!!.start()
+        }
+
+        suspend fun slot(): String = manager.keyPackageRotationManager.getOrCreateSlotDTag(KeyPackageUtils.PRIMARY_SLOT)
+    }
+
+    private suspend fun pair(
+        a: PersistentDevice,
+        b: PersistentDevice,
+    ): Pair<ConfirmedLink, ByteArray> {
+        val kp = b.manager.generateKeyPackageEvent(relays = emptyList())
+        val kpBytes = Base64.decode(kp.content)
+        val kpRef = KeyPackageUtils.decodeKeyPackage(kpBytes).reference().toHexKey()
+        val account = b.signer.pubKey
+        val newDevice = NewDevicePairing.start(account, kp.id, kpRef, now)
+        val existing = ExistingDevicePairing(account, a.slot())
+        existing.receive(newDevice.requestMessage, now, now)
+        val answer = existing.answer(newDevice.sessionId, ExistingDevicePairing.PublishedKeyPackage(kp.id, kpRef), now)
+        val reveal = assertIs<NewDevicePairing.Event.Reveal>(newDevice.receive(answer, now)).reveal
+        existing.receive(reveal, now, now)
+        val (groupId, key) = a.groups.confirmTarget()
+        newDevice.receive(existing.confirmLink(newDevice.sessionId, groupId, key, now), now)
+        val linked = assertIs<NewDevicePairing.Confirmation.Linked>(newDevice.confirmMatch(now))
+        b.groups.recordLink(linked.link, now)
+        assertIs<ExistingDevicePairing.Event.Linked>(existing.receive(linked.confirm, now, now))
+        return linked.link to kpBytes
+    }
+
+    private suspend fun linkedPair(): Pair<PersistentDevice, PersistentDevice> {
+        val keys = KeyPair()
+        val a = PersistentDevice(keys)
+        val b = PersistentDevice(keys)
+        a.groups.start()
+        b.groups.start()
+        val (link, kpBytes) = pair(a, b)
+        val founding = a.groups.approve(link, kpBytes, b.slot(), "B", now)
+        val welcome = assertNotNull(a.groups.applyStaged(founding).welcome)
+        assertIs<MarmotIngestResult.JoinedGroup>(b.manager.ingest(welcome.giftWrapEvent))
+        a.manager.ingest(assertNotNull(b.groups.applyStaged(b.groups.stageFirstCommit()).event).signedEvent)
+        return a to b
+    }
+
+    private suspend fun invite(to: PersistentDevice): MarmotManager.MemberInvite {
+        val kp = to.manager.generateKeyPackageEvent(relays = emptyList())
+        return MarmotManager.MemberInvite(to.signer.pubKey, Base64.decode(kp.content), kp.id)
+    }
+
+    @Test
+    fun codecRoundTripsAndRejectsMalformedBytes() {
+        val signer = NostrSignerSync(KeyPair())
+        val ev1 =
+            signer.signNormal<GroupEvent>(
+                createdAt = now,
+                kind = GroupEvent.KIND,
+                tags = arrayOf(arrayOf("h", "11".repeat(32))),
+                content = "payload-one",
+            )
+        val ev2 =
+            signer.signNormal<GroupEvent>(
+                createdAt = now + 1,
+                kind = GroupEvent.KIND,
+                tags = arrayOf(arrayOf("h", "22".repeat(32))),
+                content = "payload-two",
+            )
+        val original =
+            DeviceGroupOutbox(
+                listOf(
+                    OutboundGroupEvent(ev1, "11".repeat(32), "aa".repeat(32), epoch = null),
+                    OutboundGroupEvent(ev2, "22".repeat(32), "bb".repeat(32), epoch = 7L),
+                ),
+            )
+
+        val encoded = original.encode()
+        val decoded = DeviceGroupOutbox.decode(encoded)
+        assertEquals(2, decoded.events.size)
+        assertEquals(ev1.toJson(), decoded.events[0].signedEvent.toJson())
+        assertEquals("11".repeat(32), decoded.events[0].nostrGroupId)
+        assertEquals("aa".repeat(32), decoded.events[0].marmotMessageId)
+        assertNull(decoded.events[0].epoch)
+        assertEquals(ev2.toJson(), decoded.events[1].signedEvent.toJson())
+        assertEquals(7L, decoded.events[1].epoch)
+
+        assertEquals(emptyList(), DeviceGroupOutbox.decode(DeviceGroupOutbox().encode()).events)
+
+        val wrongVersion = encoded.copyOf().also { it[0] = 99 }
+        assertFailsWith<IllegalArgumentException> { DeviceGroupOutbox.decode(wrongVersion) }
+        assertFailsWith<IllegalArgumentException> { DeviceGroupOutbox.decode(encoded + byteArrayOf(0x01)) }
+    }
+
+    @Test
+    fun peekIsNonDestructiveAndAckPersistsSelectiveRemovalAcrossRestart() =
+        runBlocking<Unit> {
+            val (a, b) = linkedPair()
+            val c = PersistentDevice(KeyPair())
+            c.groups.start()
+
+            // Trigger two persistent queued items on B without consuming them via drainOutbox():
+            // 1) B rewinds the device group so small-state broadcast items queue, and
+            // 2) C invites A+B to a non-admin chat and A leaves so B queues SelfRemove.
+            val chat = "a1".repeat(32)
+            c.manager.createCurrentProfileGroup(chat, relays, GroupProfileV1("Outbox Room", ""))
+            val (_, welcomes) = c.manager.addMemberInvites(chat, listOf(invite(a), invite(b)), emptyList())
+            assertIs<MarmotIngestResult.JoinedGroup>(a.manager.ingest(welcomes[0].giftWrapEvent))
+            assertIs<MarmotIngestResult.JoinedGroup>(b.manager.ingest(welcomes[1].giftWrapEvent))
+
+            a.groups.changeSetting(chat, "pin", "true", now).forEach { b.manager.ingest(it.signedEvent) }
+            b.groups.onDeviceGroupRewound(assertNotNull(b.groups.deviceGroupNostrId()), now)
+
+            val firstPeek = b.groups.peekOutbox()
+            assertEquals(1, firstPeek.size)
+            val secondPeek = b.groups.peekOutbox()
+            assertEquals(firstPeek.map { it.signedEvent.id }, secondPeek.map { it.signedEvent.id })
+
+            // Enqueue a second event (decline SelfRemove on B when A leaves)
+            a.groups.recordLeave(chat, now + 1).forEach { b.manager.ingest(it.signedEvent) }
+            val both = b.groups.peekOutbox()
+            assertEquals(2, both.size)
+            assertEquals(firstPeek.single().signedEvent.id, both[0].signedEvent.id)
+
+            // Ack only the first event, restart B, and confirm only the second survives byte-for-byte.
+            val surviving = both[1]
+            b.groups.ackOutbox(listOf(both[0].signedEvent.id))
+            assertEquals(listOf(surviving.signedEvent.id), b.groups.peekOutbox().map { it.signedEvent.id })
+
+            b.restart()
+            val afterRestart = b.groups.peekOutbox()
+            assertEquals(1, afterRestart.size)
+            assertEquals(surviving.signedEvent.toJson(), afterRestart[0].signedEvent.toJson())
+            assertEquals(surviving.marmotMessageId, afterRestart[0].marmotMessageId)
+            assertEquals(surviving.nostrGroupId, afterRestart[0].nostrGroupId)
+
+            // Deliver surviving SelfRemove to C cleanly and ack it.
+            assertIs<MarmotIngestResult.ProposalStaged>(c.manager.ingest(afterRestart[0].signedEvent))
+            b.groups.ackOutbox(listOf(afterRestart[0].signedEvent.id))
+            assertTrue(b.groups.peekOutbox().isEmpty())
+            b.restart()
+            assertTrue(b.groups.peekOutbox().isEmpty())
+        }
+
+    @Test
+    fun restartRecoversUnacknowledgedBroadcastAndKeyPackageResponses() =
+        runBlocking<Unit> {
+            val (a, b) = linkedPair()
+            val c = PersistentDevice(KeyPair())
+            c.groups.start()
+
+            b.groups.topUpSiblings(now).forEach { a.manager.ingest(it.signedEvent) }
+            val chat = "b2".repeat(32)
+            val created = a.groups.createChat(chat, relays, null, listOf(invite(c)), now)
+            created.deviceGroupEvents.forEach { b.manager.ingest(it.signedEvent) }
+
+            // Simulate B receiving A's broadcast request (`BROADCAST_REQUEST_KIND`) and crashing before peekOutbox.
+            val startBroadcast = b.groups.broadcastDue(now, start = true)
+            startBroadcast.forEach { a.manager.ingest(it.signedEvent) }
+            val expectedBroadcastIds = a.groups.peekOutbox().map { it.signedEvent.toJson() }
+            assertTrue(expectedBroadcastIds.isNotEmpty())
+
+            // Also trigger a KeyPackage request to B and crash before B calls peekOutbox.
+            val kpRequest = a.groups.requestKeyPackages(b.slot(), want = 3, now = now + 10)
+            b.manager.ingest(kpRequest.signedEvent)
+            val expectedHandoffJson = b.groups.peekOutbox().map { it.signedEvent.toJson() }
+            assertEquals(1, expectedHandoffJson.size)
+
+            a.restart()
+            assertEquals(expectedBroadcastIds, a.groups.peekOutbox().map { it.signedEvent.toJson() })
+
+            b.restart()
+            assertEquals(expectedHandoffJson, b.groups.peekOutbox().map { it.signedEvent.toJson() })
+
+            // Deliver B's surviving hand-off to A and ack it on B.
+            val recoveredHandoff = b.groups.peekOutbox().single()
+            a.manager.ingest(recoveredHandoff.signedEvent)
+            b.groups.ackOutbox(listOf(recoveredHandoff.signedEvent.id))
+            assertTrue(b.groups.peekOutbox().isEmpty())
+
+            // Verify failure to persist outbox during onKeyPackageRequest does NOT mark the request answered.
+            val answeredBefore = b.kpStore.load()!!.answeredRequests
+            assertEquals(1, answeredBefore.size)
+            val failB = b.outboxStore as FailOnceOutboxStore
+            failB.failNextSave = true
+            val kpRequest2 = a.groups.requestKeyPackages(b.slot(), want = 2, now = now + 20)
+            assertFailsWith<IOException> { b.manager.ingest(kpRequest2.signedEvent) }
+            assertTrue(b.groups.peekOutbox().isEmpty())
+            assertEquals(answeredBefore, b.kpStore.load()!!.answeredRequests)
+            // Retry succeeds once storage recovers.
+            val kpRequest3 = a.groups.requestKeyPackages(b.slot(), want = 2, now = now + 21)
+            b.manager.ingest(kpRequest3.signedEvent)
+            assertEquals(1, b.groups.peekOutbox().size)
+            assertEquals(
+                answeredBefore.size + 1,
+                b.kpStore
+                    .load()!!
+                    .answeredRequests.size,
+            )
+
+            // Verify legacy drainOutbox still clears synchronously for existing callers.
+            val drained = a.groups.drainOutbox()
+            assertContentEquals(expectedBroadcastIds, drained.map { it.signedEvent.toJson() })
+            assertTrue(a.groups.drainOutbox().isEmpty())
+
+            // Verify 8-arg deprecated config constructor still links cleanly for binary compatibility.
+            @Suppress("DEPRECATION")
+            val legacyCfg =
+                MarmotDeviceGroupConfig(
+                    InMemoryDeviceGroupTrustStore(),
+                    InMemoryPrivateKeyPackageStore(),
+                    relays,
+                    InMemoryAccountSyncStore(),
+                    null,
+                    "client",
+                    "JVM",
+                    InMemoryDeviceGroupWorkStore(),
+                )
+            assertIs<InMemoryDeviceGroupOutboxStore>(legacyCfg.outboxStore)
+        }
+
+    @Test
+    fun applyDeclineDoesNotDropLocalGroupIfOutboxSaveFails() =
+        runBlocking<Unit> {
+            val (a, b) = linkedPair()
+            val c = PersistentDevice(KeyPair())
+            c.groups.start()
+
+            val chat = "c3".repeat(32)
+            c.manager.createCurrentProfileGroup(chat, relays, null)
+            val (_, welcomes) = c.manager.addMemberInvites(chat, listOf(invite(a), invite(b)), emptyList())
+            assertIs<MarmotIngestResult.JoinedGroup>(a.manager.ingest(welcomes[0].giftWrapEvent))
+            assertIs<MarmotIngestResult.JoinedGroup>(b.manager.ingest(welcomes[1].giftWrapEvent))
+
+            val failStore = b.outboxStore as FailOnceOutboxStore
+            failStore.failNextSave = true
+
+            // A declines -> B fails saving SelfRemove -> B MUST retain local MLS group state rather than losing it.
+            val leaveUpdate = a.groups.recordLeave(chat, now + 1)
+            leaveUpdate.forEach { b.manager.ingest(it.signedEvent) }
+
+            assertTrue(
+                b.manager.groupManager.isMember(chat),
+                "MLS group state must remain intact when persisting the SelfRemove outbox entry fails",
+            )
+            assertTrue(b.groups.peekOutbox().isEmpty())
+
+            // Once storage recovers and admission/sync re-runs, SelfRemove persists and local group is removed cleanly.
+            val mlsId =
+                b.manager.groupManager
+                    .getGroup(chat)!!
+                    .groupId
+                    .toHexKey()
+            val gen = assertNotNull(b.groups.smallState().generations[mlsId])
+            assertFalse((b.groups.smallState().held("$mlsId/invite/$gen") as SmallStateItem.Invite).accept)
+
+            b.groups.onChatAdmitted(chat, inheritedGeneration = gen, founded = false)
+            assertTrue(b.groups.peekOutbox().isNotEmpty())
+            assertTrue(b.manager.groupManager.getGroup(chat) == null)
+        }
+}

@@ -2381,6 +2381,21 @@ class MarmotManager(
         return outboundEvent
     }
 
+    internal suspend fun buildLeaveGroupEvent(nostrGroupId: HexKey): OutboundGroupEvent {
+        val (framedBytes, exporterKey) = groupManager.buildSelfRemoveProposal(nostrGroupId)
+        return outboundProcessor.buildCommitEvent(
+            nostrGroupId = nostrGroupId,
+            commitBytes = framedBytes,
+            exporterKey = exporterKey,
+        )
+    }
+
+    internal suspend fun completeLeaveGroup(nostrGroupId: HexKey) {
+        publishGate.raiseGate(nostrGroupId, LocalOutboundGate.LEAVING)
+        groupManager.removeGroupState(nostrGroupId)
+        forgetGroup(nostrGroupId)
+    }
+
     /** Drop everything this manager holds for a group besides its MLS state. */
     private suspend fun forgetGroup(nostrGroupId: HexKey) {
         subscriptionManager.unsubscribeGroup(nostrGroupId)

@@ -1446,6 +1446,16 @@ class MlsGroupManager(
         }
 
     /**
+     * Builds the framed standalone SelfRemove proposal and pre-commit exporter key without yet
+     * deleting the group's local MLS state, allowing a caller to durably persist the proposal
+     * before [removeGroupState].
+     */
+    internal suspend fun buildSelfRemoveProposal(nostrGroupId: HexKey): Pair<ByteArray, ByteArray> =
+        mutex.withLock {
+            requireGroup(nostrGroupId).buildSelfRemoveProposalMessage()
+        }
+
+    /**
      * Remove all local state for a group without sending any proposals.
      * Used after the leave event has already been built.
      */

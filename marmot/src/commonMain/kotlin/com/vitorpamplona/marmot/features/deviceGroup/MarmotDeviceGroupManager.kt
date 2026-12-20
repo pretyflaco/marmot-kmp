@@ -105,7 +105,7 @@ import kotlin.concurrent.Volatile
  * flips. Every Commit here is staged ([MlsGroupManager.StagedCommit]): the caller publishes it, then
  * [applyStaged] (publish-before-apply). App events for siblings go out as [OutboundGroupEvent]s in the
  * device group: returned by the call that makes them, or, for answers to inbound traffic, queued in
- * [drainOutbox].
+ * the durable device-group outbox ([peekOutbox] / [ackOutbox], or legacy [drainOutbox]).
  */
 class MarmotDeviceGroupManager internal constructor(
     private val signer: NostrSigner,
@@ -120,6 +120,7 @@ class MarmotDeviceGroupManager internal constructor(
     private val client: String = "",
     private val platform: String = "",
     private val workStore: DeviceGroupWorkStore = InMemoryDeviceGroupWorkStore(),
+    private val outboxStore: DeviceGroupOutboxStore = InMemoryDeviceGroupOutboxStore(),
 ) {
     /** The device group of [manager], as its config sets it up. Call [start] before use. */
     constructor(manager: MarmotManager, config: MarmotDeviceGroupConfig) :
@@ -136,6 +137,7 @@ class MarmotDeviceGroupManager internal constructor(
             config.client,
             config.platform,
             config.workStore,
+            config.outboxStore,
         )
 
     /** Linking only, over a bare [MlsGroupManager], with this device's slot given. */
@@ -153,6 +155,10 @@ class MarmotDeviceGroupManager internal constructor(
     private var cached: DeviceGroupTrust? = null
 
     private val outbox = ArrayList<OutboundGroupEvent>()
+
+    @Volatile
+    private var outboxLoaded = false
+    private val outboxLoadLock = Mutex()
 
     /**
      * One device-group operation at a time. [refresh] runs after every kind:445 of every group,
@@ -193,6 +199,7 @@ class MarmotDeviceGroupManager internal constructor(
         cached = trustStore.load() ?: DeviceGroupTrust(ownSlot)
         m?.keyPackageRotationManager?.leafComponents = { key -> ownTagComponents(key) }
         loadWork()
+        loadOutbox()
     }
 
     suspend fun trust(): DeviceGroupTrust = cached ?: (trustStore.load() ?: DeviceGroupTrust(ownSlot)).also { cached = it }
@@ -239,7 +246,78 @@ class MarmotDeviceGroupManager internal constructor(
 
     suspend fun roster(): DeviceRosterV1? = trust().trustedNostrGroupId?.let { groupManager.getGroup(it) }?.let { DeviceRosterRules.rosterOf(it.view().extensions) }
 
-    /** The answers queued for inbound traffic (hand-offs for requests): publish them in the device group. */
+    private suspend fun loadOutbox() {
+        if (outboxLoaded) return
+        outboxLoadLock.withLock {
+            if (outboxLoaded) return
+            val persisted =
+                try {
+                    outboxStore.load()
+                } catch (e: Exception) {
+                    if (e is CancellationException) throw e
+                    Log.w(TAG, "unreadable device-group outbox; starting without it", e)
+                    null
+                }
+            if (persisted != null) {
+                persisted.events.forEach { entry ->
+                    if (outbox.none { it.signedEvent.id == entry.signedEvent.id }) {
+                        outbox.add(entry)
+                    }
+                }
+            }
+            outboxLoaded = true
+        }
+    }
+
+    private suspend fun enqueueOutbox(events: List<OutboundGroupEvent>) {
+        if (events.isEmpty()) return
+        loadOutbox()
+        val updated = outbox.toMutableList()
+        var added = false
+        for (event in events) {
+            if (updated.none { it.signedEvent.id == event.signedEvent.id }) {
+                updated.add(event)
+                added = true
+            }
+        }
+        if (!added) return
+        outboxStore.save(DeviceGroupOutbox(updated))
+        outbox.clear()
+        outbox.addAll(updated)
+    }
+
+    /**
+     * Pending answers and proposals queued for the device group (`marmot-kmp#32`), in FIFO order,
+     * without removing them. Callers using a durable [DeviceGroupOutboxStore] should persist or
+     * publish these events and remove only acknowledged ids via [ackOutbox].
+     */
+    suspend fun peekOutbox(): List<OutboundGroupEvent> =
+        lock.withLock {
+            loadOutbox()
+            outbox.toList()
+        }
+
+    /**
+     * Removes pending outbox entries whose `signedEvent.id` is in [eventIds] and persists the
+     * updated outbox to [DeviceGroupOutboxStore].
+     */
+    suspend fun ackOutbox(eventIds: Collection<HexKey>) {
+        if (eventIds.isEmpty()) return
+        lock.withLock {
+            loadOutbox()
+            val acked = eventIds.toSet()
+            val remaining = outbox.filterNot { it.signedEvent.id in acked }
+            if (remaining.size == outbox.size) return@withLock
+            outboxStore.save(DeviceGroupOutbox(remaining))
+            outbox.clear()
+            outbox.addAll(remaining)
+        }
+    }
+
+    /**
+     * Legacy synchronous drain that returns queued events and clears only the in-memory list.
+     * Prefer [peekOutbox] + [ackOutbox] when using a durable [DeviceGroupOutboxStore].
+     */
     fun drainOutbox(): List<OutboundGroupEvent> = outbox.toList().also { outbox.clear() }
 
     // =================================================================================================
@@ -1279,7 +1357,7 @@ class MarmotDeviceGroupManager internal constructor(
         inventoryExpiresAt = 0
         Log.d(TAG) { "moved this device to device group ${move.nostrGroupId.take(8)}" }
         // Destination activation broadcasts the small state and asks the new siblings for theirs.
-        if (manager != null) outbox.addAll(broadcastDue(TimeUtils.now(), start = true))
+        if (manager != null) broadcastDueInternal(TimeUtils.now(), start = true, persistToOutbox = true)
     }
 
     /** Whether this device waits to make a move it joined ([DeviceGroupTrust.move]); it answers no pairing Request meanwhile. */
@@ -1648,11 +1726,16 @@ class MarmotDeviceGroupManager internal constructor(
         }
         val kps = keyPackages()
         if (event.id in kps.answeredRequests) return
-        keyPackageStore.save(kps.copy(answeredRequests = (kps.answeredRequests + event.id).takeLast(MAX_ANSWERED)))
         // A suite this device does not run gets no answer: never another suite's KeyPackages.
-        val suite = MlsCiphersuite.fromId(request.ciphersuite)?.takeIf { it.id in supportedCiphersuites() } ?: return
+        val suite = MlsCiphersuite.fromId(request.ciphersuite)?.takeIf { it.id in supportedCiphersuites() }
+        if (suite == null) {
+            keyPackageStore.save(kps.copy(answeredRequests = (kps.answeredRequests + event.id).takeLast(MAX_ANSWERED)))
+            return
+        }
         val packages = issue(sender, request.want, now, suite)
-        if (packages.isNotEmpty()) outbox.addAll(handOff(sender, packages, now))
+        if (packages.isNotEmpty()) enqueueOutbox(handOff(sender, packages, now))
+        val updated = keyPackages()
+        keyPackageStore.save(updated.copy(answeredRequests = (updated.answeredRequests + event.id).takeLast(MAX_ANSWERED)))
     }
 
     private suspend fun onHandOff(
@@ -1984,7 +2067,7 @@ class MarmotDeviceGroupManager internal constructor(
             is WelcomeResult.Joined -> {
                 keyPackageStore.save(keyPackages().let { it.copy(issued = it.issued.filterNot { i -> i.ref == issued.ref }) })
                 // The sibling's original generation, never one derived from this later Add.
-                sw.invitationGeneration?.let { onChatAdmitted(result.nostrGroupId, inheritedGeneration = it, founded = false) }
+                sw.invitationGeneration?.let { onChatAdmittedLocked(result.nostrGroupId, inheritedGeneration = it, founded = false) }
             }
 
             else -> {
@@ -2019,8 +2102,23 @@ class MarmotDeviceGroupManager internal constructor(
         nostrGroupId: HexKey,
         inheritedGeneration: HexKey? = null,
         founded: Boolean,
+    ) = lock.withLock {
+        onChatAdmittedLocked(nostrGroupId, inheritedGeneration, founded)
+    }
+
+    private suspend fun onChatAdmittedLocked(
+        nostrGroupId: HexKey,
+        inheritedGeneration: HexKey? = null,
+        founded: Boolean,
     ) {
-        if (cached == null) start()
+        if (cached == null) {
+            val m = manager
+            if (slot == null && m != null) slot = m.keyPackageRotationManager.getOrCreateSlotDTag(KeyPackageUtils.PRIMARY_SLOT)
+            cached = trustStore.load() ?: DeviceGroupTrust(ownSlot)
+            m?.keyPackageRotationManager?.leafComponents = { key -> ownTagComponents(key) }
+            loadWork()
+            loadOutbox()
+        }
         if (nostrGroupId == trust().trustedNostrGroupId) return
         val group = groupManager.getGroup(nostrGroupId) ?: return
         val mlsId = group.groupId.toHexKey()
@@ -2101,36 +2199,47 @@ class MarmotDeviceGroupManager internal constructor(
     suspend fun broadcastDue(
         now: Long,
         start: Boolean = false,
+    ): List<OutboundGroupEvent> = broadcastDueInternal(now = now, start = start, persistToOutbox = false)
+
+    private suspend fun broadcastDueInternal(
+        now: Long,
+        start: Boolean,
+        persistToOutbox: Boolean,
     ): List<OutboundGroupEvent> {
         if (!trust().trustsDeviceGroup) return emptyList()
         val s = sync()
         if (!start && now - s.lastBroadcast < BROADCAST_INTERVAL_SECS) return emptyList()
-        syncStore.save(s.copy(lastBroadcast = now))
         val out = ArrayList(sendItems(s.items, now))
         if (start) out.add(deviceGroupEvent(SmallStateMessages.BROADCAST_REQUEST_KIND, SmallStateMessages.BROADCAST_REQUEST, now))
+        if (persistToOutbox && out.isNotEmpty()) enqueueOutbox(out)
+        syncStore.save(s.copy(lastBroadcast = now))
         return out
     }
 
     /**
      * Convergence rewound the device group onto another branch: an update this device encrypted on the
      * withdrawn branch may never reach a sibling, and branch selection parks it rather than withdrawing it.
-     * Every item, invitation answers included, is owed again and queued on [drainOutbox]; receivers merge by
-     * version, so an update that does arrive later costs only a duplicate (MDK 0.19.0, mdk#3594).
+     * Every item, invitation answers included, is owed again and queued on the device-group outbox
+     * ([peekOutbox] / [ackOutbox], or legacy [drainOutbox]); receivers merge by version, so an update
+     * that does arrive later costs only a duplicate (MDK 0.19.0, mdk#3594).
      */
     suspend fun onDeviceGroupRewound(
         nostrGroupId: HexKey,
         now: Long = TimeUtils.now(),
     ) {
-        if (!isTrustedDeviceGroup(nostrGroupId)) return
-        outbox.addAll(sendItems(sync().items, now))
+        lock.withLock {
+            if (!isTrustedDeviceGroup(nostrGroupId)) return@withLock
+            enqueueOutbox(sendItems(sync().items, now))
+        }
     }
 
     private suspend fun onBroadcastRequest(now: Long) {
         val s = sync()
         // At most one answering broadcast an hour.
         if (now - s.lastRequestAnswered < REQUEST_ANSWER_INTERVAL_SECS) return
+        val events = sendItems(s.items, now)
+        if (events.isNotEmpty()) enqueueOutbox(events)
         syncStore.save(s.copy(lastRequestAnswered = now, lastBroadcast = now))
-        outbox.addAll(sendItems(s.items, now))
     }
 
     private suspend fun onSmallStateUpdate(event: Event) {
@@ -2154,8 +2263,11 @@ class MarmotDeviceGroupManager internal constructor(
         val m = manager ?: return
         if (!groupManager.isMember(nostrGroupId)) return
         try {
-            outbox.add(m.leaveGroup(nostrGroupId))
+            val event = m.buildLeaveGroupEvent(nostrGroupId)
+            enqueueOutbox(listOf(event))
+            m.completeLeaveGroup(nostrGroupId)
         } catch (e: Exception) {
+            if (e is CancellationException) throw e
             Log.w(TAG, "could not leave $nostrGroupId after a sibling's decline", e)
         }
     }
