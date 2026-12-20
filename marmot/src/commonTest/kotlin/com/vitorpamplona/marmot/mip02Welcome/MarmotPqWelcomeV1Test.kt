@@ -46,7 +46,7 @@ class MarmotPqWelcomeV1Test {
     private val keyPackageRef = ByteArray(48) { 0x33 }
 
     @Test
-    fun `the spec's framing, payload and derivation vector`() {
+    fun `the spec's framing and payload and derivation vector`() {
         val wrapPk = ByteArray(1216) { 0x01 }
         assertEquals("5190abd8de618d6e6a84b1b94fb9db5119e3d5e78a3a9aff47f0b6c420809933", sha256(wrapPk).toHexKey())
         assertEquals("f8300e97ac14843c50965f2334e0ef11e743565f780386a69b7cff9fa7886888", sha256(keyPackageRef).toHexKey())

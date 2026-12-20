@@ -56,7 +56,7 @@ class AccountIdentityProofV3Fixture1Test {
     ) = classicalProof + pqPubKey + pqSignature
 
     @Test
-    fun `fixture 1 reproduces the event id, the TBS and the payload`() {
+    fun `fixture 1 reproduces the event id and the TBS and the payload`() {
         assertEquals("40e1dc0c5dabf496225cf8d8883d1862c899d15c4956c4805d52ec028fca5eee", sha256(pq.publicKey).toHexKey())
         assertEquals(
             "209e3a3219fe0bf441f32e636a8abe454c06f92e62c28807fd51243d31c66861",

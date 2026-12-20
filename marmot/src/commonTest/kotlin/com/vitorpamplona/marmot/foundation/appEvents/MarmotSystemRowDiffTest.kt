@@ -79,7 +79,7 @@ class MarmotSystemRowDiffTest {
     }
 
     @Test
-    fun `a member whose own SelfRemove an admin committed left, attributed to them`() {
+    fun `a member whose own SelfRemove an admin committed left and is attributed to them`() {
         // The usual shape of a leave: Bob proposes SelfRemove, Alice (an admin)
         // commits it. The committer alone reads it as "Alice removed Bob".
         val before = snapshot(members = setOf(alice, bob, carol))
