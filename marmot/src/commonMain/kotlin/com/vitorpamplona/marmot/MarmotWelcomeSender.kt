@@ -146,9 +146,9 @@ class MarmotWelcomeSender(
             // EncryptedGroupSecrets entry, so a batched Welcome is cut down to this invitee's.
             val ref = keyPackage!!.reference()
             val single =
-                requireNotNull(WelcomeInspection.splitPerRecipient(welcomeBytes).firstOrNull { it.first.contentEquals(ref) }) {
+                requireNotNull(WelcomeInspection.extractFor(welcomeBytes, ref)) {
                     "the Welcome holds no secrets for the KeyPackage it is sealed to"
-                }.second
+                }
             return WelcomeDelivery(
                 giftWrapEvent =
                     WelcomeGiftWrap.wrapPqForRecipient(

@@ -159,6 +159,46 @@ class MarmotPostQuantumSuiteTest {
         }
 
     @Test
+    fun aConsumedSecondaryOfASuiteTurnedOffIsDeletedNotRefilledWithTheClassicalSuite() =
+        runBlocking<Unit> {
+            val alice = Member(listOf(1, pq.id))
+            val bob = Member(listOf(1, pq.id))
+            val bobs = bob.publish()
+            alice.manager.createCurrentProfileGroup(nostrGroupId, listOf("wss://relay.invalid"), GroupProfileV1("pq", ""), ciphersuite = pq)
+            val selected = KeyPackageUtils.selectAllForInvite(bobs, bob.pubKey, TimeUtils.now(), alice.manager.inviteCompatibility(nostrGroupId))
+            val (_, welcomes) = alice.manager.addMembers(nostrGroupId, selected, emptyList())
+            assertIs<MarmotIngestResult.JoinedGroup>(bob.manager.ingest(welcomes.single().giftWrapEvent))
+
+            // The Welcome consumed the 0x0020 KeyPackage; then the user turns the suite off.
+            bob.manager.supportedCiphersuites = listOf(1)
+            val rotated = bob.manager.rotateConsumedKeyPackages(emptyList())
+            // "MUST NOT publish 0x0001 into a derived secondary slot" (foundation/key-packages.md).
+            assertTrue(rotated.none { it.dTag() == bobs[1].dTag() }, "nothing is minted into the dropped suite's slot")
+            // The consumed copy is still on the relays, so the slot is deleted like any dropped suite's.
+            val deletion = assertNotNull(bob.manager.droppedCiphersuiteSlotDeletion())
+            assertTrue(deletion.tags.any { it[0] == "a" && it[1].endsWith(":${bobs[1].dTag()}") })
+            bob.manager.confirmDroppedCiphersuiteSlotsDeleted(deletion)
+            assertNull(bob.manager.droppedCiphersuiteSlotDeletion())
+            assertTrue(bob.manager.rotateConsumedKeyPackages(emptyList()).none { it.dTag() == bobs[1].dTag() })
+        }
+
+    @Test
+    fun aStaleSecondaryOfASuiteTurnedOffIsNotReplacedWithTheClassicalSuite() =
+        runBlocking<Unit> {
+            val bob = Member(listOf(1, pq.id), pqIdentity = true)
+            val (primary, secondary) = bob.publish()
+            // The suite goes off and, before the deletion is confirmed, the account's key changes
+            // (a kind 478 adoption): every active slot now carries a stale 0x8011.
+            bob.manager.supportedCiphersuites = listOf(1)
+            bob.manager.pqIdentity = AccountPqIdentity(InMemoryAccountPqSeedStore(), bob.pubKey)
+            val replaced = bob.manager.replaceStaleKeyPackages(emptyList())
+            assertEquals(listOf(primary.dTag()), replaced.map { it.dTag() }, "only the primary is replaced")
+            assertEquals(listOf("0x0001"), replaced.map { it.mlsCiphersuite() })
+            val deletion = assertNotNull(bob.manager.droppedCiphersuiteSlotDeletion(), "the dropped slot is still deleted")
+            assertTrue(deletion.tags.any { it[0] == "a" && it[1].endsWith(":${secondary.dTag()}") })
+        }
+
+    @Test
     fun aClassicalPrimaryIsReplacedWhenTheSuiteIsTurnedOn() =
         runBlocking<Unit> {
             val bob = Member(listOf(1))

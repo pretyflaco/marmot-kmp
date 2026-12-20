@@ -81,6 +81,10 @@ class RatchetTreeReferenceTest {
         assertFalse(RatchetTreeReference.isBlossomFetchUrl("https://blossom.example/${"cd".repeat(32)}", hash))
         assertFalse(RatchetTreeReference.isBlossomFetchUrl("ftp://blossom.example/$hash", hash))
         assertTrue(RatchetTreeReference.isBlossomFetchUrl("http://127.0.0.1:8456/$hash", hash))
+        // A URL with no host names no server.
+        assertFalse(RatchetTreeReference.isBlossomFetchUrl("https:///$hash", hash))
+        // Past 2^30 bytes the padding would overflow: refused, not looped on forever.
+        assertFailsWith<IllegalArgumentException> { RatchetTreeBlob.paddedLen((1 shl 30) + 1) }
     }
 
     @Test

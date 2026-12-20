@@ -23,6 +23,8 @@ package com.vitorpamplona.marmot.appComponents.accountIdentityProof
 import com.vitorpamplona.quartz.nip01Core.core.HexKey
 import com.vitorpamplona.quartz.utils.Log
 import com.vitorpamplona.quartz.utils.TimeUtils
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -167,11 +169,13 @@ class PeerPqKeyPins(
                 try {
                     store?.load()
                 } catch (e: Exception) {
+                    currentCoroutineContext().ensureActive()
                     unavailable = "The post-quantum key pins could not be read: ${e.message}"
                     return@withLock
                 }
-            unavailable = null
-            if (bytes != null) decode(bytes.decodeToString())
+            // A blob in a format this release does not know (a newer one, after a downgrade) fails
+            // closed, and is never overwritten with the empty pins that reading nothing would leave.
+            unavailable = if (bytes == null || decode(bytes.decodeToString())) null else "The post-quantum key pins are in a format this release cannot read"
         }
 
     fun pinFor(account: HexKey): Pin? = pinsFlow.value[account]
@@ -284,6 +288,7 @@ class PeerPqKeyPins(
         mutex.withLock {
             if (unavailable != null) return@withLock emptyList()
             val previous = this.leaves[groupId]
+            val pinsBefore = pinsFlow.value
             val raised = ArrayList<Alert>()
             val next = HashMap<Int, LeafState>()
             // First contact pins every key the account shows in this one observation.
@@ -310,15 +315,32 @@ class PeerPqKeyPins(
                     // without one (an Add lacking v3, marmot#564). A routine replacement of a leaf that
                     // never carried one raises nothing.
                     raised += Alert(leaf.account, AlertKind.DOWNGRADE, source, groupId, pin?.pqPubKeyHash, null, now)
+                    // Reported once: a later Commit that leaves the leaf as it is raises nothing, so a
+                    // dismissed or confirmed downgrade stays so. A key that comes back and goes again alerts again.
+                    next[leaf.leafIndex] = LeafState(leaf.account, null, carried = false)
                 }
             }
+            val leavesChanged = !sameLeaves(previous, next)
             this.leaves = this.leaves + (groupId to next)
-            pruneSupersededUnlocked()
+            // A key no leaf carries any more can only go when some leaf changed.
+            if (leavesChanged) pruneSupersededUnlocked()
             val fresh = raised.filter { r -> alertsFlow.value.none { it.key == r.key } }
             fresh.forEach { raiseUnlocked(it) }
-            persistUnlocked()
+            // Runs after every Commit of every group: the whole state is written only when it changed.
+            if (leavesChanged || fresh.isNotEmpty() || pinsFlow.value != pinsBefore) persistUnlocked()
             fresh
         }
+
+    private fun sameLeaves(
+        a: Map<Int, LeafState>?,
+        b: Map<Int, LeafState>,
+    ): Boolean =
+        a != null &&
+            a.size == b.size &&
+            b.all { (index, leaf) ->
+                val other = a[index]
+                other != null && other.account == leaf.account && other.pqPubKeyHash == leaf.pqPubKeyHash && other.carried == leaf.carried
+            }
 
     /**
      * The user confirmed [observedHash] as one of [account]'s keys: it joins the account's set (null
@@ -350,7 +372,16 @@ class PeerPqKeyPins(
                         )
                 )
         }
-        alertsFlow.value = alertsFlow.value.filterNot { it.account == account && (it.observedHash == observedHash || it.kind == AlertKind.DOWNGRADE) }
+
+        // The alerts for the key confirmed go, and the account's downgrades that no longer hold. A group
+        // whose leaf of the account still carries no key keeps its downgrade until its own answer (with
+        // null, clearing the pins accepts every missing key); one from a KeyPackage is raised again by
+        // the next KeyPackage that still lacks a key.
+        fun stillMissing(alert: Alert) = alert.groupId != null && leaves[alert.groupId]?.values?.any { it.account == account && it.pqPubKeyHash == null } == true
+        alertsFlow.value =
+            alertsFlow.value.filterNot {
+                it.account == account && (it.observedHash == observedHash || (it.kind == AlertKind.DOWNGRADE && !stillMissing(it)))
+            }
         val pin = pinsFlow.value[account]
         if (pin != null) {
             // Leaves of the account elsewhere that show a key still outside the set keep alerting.
@@ -408,6 +439,8 @@ class PeerPqKeyPins(
 
     private suspend fun persistUnlocked() {
         val store = store ?: return
+        // What could not be read is never replaced by what this run holds.
+        if (unavailable != null) return
         try {
             store.save(encode().encodeToByteArray())
         } catch (e: Exception) {
@@ -474,9 +507,10 @@ class PeerPqKeyPins(
             }
         }
 
-    private fun decode(text: String) {
+    /** Reads [text] into this instance; false, changing nothing, when it is not [FORMAT]. */
+    private fun decode(text: String): Boolean {
         val lines = text.split('\n')
-        if (lines.firstOrNull() != FORMAT) return
+        if (lines.firstOrNull() != FORMAT) return false
         val pins = HashMap<HexKey, Pin>()
         val alerts = ArrayList<Alert>()
         val leaves = HashMap<HexKey, HashMap<Int, LeafState>>()
@@ -503,6 +537,7 @@ class PeerPqKeyPins(
         pinsFlow.value = pins
         alertsFlow.value = alerts.takeLast(MAX_ALERTS)
         this.leaves = leaves
+        return true
     }
 
     companion object {

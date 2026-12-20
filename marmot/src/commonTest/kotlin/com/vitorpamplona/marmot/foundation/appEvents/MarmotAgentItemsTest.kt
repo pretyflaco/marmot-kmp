@@ -152,6 +152,19 @@ class MarmotAgentItemsTest {
     }
 
     @Test
+    fun anUnreadableRequestForTheAgentIsSettledByItsRefusal() {
+        val request = example("request-choice").toEvent()
+        // The same request without its details: still for the agent, not readable.
+        val unreadable = Event(request.id, request.pubKey, request.createdAt, request.kind, request.tags.filterNot { it[0] == "details" }.toTypedArray(), request.content, request.sig)
+        assertNull(MarmotAgentRequest.fromEvent(unreadable))
+        val answered = example("approval-answered").toEvent(id = "a5".repeat(32))
+        assertTrue(MarmotAgentVersions.isSettled(unreadable, listOf(answered)), "the agent's notice settles it")
+        // A request with two p tags is for no agent, so nothing settles it.
+        val forNoOne = Event(request.id, request.pubKey, request.createdAt, request.kind, request.tags + arrayOf(arrayOf("p", "c".repeat(64))), request.content, request.sig)
+        assertFalse(MarmotAgentVersions.isSettled(forNoOne, listOf(answered)))
+    }
+
+    @Test
     fun aRequestBuiltHereReadsBack() {
         val agent = placeholders.getValue("agent")
         val item = placeholders.getValue("approval_item")

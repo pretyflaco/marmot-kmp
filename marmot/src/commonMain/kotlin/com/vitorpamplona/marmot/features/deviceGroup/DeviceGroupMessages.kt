@@ -197,6 +197,51 @@ class PrivateKeyPackageHandOff(
         const val VERSION = 1
         const val MAX_KEY_PACKAGES = 20
 
+        /**
+         * The raw payload a sender caps each hand-off at, 28 KiB (`device-group.md`, "a sender SHOULD
+         * cap each `PrivateKeyPackageHandOffV1` binary payload"): about 51 KB once encrypted as a kind
+         * 445, under the 64 KiB a conservative relay takes. MDK's `MAX_HAND_OFF_RAW_BYTES`.
+         */
+        const val MAX_RAW_BYTES = 28 * 1024
+
+        /** version, from, to. */
+        private const val HEADER_BYTES = 1 + 32 + 32
+
+        /**
+         * [packages] (MLSMessages of one ciphersuite) split into hand-offs of 1 to 20 whose payload
+         * stays within [MAX_RAW_BYTES]; one KeyPackage over it still goes, alone (MDK
+         * `partition_hand_off_batches`). Twenty `0x0001` KeyPackages fit; hybrid post-quantum ones
+         * go about two at a time.
+         */
+        fun batches(packages: List<ByteArray>): List<List<ByteArray>> {
+            val out = ArrayList<List<ByteArray>>()
+            var start = 0
+            while (start < packages.size) {
+                var end = start
+                var payload = 0L
+                while (end < packages.size && end - start < MAX_KEY_PACKAGES) {
+                    val next = payload + packages[end].size
+                    if (end > start && encodedSize(next) > MAX_RAW_BYTES) break
+                    payload = next
+                    end++
+                }
+                out.add(packages.subList(start, end))
+                start = end
+            }
+            return out
+        }
+
+        /** The hand-off's size for a [payload]-byte concatenation: header, RFC 9420 varint, payload. */
+        private fun encodedSize(payload: Long): Long {
+            val prefix =
+                when {
+                    payload < 64 -> 1
+                    payload < 16_384 -> 2
+                    else -> 4
+                }
+            return HEADER_BYTES + prefix + payload
+        }
+
         /** The hand-off, or null unless [content] decodes exactly (each package is checked later, when used). */
         fun parse(content: String): PrivateKeyPackageHandOff? =
             try {

@@ -992,8 +992,22 @@ class KeyPackageRotationManager(
     suspend fun slotsOfDroppedCiphersuites(): Set<String> =
         mutex.withLock {
             val supported = supportedCiphersuites.toSet()
-            activeBundles.filterValues { it.keyPackage.cipherSuite !in supported }.keys
+            // A consumed one too: its slot waits in the pending rotations, its copy still on relays.
+            activeBundles.filterValues { it.keyPackage.cipherSuite !in supported }.keys +
+                pendingRotations.filter { slot -> droppedSuiteOfSlotUnlocked(slot) != null }
         }
+
+    /**
+     * The ciphersuite whose derived secondary slot of this device's primary [dTagSlot] is, when
+     * this device no longer runs it; null for the primary, a slot of a supported suite, and any
+     * other slot. Caller holds the mutex.
+     */
+    private fun droppedSuiteOfSlotUnlocked(dTagSlot: String): MlsCiphersuite? {
+        val primary = namedSlotDTags[KeyPackageUtils.PRIMARY_SLOT] ?: return null
+        return MlsCiphersuite.entries.firstOrNull {
+            it != MlsCiphersuite.DEFAULT && it.id !in supportedCiphersuites && KeyPackageSlots.deriveSuiteSlotHex(primary, it.id) == dTagSlot
+        }
+    }
 
     /**
      * Stop publishing into [slots], whose deletion a relay took: each leaves the active slots and
@@ -1005,9 +1019,10 @@ class KeyPackageRotationManager(
         mutex.withLock {
             var changed = false
             for (slot in slots) {
+                // A consumed slot has no active bundle, only its pending rotation.
+                if (pendingRotations.remove(slot)) changed = true
                 val retired = activeBundles.remove(slot) ?: continue
                 changed = true
-                pendingRotations.remove(slot)
                 val eventIds = eventIdToSlot.entries.filter { it.value == slot }.map { it.key }
                 for (eventId in eventIds) {
                     eventIdToSlot.remove(eventId)
@@ -1030,6 +1045,9 @@ class KeyPackageRotationManager(
      */
     suspend fun ciphersuiteOfSlot(dTagSlot: String): MlsCiphersuite =
         mutex.withLock {
+            // Never 0x0001 into a derived secondary slot ("MUST NOT publish 0x0001 into a derived
+            // secondary slot"): the slot of a suite turned off is deleted, not minted into.
+            droppedSuiteOfSlotUnlocked(dTagSlot)?.let { throw IllegalStateException("slot $dTagSlot belongs to ${it.code}, which this device no longer runs") }
             val primary = namedSlotDTags[KeyPackageUtils.PRIMARY_SLOT] ?: return@withLock MlsCiphersuite.DEFAULT
             supportedCiphersuites
                 .asSequence()

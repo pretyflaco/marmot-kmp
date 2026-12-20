@@ -155,4 +155,39 @@ class RatchetTreeBlobLedgerTest {
             assertContentEquals(key, again.authKey())
             assertEquals(roots, again.roots)
         }
+
+    @Test
+    fun aReleaseDuringAMaintenancePassIsKept() =
+        runTest {
+            val ledger = RatchetTreeBlobLedger(InMemoryRatchetTreeBlobLedgerStore())
+            val hosts =
+                object : RatchetTreeBlobs by FakeHosts() {
+                    var during: (suspend () -> Unit)? = null
+
+                    override suspend fun holds(
+                        serverRoot: String,
+                        blobSha256: String,
+                    ): Boolean {
+                        // The endpoints are called without the ledger's lock: a delivery is released meanwhile.
+                        during?.invoke()
+                        during = null
+                        return true
+                    }
+                }
+            ledger.add(RatchetTreeBlobRecord.of(blob, hash, roots, key, t0))
+            val until = t0 + 40L * 24 * 3600
+            hosts.during = { ledger.released(hash, until) }
+            ledger.maintain(hosts, now = t0 + 1)
+            assertEquals(until, ledger.all().single().availableUntil, "the release is not overwritten by the pass")
+        }
+
+    @Test
+    fun aLedgerThatCannotBeReadIsNotOverwritten() =
+        runTest {
+            val store = InMemoryRatchetTreeBlobLedgerStore()
+            store.save("{not json")
+            val ledger = RatchetTreeBlobLedger(store)
+            ledger.add(RatchetTreeBlobRecord.of(blob, hash, roots, key, t0))
+            assertEquals("{not json", store.load(), "every other blob's deletion key is still there to recover")
+        }
 }

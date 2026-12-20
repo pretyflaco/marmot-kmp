@@ -213,4 +213,49 @@ class PeerPqKeyPinsTest {
             assertNotNull(pins.unavailableReason)
             assertFailsWith<IllegalStateException> { pins.checkKeyPackage(bob, k1) }
         }
+
+    @Test
+    fun aDismissedDowngradeStaysDismissedOnTheNextCommit() =
+        runTest {
+            val pins = PeerPqKeyPins(null, me)
+            pins.scanGroup(group, listOf(PeerPqKeyPins.LeafObservation(1, bob, k1)), PeerPqKeyPins.AlertSource.COMMIT)
+            val dropped = pins.scanGroup(group, listOf(PeerPqKeyPins.LeafObservation(1, bob, null)), PeerPqKeyPins.AlertSource.COMMIT).single()
+            pins.dismiss(dropped)
+            // The next Commit leaves bob's leaf as it is: nothing is raised again.
+            assertTrue(pins.scanGroup(group, listOf(PeerPqKeyPins.LeafObservation(1, bob, null)), PeerPqKeyPins.AlertSource.COMMIT).isEmpty())
+            assertTrue(pins.alertsFor(group).isEmpty())
+            // Clearing the pins accepts the downgrade too.
+            pins.confirm(bob, null)
+            assertTrue(pins.scanGroup(group, listOf(PeerPqKeyPins.LeafObservation(1, bob, null)), PeerPqKeyPins.AlertSource.COMMIT).isEmpty())
+            // A leaf that gets a key back and loses it again alerts again.
+            pins.scanGroup(group, listOf(PeerPqKeyPins.LeafObservation(1, bob, k1)), PeerPqKeyPins.AlertSource.COMMIT)
+            assertEquals(
+                PeerPqKeyPins.AlertKind.DOWNGRADE,
+                pins.scanGroup(group, listOf(PeerPqKeyPins.LeafObservation(1, bob, null)), PeerPqKeyPins.AlertSource.COMMIT).single().kind,
+            )
+        }
+
+    @Test
+    fun confirmingANewKeyKeepsTheAccountsDowngradeAlertsElsewhere() =
+        runTest {
+            val pins = PeerPqKeyPins(null, me)
+            pins.scanGroup(group, listOf(PeerPqKeyPins.LeafObservation(1, bob, k1)), PeerPqKeyPins.AlertSource.COMMIT)
+            val dropped = pins.scanGroup(group, listOf(PeerPqKeyPins.LeafObservation(1, bob, null)), PeerPqKeyPins.AlertSource.COMMIT).single()
+            assertNotNull(pins.checkKeyPackage(bob, k2))
+            pins.confirm(bob, k2)
+            assertEquals(listOf(dropped.key), pins.alerts.value.map { it.key }, "the downgrade in the group is still shown")
+        }
+
+    @Test
+    fun aStoreInAFormatThisReleaseCannotReadIsNotOverwritten() =
+        runTest {
+            val store = InMemoryPeerPqKeyPinStore()
+            val future = "marmot-pq-pins-v2\nP\t${bob}\t${k1}\t1\t1\n".encodeToByteArray()
+            store.save(future)
+            val pins = PeerPqKeyPins(store, me).also { it.restore() }
+            assertNotNull(pins.unavailableReason, "an unknown format fails closed")
+            assertFailsWith<IllegalStateException> { pins.checkKeyPackage(bob, k2) }
+            pins.scanGroup(group, listOf(PeerPqKeyPins.LeafObservation(1, bob, k2)), PeerPqKeyPins.AlertSource.COMMIT)
+            assertTrue(store.load()!!.contentEquals(future), "the stored pins are left as they were")
+        }
 }

@@ -1566,7 +1566,7 @@ class MarmotDeviceGroupManager internal constructor(
         packages: List<ByteArray>,
         now: Long,
     ): List<OutboundGroupEvent> =
-        packages.chunked(PrivateKeyPackageHandOff.MAX_KEY_PACKAGES).map {
+        PrivateKeyPackageHandOff.batches(packages).map {
             deviceGroupEvent(PrivateKeyPackageHandOff.KIND, PrivateKeyPackageHandOff(ownSlot, toSlot, it).content(), now)
         }
 
@@ -1599,6 +1599,14 @@ class MarmotDeviceGroupManager internal constructor(
         val listed = leafCiphersuites()
         val supported = supportedCiphersuites()
         val ownKey = ownPqKeyOrNull()
+        // Stock per (sibling, suite), read once: each entry decodes its bundle, and a pass issues to
+        // distinct pairs, so no issue below changes another pair's count.
+        val stocks =
+            keyPackages()
+                .issued
+                .filter { now < it.halfway && it.carriesKey(ownKey) }
+                .groupingBy { it.toSlot to it.ciphersuite() }
+                .eachCount()
         for (device in roster.devices) {
             if (device.slot == ownSlot || device.slot !in made) continue
             // Stock per (sibling, ciphersuite): 0x0001 always, every other suite both leaves list.
@@ -1606,7 +1614,7 @@ class MarmotDeviceGroupManager internal constructor(
             for (suiteId in suites) {
                 val suite = MlsCiphersuite.fromId(suiteId) ?: continue
                 // One issued under a key this device no longer holds counts toward no stock: the sibling gets fresh ones.
-                val stock = keyPackages().issued.count { it.toSlot == device.slot && now < it.halfway && it.ciphersuite() == suiteId && it.carriesKey(ownKey) }
+                val stock = stocks[device.slot to suiteId] ?: 0
                 if (stock >= STOCK_LOW) continue
                 val packages = issue(device.slot, STOCK_TARGET - stock, now, suite)
                 if (packages.isNotEmpty()) out.addAll(handOff(device.slot, packages, now))
@@ -1624,6 +1632,16 @@ class MarmotDeviceGroupManager internal constructor(
         if (request.to != ownSlot || request.from != sender) return
         // Waiting for the linker's seed: not answered, so the sibling's next request is.
         if (accountPqSeedHoldUntil(now) != null) return
+        // What issuing needs is checked before the request counts as answered, so a device that cannot
+        // issue yet answers the sibling's next request instead of dropping this one: an untagged own
+        // leaf issues nothing (MDK returns there too), and a seed store that cannot answer throws.
+        if (!ownLeafTagged()) return
+        try {
+            checkNotNull(manager).pqKeyPairOrNull()
+        } catch (e: AccountPqSeedUnavailableException) {
+            Log.w(TAG, "A private KeyPackage request waits for the post-quantum seed store", e)
+            return
+        }
         val kps = keyPackages()
         if (event.id in kps.answeredRequests) return
         keyPackageStore.save(kps.copy(answeredRequests = (kps.answeredRequests + event.id).takeLast(MAX_ANSWERED)))
@@ -1664,11 +1682,12 @@ class MarmotDeviceGroupManager internal constructor(
         if (accepted.isNotEmpty()) keyPackageStore.save(kps.copy(held = kps.held + accepted))
     }
 
-    /** Private KeyPackages [slot] handed this device that it can still use. */
+    /** How many usable private KeyPackages this device holds from [slot]; of [ciphersuite] only, when given. */
     suspend fun heldFrom(
         slot: HexKey,
         now: Long,
-    ): Int = keyPackages().held.count { it.fromSlot == slot && now < it.notAfter }
+        ciphersuite: Int? = null,
+    ): Int = keyPackages().held.count { it.fromSlot == slot && now < it.notAfter && (ciphersuite == null || it.ciphersuite() == ciphersuite) }
 
     private suspend fun takeHeld(
         slot: HexKey,
@@ -2157,6 +2176,13 @@ class MarmotDeviceGroupManager internal constructor(
         val siblings = eligibleSiblings(requireAddToAll = true)
         val outClaims = ArrayList<OutboundGroupEvent>()
         val adds = ArrayList<SiblingAdd>()
+        // Read once per pass: (sibling, suite) pairs this device holds a usable KeyPackage for.
+        val stocked =
+            keyPackages()
+                .held
+                .filter { now < it.notAfter }
+                .map { it.fromSlot to it.ciphersuite() }
+                .toSet()
         for (chat in groupManager.activeGroupIds()) {
             if (chat == deviceGroupId) continue
             val group = groupManager.getGroup(chat) ?: continue
@@ -2165,7 +2191,9 @@ class MarmotDeviceGroupManager internal constructor(
             val mlsId = group.groupId.toHexKey()
             for (sibling in siblings) {
                 if (DeviceTagV1.Claim.Device(sibling.slot) in present) continue
-                if (heldFrom(sibling.slot, now) == 0) continue
+                // Only stock of the chat's own suite can make the Add; claiming without it would win the
+                // claim, come back missing, and keep a device that holds the right stock from filling it.
+                if ((sibling.slot to group.cipherSuite.id) !in stocked) continue
                 val live = claims.getOrPut(mlsId to sibling.slot) { HashMap() }
                 live.entries.removeAll { now >= it.value }
                 if (ownSlot !in live) {

@@ -194,4 +194,22 @@ class DeviceGroupMessagesTest {
         assertEquals("""{"v":1}""", DeviceHeartbeat.CONTENT)
         assertEquals(457, DeviceHeartbeat.KIND)
     }
+
+    @Test
+    fun aHandOffIsSplitToTheSpecsRawPayloadCap() {
+        fun sized(n: Int) = ByteArray(n)
+        // 0x0001 KeyPackages: twenty to a hand-off, as before.
+        assertEquals(listOf(20, 10), PrivateKeyPackageHandOff.batches(List(30) { sized(400) }).map { it.size })
+        // Hybrid post-quantum ones (about 11 KB): two to a hand-off, each under 28 KiB.
+        val pq = PrivateKeyPackageHandOff.batches(List(10) { sized(11_000) })
+        assertEquals(List(5) { 2 }, pq.map { it.size })
+        val a = "a".repeat(64)
+        val b = "b".repeat(64)
+        for (batch in pq) {
+            assertTrue(Base64.decode(PrivateKeyPackageHandOff(a, b, batch).content()).size <= PrivateKeyPackageHandOff.MAX_RAW_BYTES)
+        }
+        // One KeyPackage over the cap still goes, alone.
+        assertEquals(listOf(1, 1), PrivateKeyPackageHandOff.batches(listOf(sized(40_000), sized(100))).map { it.size })
+        assertTrue(PrivateKeyPackageHandOff.batches(emptyList()).isEmpty())
+    }
 }

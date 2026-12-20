@@ -103,6 +103,7 @@ import com.vitorpamplona.marmot.protocolCore.MarmotPublishGate
 import com.vitorpamplona.marmot.protocolCore.MarmotPublishObligation
 import com.vitorpamplona.marmot.protocolCore.MarmotPublishObligationStore
 import com.vitorpamplona.marmot.protocolCore.PublishOutcome
+import com.vitorpamplona.mls.codec.TlsWriter
 import com.vitorpamplona.mls.components.AppDataDictionary
 import com.vitorpamplona.mls.components.ComponentsList
 import com.vitorpamplona.mls.group.MlsGroup
@@ -140,6 +141,7 @@ import com.vitorpamplona.quartz.utils.TimeUtils
 import com.vitorpamplona.quartz.utils.concurrent.PlatformLock
 import com.vitorpamplona.quartz.utils.concurrent.withLock
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -149,6 +151,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlin.concurrent.Volatile
 import kotlin.coroutines.cancellation.CancellationException
 import kotlin.io.encoding.Base64
@@ -4056,7 +4059,8 @@ class MarmotManager(
         relays: List<NormalizedRelayUrl>,
         currentProfile: Boolean = true,
     ): List<KeyPackageEvent> {
-        val pendingSlots = keyPackageRotationManager.pendingRotationSlots()
+        // A consumed slot of a suite this device turned off is deleted ([droppedCiphersuiteSlotDeletion]), not refilled.
+        val pendingSlots = keyPackageRotationManager.pendingRotationSlots() - keyPackageRotationManager.slotsOfDroppedCiphersuites()
         if (pendingSlots.isEmpty()) return emptyList()
 
         // Same mint path as the first publication. MIP-00 makes us replace a
@@ -4118,7 +4122,9 @@ class MarmotManager(
                 keyPackageRotationManager.slotsAdvertisingFewerCiphersuites() +
                 // And one minted while a suite this device has since turned off was on: it would still
                 // pair that suite's secondary slot with this device ("Stopping publication").
-                keyPackageRotationManager.slotsAdvertisingDroppedCiphersuites()
+                keyPackageRotationManager.slotsAdvertisingDroppedCiphersuites() -
+                // The slot of a suite turned off is deleted ([droppedCiphersuiteSlotDeletion]), never re-minted.
+                keyPackageRotationManager.slotsOfDroppedCiphersuites()
         return stale.map { slot -> mintKeyPackageEventForSlot(slot, relays, currentProfile = true) } + generateSuiteKeyPackageEvents(relays)
     }
 
@@ -4255,7 +4261,12 @@ class MarmotManager(
         if (conflicts.isNotEmpty()) throw PeerPqKeyUnconfirmedException(conflicts)
     }
 
-    /** Leaf signature key + `0x8011` bytes → its verified key hash ("" for none), so a scan verifies each proof once. */
+    /**
+     * Suite + the whole leaf's hash → its verified key hash ("" for none), so a scan verifies each
+     * proof once. The verdict reads the leaf's credential, its other proofs and its advertisement as
+     * well as its `0x8011`, so the key covers all of it: a KeyPackage that copies another member's
+     * signature key and `0x8011` under its own identity caches nothing for that member's leaf.
+     */
     private val verifiedPqCache = LinkedHashMap<String, String>()
     private val verifiedPqCacheLock = PlatformLock()
 
@@ -4263,8 +4274,8 @@ class MarmotManager(
         leaf: LeafNode,
         suite: MlsCiphersuite,
     ): HexKey? {
-        val entry = AppDataDictionary.fromExtensions(leaf.extensions)?.get(AppComponentIds.ACCOUNT_IDENTITY_PROOF_V3) ?: return null
-        val key = suite.code + ":" + leaf.signatureKey.toHexKey() + ":" + sha256(entry).toHexKey()
+        if (AppDataDictionary.fromExtensions(leaf.extensions)?.get(AppComponentIds.ACCOUNT_IDENTITY_PROOF_V3) == null) return null
+        val key = suite.code + ":" + sha256(TlsWriter().also { leaf.encodeTls(it) }.toByteArray()).toHexKey()
         verifiedPqCacheLock.withLock { verifiedPqCache[key] }?.let { return it.ifEmpty { null } }
         val hash = AccountIdentityProofs.verifiedPqPubKey(leaf, suite)?.let { AccountIdentityProofV3.pqPubKeyHash(it).toHexKey() }
         verifiedPqCacheLock.withLock {
@@ -4461,16 +4472,22 @@ class MarmotManager(
                 return
             }
         heldWelcomesRestored = true
-        for ((groupId, json) in decodeHeldWelcomes(bytes)) {
+        val stored = decodeHeldWelcomes(bytes)
+        for ((groupId, json) in stored) {
             if (groupId in heldWelcomes) continue
             heldWelcomes[groupId] = { reingestHeldWelcome(json) }
             heldWelcomeRumors[groupId] = json
         }
         heldWelcomeGroupsFlow.value = heldWelcomes.keys.toSet()
+        // Held while the store could not be read: written now, beside the ones read back.
+        if (!stored.keys.containsAll(heldWelcomeRumors.keys)) persistHeldWelcomesUnlocked()
     }
 
     private suspend fun persistHeldWelcomesUnlocked() {
         val store = heldWelcomeStore ?: return
+        // Until the store was read, a save would replace the Welcomes held before the restart with
+        // only this run's: they stay in memory, and the write after the first good read has them all.
+        if (!heldWelcomesRestored) return
         try {
             store.save(encodeHeldWelcomes(heldWelcomeRumors))
         } catch (e: Exception) {
@@ -4513,11 +4530,33 @@ class MarmotManager(
                     heldWelcomeGroupsFlow.value = emptySet()
                 }
             }
-        val results = pending.mapValues { (_, retry) -> retry() }
-        // One still held was put back by its own ingest; the store now names only those.
-        heldWelcomesLock.withLock {
-            heldWelcomeRumors.keys.retainAll(heldWelcomes.keys)
-            persistHeldWelcomesUnlocked()
+        val results = LinkedHashMap<HexKey, MarmotIngestResult>()
+        val failed = HashMap<HexKey, suspend () -> MarmotIngestResult>()
+        try {
+            for ((groupId, retry) in pending) {
+                results[groupId] =
+                    try {
+                        retry()
+                    } catch (e: Exception) {
+                        currentCoroutineContext().ensureActive()
+                        // Still held: the next retry tries it again.
+                        failed[groupId] = retry
+                        MarmotIngestResult.Failure("the held Welcome could not be retried: ${e.message}", e)
+                    }
+            }
+        } finally {
+            // One still held was put back by its own ingest; one that threw, or was not reached
+            // before a cancellation, goes back as it was. The store then names only those.
+            withContext(NonCancellable) {
+                heldWelcomesLock.withLock {
+                    for ((groupId, retry) in pending) {
+                        if ((groupId in failed || groupId !in results) && groupId !in heldWelcomes) heldWelcomes[groupId] = retry
+                    }
+                    heldWelcomeGroupsFlow.value = heldWelcomes.keys.toSet()
+                    heldWelcomeRumors.keys.retainAll(heldWelcomes.keys)
+                    persistHeldWelcomesUnlocked()
+                }
+            }
         }
         return results
     }

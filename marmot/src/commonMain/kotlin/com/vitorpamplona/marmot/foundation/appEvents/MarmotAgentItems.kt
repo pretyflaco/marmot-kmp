@@ -264,7 +264,15 @@ object MarmotAgentVersions {
         request: Event,
         events: Collection<Event>,
     ): Boolean {
-        val agent = MarmotAgentRequest.fromEvent(request)?.agent ?: return false
+        // The agent a request is for: exactly one `p` naming an account. One the agent cannot read is
+        // still settled, by its refusal ("A request for the agent that is not readable is still settled").
+        if (request.kind != MarmotAgentRequest.KIND) return false
+        val agent =
+            request.tags
+                .filter { it.isNotEmpty() && it[0] == "p" }
+                .singleOrNull()
+                ?.getOrNull(1)
+                ?.takeIf { isEventId(it) } ?: return false
         return events.any { event ->
             event.pubKey == agent && event.tags.any { it.size >= 2 && it[0] == "settles" && it[1] == request.id }
         }

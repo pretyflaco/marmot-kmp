@@ -24,6 +24,8 @@ import com.vitorpamplona.quartz.nip01Core.core.HexKey
 import com.vitorpamplona.quartz.nip01Core.core.hexToByteArray
 import com.vitorpamplona.quartz.nip01Core.core.toHexKey
 import com.vitorpamplona.quartz.utils.Log
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.Json
@@ -116,11 +118,11 @@ class RatchetTreeBlobLedger(
         val kept: Int,
     )
 
-    suspend fun all(): List<RatchetTreeBlobRecord> = mutex.withLock { read() }
+    suspend fun all(): List<RatchetTreeBlobRecord> = mutex.withLock { read().orEmpty() }
 
     suspend fun add(record: RatchetTreeBlobRecord) =
         mutex.withLock {
-            write(read().filter { it.sha256 != record.sha256 } + record)
+            update { records -> records.filter { it.sha256 != record.sha256 } + record }
         }
 
     /** A delivery naming [sha256] was released with [availableUntil]; the blob stays until the latest. */
@@ -128,7 +130,7 @@ class RatchetTreeBlobLedger(
         sha256: HexKey,
         availableUntil: Long,
     ) = mutex.withLock {
-        write(read().map { if (it.sha256 == sha256 && (it.availableUntil ?: 0) < availableUntil) it.copy(availableUntil = availableUntil) else it })
+        update { records -> records.map { if (it.sha256 == sha256 && (it.availableUntil ?: 0) < availableUntil) it.copy(availableUntil = availableUntil) else it } }
     }
 
     /**
@@ -139,9 +141,9 @@ class RatchetTreeBlobLedger(
         sha256: HexKey,
         blobs: RatchetTreeBlobs,
     ) {
-        val record = mutex.withLock { read().firstOrNull { it.sha256 == sha256 } } ?: return
+        val record = mutex.withLock { read()?.firstOrNull { it.sha256 == sha256 } } ?: return
         val left = deleteEverywhere(record, blobs)
-        mutex.withLock { write(read().filter { it.sha256 != sha256 } + listOfNotNull(left)) }
+        mutex.withLock { update { records -> records.filter { it.sha256 != sha256 } + listOfNotNull(left) } }
     }
 
     /**
@@ -153,14 +155,16 @@ class RatchetTreeBlobLedger(
         blobs: RatchetTreeBlobs,
         now: Long,
     ): Maintenance {
-        val records = mutex.withLock { read() }
+        val records = mutex.withLock { read() } ?: return Maintenance(emptyList(), emptyList(), 0)
         val deleted = mutableListOf<HexKey>()
         val reuploaded = mutableListOf<Pair<HexKey, String>>()
         val keep = mutableListOf<RatchetTreeBlobRecord>()
+        // Roots that still hold a blob this pass tried to delete.
+        val leftRoots = HashMap<HexKey, List<String>>()
         for (record in records) {
             if (now > record.deadline()) {
                 val left = deleteEverywhere(record, blobs)
-                if (left == null) deleted += record.sha256 else keep += left
+                if (left == null) deleted += record.sha256 else keep += left.also { leftRoots[record.sha256] = it.roots }
                 continue
             }
             for (root in record.roots) {
@@ -171,9 +175,19 @@ class RatchetTreeBlobLedger(
             keep += record
         }
         mutex.withLock {
-            // Records added while this pass ran are kept as they are.
-            val seen = records.map { it.sha256 }.toSet()
-            write(keep + read().filter { it.sha256 !in seen })
+            // Applied to the ledger as it is now, not as this pass read it: a release, an add or an
+            // abandon that ran meanwhile (the endpoints were called without the lock) is kept. Only what
+            // this pass did changes: a blob deleted everywhere goes, one still held somewhere keeps those roots.
+            val gone = deleted.toSet()
+            update { current ->
+                current.mapNotNull { record ->
+                    when {
+                        record.sha256 in gone -> null
+                        record.sha256 in leftRoots -> record.copy(roots = record.roots.filter { it in leftRoots.getValue(record.sha256) })
+                        else -> record
+                    }
+                }
+            }
         }
         return Maintenance(deleted, reuploaded, keep.size)
     }
@@ -187,9 +201,19 @@ class RatchetTreeBlobLedger(
         return if (left.isEmpty()) null else record.copy(roots = left)
     }
 
-    private suspend fun read(): List<RatchetTreeBlobRecord> =
+    /**
+     * [transform] of the ledger, written back; nothing is written when the document cannot be read, so
+     * a corrupt one is never replaced by a list that has lost every other blob's deletion key.
+     */
+    private suspend fun update(transform: (List<RatchetTreeBlobRecord>) -> List<RatchetTreeBlobRecord>) {
+        val records = read() ?: return
+        write(transform(records))
+    }
+
+    /** The records, or null when the stored document cannot be read (logged). */
+    private suspend fun read(): List<RatchetTreeBlobRecord>? =
         try {
-            val array = store.load()?.let { Json.parseToJsonElement(it) as? JsonArray }.orEmpty()
+            val array = store.load()?.let { Json.parseToJsonElement(it) as? JsonArray ?: throw IllegalArgumentException("the ledger is not a JSON array") }.orEmpty()
             array.mapNotNull { element ->
                 val o = element as? JsonObject ?: return@mapNotNull null
                 RatchetTreeBlobRecord(
@@ -202,8 +226,9 @@ class RatchetTreeBlobLedger(
                 )
             }
         } catch (e: Exception) {
-            Log.w("RatchetTreeBlobLedger", "could not read the tree blob ledger", e)
-            emptyList()
+            currentCoroutineContext().ensureActive()
+            Log.w("RatchetTreeBlobLedger", "could not read the tree blob ledger; leaving it as it is", e)
+            null
         }
 
     private suspend fun write(records: List<RatchetTreeBlobRecord>) =

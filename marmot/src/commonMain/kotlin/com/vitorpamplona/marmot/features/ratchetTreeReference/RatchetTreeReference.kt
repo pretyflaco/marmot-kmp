@@ -148,7 +148,8 @@ data class RatchetTreeReference(
             if (!(url.startsWith("https://") || url.startsWith("http://"))) return false
             if (url.contains('?') || url.contains('#')) return false
             val slash = url.lastIndexOf('/')
-            if (slash < url.indexOf("://") + 3) return false
+            // A host between `://` and the hash's slash: `https:///<hash>` names no server.
+            if (slash <= url.indexOf("://") + 3) return false
             return url.substring(slash + 1) == blobSha256 && url.substring(0, slash).isNotEmpty()
         }
     }

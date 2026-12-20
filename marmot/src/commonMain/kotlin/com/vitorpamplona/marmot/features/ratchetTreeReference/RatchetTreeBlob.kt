@@ -66,6 +66,8 @@ object RatchetTreeBlob {
      */
     fun paddedLen(length: Int): Int {
         require(length >= 1) { "a ratchet tree is never empty" }
+        // Past 2^30 the next power of two overflows an Int and the loop below would never end.
+        require(length <= 1 shl 30) { "a ratchet tree of $length bytes is too large to seal" }
         if (length <= 32) return 32
         var nextPower = 1
         while (nextPower < length) nextPower = nextPower shl 1

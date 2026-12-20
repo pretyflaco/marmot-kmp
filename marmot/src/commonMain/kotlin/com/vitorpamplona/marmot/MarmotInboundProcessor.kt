@@ -550,6 +550,8 @@ class MarmotInboundProcessor(
                 }
             joinWith(welcomeBytes, bundle, hintNostrGroupId, reference)
         } catch (e: Exception) {
+            // joinWith suspends on a tree blob's fetch: a cancellation there is not a bad Welcome.
+            currentCoroutineContext().ensureActive()
             Log
                 .w("MarmotDbg", "MarmotInboundProcessor.processWelcome: exception ${e.message}", e)
             WelcomeResult.Error("Failed to process Welcome: ${e.message}", e)

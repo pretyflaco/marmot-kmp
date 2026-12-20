@@ -26,6 +26,7 @@ import com.vitorpamplona.mls.codec.TlsWriter
 import com.vitorpamplona.mls.crypto.MlsCipherSuite
 import com.vitorpamplona.mls.framing.MlsMessage
 import com.vitorpamplona.mls.framing.WireFormat
+import com.vitorpamplona.mls.messages.EncryptedGroupSecrets
 import com.vitorpamplona.mls.messages.GroupInfo
 import com.vitorpamplona.mls.messages.GroupSecrets
 import com.vitorpamplona.mls.messages.KeyPackageBundle
@@ -120,13 +121,35 @@ object WelcomeInspection {
         val message = MlsMessage.decodeTls(TlsReader(welcomeBytes))
         require(message.wireFormat == WireFormat.WELCOME) { "Expected a Welcome" }
         val welcome = Welcome.decodeTls(TlsReader(message.payload))
-        return welcome.secrets.map { entry ->
-            val single = Welcome(welcome.cipherSuite, listOf(entry), welcome.encryptedGroupInfo)
-            val payload = TlsWriter()
-            single.encodeTls(payload)
-            val framed = TlsWriter()
-            MlsMessage(MlsMessage.MLS_VERSION_10, WireFormat.WELCOME, payload.toByteArray()).encodeTls(framed)
-            entry.newMember to framed.toByteArray()
-        }
+        return welcome.secrets.map { entry -> entry.newMember to frameSingle(welcome, entry) }
+    }
+
+    /**
+     * [splitPerRecipient]'s Welcome for [keyPackageRef] alone, or null when the Welcome holds no
+     * secrets for it. One invitee's wrap encodes only its own Welcome, so wrapping each of N invitees
+     * copies the shared GroupInfo (which may carry a 1 MiB tree) once each, not N times each; a
+     * Welcome that already holds only that entry is returned as it is.
+     */
+    fun extractFor(
+        welcomeBytes: ByteArray,
+        keyPackageRef: ByteArray,
+    ): ByteArray? {
+        val message = MlsMessage.decodeTls(TlsReader(welcomeBytes))
+        require(message.wireFormat == WireFormat.WELCOME) { "Expected a Welcome" }
+        val welcome = Welcome.decodeTls(TlsReader(message.payload))
+        val entry = welcome.secrets.firstOrNull { it.newMember.contentEquals(keyPackageRef) } ?: return null
+        return if (welcome.secrets.size == 1) welcomeBytes else frameSingle(welcome, entry)
+    }
+
+    private fun frameSingle(
+        welcome: Welcome,
+        entry: EncryptedGroupSecrets,
+    ): ByteArray {
+        val single = Welcome(welcome.cipherSuite, listOf(entry), welcome.encryptedGroupInfo)
+        val payload = TlsWriter()
+        single.encodeTls(payload)
+        val framed = TlsWriter()
+        MlsMessage(MlsMessage.MLS_VERSION_10, WireFormat.WELCOME, payload.toByteArray()).encodeTls(framed)
+        return framed.toByteArray()
     }
 }
