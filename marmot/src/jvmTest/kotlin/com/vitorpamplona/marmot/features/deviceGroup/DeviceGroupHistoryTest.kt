@@ -21,6 +21,7 @@
 package com.vitorpamplona.marmot.features.deviceGroup
 
 import com.vitorpamplona.marmot.OutboundGroupEvent
+import com.vitorpamplona.marmot.appComponents.MessageRetentionV1
 import com.vitorpamplona.marmot.client.ACCEPTING_RELAY
 import com.vitorpamplona.marmot.client.MarmotIngestResult
 import com.vitorpamplona.marmot.client.MarmotManager
@@ -35,6 +36,7 @@ import com.vitorpamplona.marmot.features.accountSync.HistoryKeys
 import com.vitorpamplona.marmot.features.devicePairing.ConfirmedLink
 import com.vitorpamplona.marmot.features.devicePairing.ExistingDevicePairing
 import com.vitorpamplona.marmot.features.devicePairing.NewDevicePairing
+import com.vitorpamplona.marmot.groups.MarmotMessageStore
 import com.vitorpamplona.marmot.mip00KeyPackages.KeyPackageUtils
 import com.vitorpamplona.mls.messages.KeyPackageBundle
 import com.vitorpamplona.quartz.marmot.mip00KeyPackages.KeyPackageEvent
@@ -74,18 +76,32 @@ class DeviceGroupHistoryTest {
         client: String = "",
         platform: String = "",
         relayProvider: (suspend () -> List<String>)? = null,
+        val stateStore: SnapshotStateStore = SnapshotStateStore(),
+        val messageStore: MarmotMessageStore = SnapshotMessageStore(),
+        val bundleStore: SnapshotBundleStore = SnapshotBundleStore(),
+        val trustStore: InMemoryDeviceGroupTrustStore = InMemoryDeviceGroupTrustStore(),
+        val keyPackageStore: InMemoryPrivateKeyPackageStore = InMemoryPrivateKeyPackageStore(),
+        val workStore: DeviceGroupWorkStore = InMemoryDeviceGroupWorkStore(),
     ) {
         val signer = NostrSignerInternal(keys)
         val manager =
             MarmotManager(
                 signer,
-                SnapshotStateStore(),
-                SnapshotMessageStore(),
-                SnapshotBundleStore(),
+                stateStore,
+                messageStore,
+                bundleStore,
                 publisher = ACCEPTING_RELAY,
                 deviceGroupConfig =
                     if (deviceGroups) {
-                        MarmotDeviceGroupConfig(InMemoryDeviceGroupTrustStore(), InMemoryPrivateKeyPackageStore(), relays, relayProvider = relayProvider, client = client, platform = platform)
+                        MarmotDeviceGroupConfig(
+                            trustStore,
+                            keyPackageStore,
+                            relays,
+                            relayProvider = relayProvider,
+                            workStore = workStore,
+                            client = client,
+                            platform = platform,
+                        )
                     } else {
                         null
                     },
@@ -390,4 +406,209 @@ class DeviceGroupHistoryTest {
         val tampered = bundles.first().replaceFirst("x", "y")
         assertTrue(HistoryBundles.parse(tampered, chat, now)!!.events.size < parsed.first().events.size, "an event whose id does not match is left out")
     }
+
+    @Test
+    fun importKeptHistoryDefersWhenRosterIsMissingAndImportsOnceRosterReturns() =
+        runBlocking<Unit> {
+            val s = Scenario()
+            s.upToTheDeliveries()
+            val b = s.b
+            val deviceGroupId = assertNotNull(b.groups.deviceGroupNostrId())
+            val savedDeviceGroupState = assertNotNull(b.manager.groupManager.getGroup(deviceGroupId)).saveState()
+
+            // Join the chat while holding import back so the delivery stays kept.
+            b.groups.beforeHistoryImport = { _, _ -> throw IllegalStateException("defer until roster drops") }
+            s.bJoins()
+            assertEquals(1, b.groups.keptHistoryCount())
+            b.groups.beforeHistoryImport = null
+
+            // Drop in-memory device group so roster() returns null.
+            b.manager.groupManager.removeGroupState(deviceGroupId)
+            assertNull(b.groups.roster())
+
+            // Ingesting a chat event (which triggers deviceGroups.refresh()), calling refresh(), and calling
+            // importKeptHistory() directly must all defer without deleting the kept delivery.
+            val liveFromC = s.c.manager.buildTextMessage(s.chat, "live while roster missing")
+            assertIs<MarmotIngestResult.Message>(b.manager.ingest(liveFromC.outbound.signedEvent))
+            b.groups.refresh()
+            b.groups.importKeptHistory(now, fetch = false)
+            assertEquals(1, b.groups.keptHistoryCount())
+            assertEquals(listOf("live while roster missing"), texts(b, s.chat))
+
+            // Restore the device group state -> roster returns and kept history imports cleanly.
+            b.manager.groupManager.adoptGroup(
+                deviceGroupId,
+                com.vitorpamplona.mls.group.MlsGroup.restore(
+                    savedDeviceGroupState,
+                    com.vitorpamplona.marmot.groups.MarmotGroupPolicy,
+                ),
+            )
+            b.groups.importKeptHistory(now, fetch = false)
+            assertEquals(0, b.groups.keptHistoryCount())
+            assertEquals(listOf("hello from C", "hi from A", "live while roster missing"), texts(b, s.chat))
+        }
+
+    private class FaultyRecordEpochMessageStore(
+        private val inner: SnapshotMessageStore,
+    ) : MarmotMessageStore by inner {
+        var failRecordEpoch = true
+
+        override suspend fun recordEpoch(
+            nostrGroupId: String,
+            innerEventId: String,
+            epoch: Long,
+        ) {
+            if (failRecordEpoch) throw IllegalStateException("transient epoch store failure")
+            inner.recordEpoch(nostrGroupId, innerEventId, epoch)
+        }
+    }
+
+    @Test
+    fun beforeHistoryImportEventsReceivesMetadataPinsWireRetentionAndRetainsDeliveryOnFailure() =
+        runBlocking<Unit> {
+            val keys = KeyPair()
+            val msgBackingB = SnapshotMessageStore()
+            val faultyStoreB = FaultyRecordEpochMessageStore(msgBackingB)
+            val a = Device(keys)
+            val b = Device(keys, messageStore = faultyStoreB)
+            val c = Device(KeyPair(), deviceGroups = false)
+            val chat = "da".repeat(32)
+
+            // Create chat with 60s retention; C sends a message under 60s retention.
+            a.manager.createCurrentProfileGroup(chat, relays, null, retention = MessageRetentionV1(60uL))
+            c.manager.ingest(
+                a.manager
+                    .addMemberInvites(chat, listOf(invite(c)), emptyList())
+                    .second
+                    .single()
+                    .giftWrapEvent,
+            )
+            val sent = c.manager.buildTextMessage(chat, "short retention message")
+            a.manager.ingest(sent.outbound.signedEvent)
+
+            // Change chat retention to 86_400s BEFORE linking/exporting to B.
+            val update = a.manager.setMessageRetention(chat, 86_400uL)
+            c.manager.ingest(update.signedEvent)
+            assertEquals(86_400L, a.manager.retentionSeconds(chat))
+
+            link(a, b)
+            a.ingest(b.groups.topUpSiblings(now))
+            val add = a.groups.addNewDeviceToChats(b.slot(), now).single()
+            c.manager.ingest(add.result.event!!.signedEvent)
+            val deliveries = a.groups.historyDeliveries(now)
+            b.ingest(deliveries)
+
+            val seenItems = ArrayList<HistoryEvent>()
+            b.groups.beforeHistoryImportEvents = { _, items ->
+                seenItems.addAll(items)
+            }
+
+            // B joins the chat while recordEpoch throws -> delivery must stay kept.
+            b.ingest(add.deviceGroupEvents)
+            assertEquals(1, seenItems.size)
+            assertEquals(60L, seenItems.single().retention)
+            assertEquals(1, b.groups.keptHistoryCount())
+            assertTrue(b.groups.drainImportedHistory().isEmpty())
+
+            // Recovery pass succeeds and pins expiry to createdAt + 60L (not 86_400L).
+            faultyStoreB.failRecordEpoch = false
+            b.groups.importKeptHistory(now, fetch = false)
+            assertEquals(0, b.groups.keptHistoryCount())
+            val recordedExpiry = b.manager.messageExpiries(chat)[sent.innerEvent.id]
+            assertEquals(sent.innerEvent.createdAt + 60L, recordedExpiry)
+        }
+
+    private class FaultyWorkStore(
+        private val inner: InMemoryDeviceGroupWorkStore,
+    ) : DeviceGroupWorkStore {
+        var failLoad = true
+
+        override suspend fun load(): DeviceGroupWork? {
+            if (failLoad) throw IllegalStateException("transient work load failure")
+            return inner.load()
+        }
+
+        override suspend fun save(work: DeviceGroupWork) = inner.save(work)
+    }
+
+    @Test
+    fun workLoadFailureNeverAllowsSaveToOverwriteDurableWork() =
+        runBlocking<Unit> {
+            val keys = KeyPair()
+            val a = Device(keys)
+            val b = Device(keys)
+            link(a, b)
+            assertNotNull(a.groups.stageRename(b.slot(), "Desk Phone"))
+            val durableBefore = assertNotNull(a.workStore.load())
+            assertEquals(1, durableBefore.edits.size)
+
+            // Restart A over a transiently failing workStore.load().
+            val faultyWork = FaultyWorkStore(a.workStore as InMemoryDeviceGroupWorkStore)
+            val restarted =
+                Device(
+                    keys,
+                    stateStore = a.stateStore,
+                    messageStore = a.messageStore,
+                    bundleStore = a.bundleStore,
+                    trustStore = a.trustStore,
+                    keyPackageStore = a.keyPackageStore,
+                    workStore = faultyWork,
+                )
+            restarted.manager.restoreAll()
+            restarted.groups.start()
+
+            // Trigger an operation that modifies edits and calls saveWork() while load still fails.
+            restarted.groups.importKeptHistory(now, fetch = false)
+            restarted.groups.stageRename(b.slot(), "Overwritten Label")
+            assertEquals(durableBefore, a.workStore.load(), "durable work must remain intact despite load failure")
+
+            // Once load recovers, durable edits return intact.
+            faultyWork.failLoad = false
+            restarted.groups.refresh()
+            assertNotNull(restarted.groups.stageRename(a.slot(), "Main Laptop"))
+            val recoveredEdits = assertNotNull(a.workStore.load()).edits
+            assertTrue(recoveredEdits.any { it.slot == b.slot() && it.label == "Desk Phone" })
+            assertTrue(recoveredEdits.any { it.slot == a.slot() && it.label == "Main Laptop" })
+        }
+
+    @Test
+    fun resetLocalCopyClearsInMemoryAndPersistedWorkBeforeRelink() =
+        runBlocking<Unit> {
+            val s = Scenario()
+            s.upToTheDeliveries()
+            val b = s.b
+            assertEquals(1, b.groups.keptHistoryCount())
+            assertEquals(
+                1,
+                b.workStore
+                    .load()
+                    ?.kept
+                    ?.size,
+            )
+
+            b.groups.resetLocalCopy()
+            assertEquals(0, b.groups.keptHistoryCount())
+            assertEquals(0, b.groups.owedHistoryCount())
+            assertTrue(b.groups.keptEdits().isEmpty())
+            val cleared = assertNotNull(b.workStore.load())
+            assertTrue(cleared.kept.isEmpty())
+            assertTrue(cleared.owed.isEmpty())
+            assertTrue(cleared.edits.isEmpty())
+            assertTrue(cleared.attachmentKeys.isEmpty())
+
+            // Re-initialize over the same persisted stores: pre-unlink kept deliveries do not return.
+            val bRestarted =
+                Device(
+                    s.keys,
+                    stateStore = b.stateStore,
+                    messageStore = b.messageStore,
+                    bundleStore = b.bundleStore,
+                    trustStore = b.trustStore,
+                    keyPackageStore = b.keyPackageStore,
+                    workStore = b.workStore,
+                )
+            bRestarted.manager.restoreAll()
+            bRestarted.groups.start()
+            assertEquals(0, bRestarted.groups.keptHistoryCount())
+        }
 }

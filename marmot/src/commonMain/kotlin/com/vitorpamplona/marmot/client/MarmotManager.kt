@@ -56,6 +56,7 @@ import com.vitorpamplona.marmot.appComponents.accountIdentityProof.AccountPqSeed
 import com.vitorpamplona.marmot.appComponents.accountIdentityProof.PeerPqKeyPins
 import com.vitorpamplona.marmot.appComponents.accountIdentityProof.PeerPqKeyUnconfirmedException
 import com.vitorpamplona.marmot.client.MarmotGroupImage
+import com.vitorpamplona.marmot.features.accountSync.HistoryEvent
 import com.vitorpamplona.marmot.features.deviceGroup.MarmotDeviceGroupConfig
 import com.vitorpamplona.marmot.features.deviceGroup.MarmotDeviceGroupKinds
 import com.vitorpamplona.marmot.features.deviceGroup.MarmotDeviceGroupManager
@@ -2441,6 +2442,34 @@ class MarmotManager(
         } catch (e: Exception) {
             currentCoroutineContext().ensureActive()
             Log.w("MarmotManager", "Failed to persist Marmot message for $nostrGroupId", e)
+        }
+    }
+
+    /**
+     * Strictly persists an imported [HistoryEvent] for [nostrGroupId], pinning expiry from the
+     * wire-supplied [HistoryEvent.retention] when present (or falling back to [retentionForEpoch]
+     * when omitted) and propagating store failures so the caller retains the delivery for retry.
+     */
+    internal suspend fun persistImportedHistoryEvent(
+        nostrGroupId: HexKey,
+        item: HistoryEvent,
+    ) {
+        val event = item.event
+        messageStore?.appendMessage(nostrGroupId, event.toJson())
+        messageStore?.recordEpoch(nostrGroupId, event.id, item.epoch)
+        rememberMessageEpoch(nostrGroupId, event.id, item.epoch)
+        captureMediaSecret(nostrGroupId, item.epoch)
+        if (requiresSourceAuthority(event.kind)) decideAdminAction(nostrGroupId, event, item.epoch)
+        val retentionSeconds = item.retention ?: retentionForEpoch(nostrGroupId, item.epoch)
+        if (retentionSeconds > 0L) {
+            val expiresAt =
+                if (event.createdAt > Long.MAX_VALUE - retentionSeconds) {
+                    Long.MAX_VALUE
+                } else {
+                    event.createdAt + retentionSeconds
+                }
+            messageStore?.recordExpiry(nostrGroupId, event.id, expiresAt)
+            nextExpiryLock.withLock { nextExpiry[nostrGroupId]?.let { nextExpiry[nostrGroupId] = minOf(it, expiresAt) } }
         }
     }
 

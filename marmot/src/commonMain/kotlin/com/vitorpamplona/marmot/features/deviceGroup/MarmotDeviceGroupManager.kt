@@ -1354,11 +1354,28 @@ class MarmotDeviceGroupManager internal constructor(
      * keeping its chats and account. A later link is a fresh join.
      */
     suspend fun resetLocalCopy() {
-        val t = trust()
-        t.trustedNostrGroupId?.let { discard(it) }
-        saveTrust(DeviceGroupTrust(ownSlot = t.ownSlot, ownRejections = t.ownRejections, firstCheckSlots = t.firstCheckSlots))
-        keyPackageStore.save(PrivateKeyPackages())
-        founding = null
+        lock.withLock {
+            val t = trust()
+            t.trustedNostrGroupId?.let { discard(it) }
+            saveTrust(DeviceGroupTrust(ownSlot = t.ownSlot, ownRejections = t.ownRejections, firstCheckSlots = t.firstCheckSlots))
+            keyPackageStore.save(PrivateKeyPackages())
+            founding = null
+            claims.clear()
+            outbox.clear()
+            inventory = null
+            inventoryClosed = 0
+            inventoryExpiresAt = 0
+            refreshedAt = null
+            workLoadLock.withLock {
+                owedHistories.clear()
+                keptDeliveries.clear()
+                edits.clear()
+                attachmentKeys.clear()
+                imported.clear()
+                workLoaded = true
+            }
+            saveWork()
+        }
     }
 
     private suspend fun discard(nostrGroupId: HexKey) {
@@ -2347,7 +2364,8 @@ class MarmotDeviceGroupManager internal constructor(
     /**
      * Loads the persisted work once. Marked loaded only after the load: marked before it, a second
      * caller arriving while the first was suspended in the store read went on with the empty lists
-     * and could save them over the record.
+     * and could save them over the record. If [workStore.load] throws a non-cancellation error,
+     * [workLoaded] stays false so subsequent [saveWork] calls never overwrite durable state.
      */
     private suspend fun loadWork() {
         if (workLoaded) return
@@ -2358,15 +2376,17 @@ class MarmotDeviceGroupManager internal constructor(
                     workStore.load()
                 } catch (e: Exception) {
                     if (e is CancellationException) throw e
-                    Log.w(TAG, "unreadable device-group work; starting without it", e)
-                    null
+                    Log.w(TAG, "unreadable device-group work; keeping persisted record untouched", e)
+                    return@withLock
                 }
             if (work != null) {
-                owedHistories.addAll(work.owed)
+                work.owed.forEach { if (it !in owedHistories) owedHistories.add(it) }
                 work.kept.forEach { k ->
-                    HistoryDelivery.parse(k.content)?.let { keptDeliveries.add(KeptDelivery(it, k.content, k.key, k.hash, k.readAt, it.bundle)) }
+                    if (keptDeliveries.none { it.content == k.content }) {
+                        HistoryDelivery.parse(k.content)?.let { keptDeliveries.add(KeptDelivery(it, k.content, k.key, k.hash, k.readAt, it.bundle)) }
+                    }
                 }
-                edits.addAll(work.edits)
+                work.edits.forEach { if (it !in edits) edits.add(it) }
                 work.attachmentKeys.forEach { attachmentKeys[it.chat to it.ciphertextSha256] = it.fileKey }
             }
             workLoaded = true
@@ -2374,6 +2394,10 @@ class MarmotDeviceGroupManager internal constructor(
     }
 
     private suspend fun saveWork() {
+        if (!workLoaded) {
+            Log.w(TAG, "skipping device-group work save until initial load succeeds")
+            return
+        }
         val work =
             DeviceGroupWork(
                 owed = owedHistories.toList(),
@@ -2445,6 +2469,13 @@ class MarmotDeviceGroupManager internal constructor(
      */
     @Volatile
     var beforeHistoryImport: (suspend (nostrGroupId: HexKey, events: List<Event>) -> Unit)? = null
+
+    /**
+     * Typed variant of [beforeHistoryImport] that delivers each fresh item's full [HistoryEvent]
+     * metadata (`epoch`, `retention`, `grant`, `keys`). When set, preferred over [beforeHistoryImport].
+     */
+    @Volatile
+    var beforeHistoryImportEvents: (suspend (nostrGroupId: HexKey, events: List<HistoryEvent>) -> Unit)? = null
 
     /** The histories imported since the last call, for the app to show. */
     fun drainImportedHistory(): List<ImportedHistory> = imported.toList().also { imported.clear() }
@@ -2633,8 +2664,12 @@ class MarmotDeviceGroupManager internal constructor(
             return
         }
         val roster = roster()
+        if (roster == null) {
+            if (changed) saveWork()
+            return
+        }
         for (kept in keptDeliveries.toList()) {
-            if (roster?.device(kept.delivery.from) == null) {
+            if (roster.device(kept.delivery.from) == null) {
                 keptDeliveries.remove(kept)
                 changed = true
                 continue
@@ -2693,14 +2728,30 @@ class MarmotDeviceGroupManager internal constructor(
         bundle: HistoryBundles.Parsed,
     ): Boolean {
         val m = manager ?: return true
-        val held = HashSet<HexKey>(m.storedEpochs(nostrGroupId).keys)
-        m.loadStoredMessages(nostrGroupId).forEach { json -> Event.fromJsonOrNull(json)?.let { held.add(it.id) } }
-        val fresh = bundle.events.filter { held.add(it.event.id) }
+        val storedEpochs = m.storedEpochs(nostrGroupId)
+        val storedIds = m.loadStoredMessages(nostrGroupId).mapNotNullTo(HashSet()) { Event.fromJsonOrNull(it)?.id }
+        val storedExpiries = m.messageExpiries(nostrGroupId)
+        val seen = HashSet<HexKey>()
+        val fresh =
+            bundle.events.filter { item ->
+                val id = item.event.id
+                if (!seen.add(id)) return@filter false
+                val completeInStore =
+                    id in storedIds &&
+                        id in storedEpochs &&
+                        (item.retention == null || item.retention <= 0L || id in storedExpiries)
+                !completeInStore
+            }
         if (fresh.isEmpty()) return true
+        val hookEvents = beforeHistoryImportEvents
         val hook = beforeHistoryImport
-        if (hook != null) {
+        if (hookEvents != null || hook != null) {
             try {
-                hook(nostrGroupId, fresh.map { it.event })
+                if (hookEvents != null) {
+                    hookEvents(nostrGroupId, fresh)
+                } else if (hook != null) {
+                    hook(nostrGroupId, fresh.map { it.event })
+                }
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
                 Log.w(TAG, "the app refused ${fresh.size} imported event(s) of ${nostrGroupId.take(8)}; the delivery is kept", e)
@@ -2708,13 +2759,23 @@ class MarmotDeviceGroupManager internal constructor(
             }
         }
         var keysAdded = false
-        fresh.forEach {
-            it.grant?.let { granted -> m.recordImportedModerationVerdict(nostrGroupId, it.event.id, granted) }
-            it.keys.forEach { k ->
+        for (item in fresh) {
+            item.grant?.let { granted -> m.recordImportedModerationVerdict(nostrGroupId, item.event.id, granted) }
+            try {
+                m.persistImportedHistoryEvent(nostrGroupId, item)
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                if (keysAdded) {
+                    while (attachmentKeys.size > MAX_ATTACHMENT_KEYS) attachmentKeys.remove(attachmentKeys.keys.first())
+                    saveWork()
+                }
+                Log.w(TAG, "persisting imported history for ${nostrGroupId.take(8)} failed; the delivery is kept", e)
+                return false
+            }
+            item.keys.forEach { k ->
                 attachmentKeys[nostrGroupId to k.ciphertextSha256] = k.fileKey
                 keysAdded = true
             }
-            m.persistDecryptedMessage(nostrGroupId, it.event.toJson(), it.epoch)
         }
         if (keysAdded) {
             while (attachmentKeys.size > MAX_ATTACHMENT_KEYS) attachmentKeys.remove(attachmentKeys.keys.first())
