@@ -2424,6 +2424,8 @@ class MarmotManager(
         innerEventJson: String,
         parsed: Event?,
         epoch: Long?,
+        retentionSecondsOverride: Long? = null,
+        propagateErrors: Boolean = false,
     ) {
         try {
             messageStore?.appendMessage(nostrGroupId, innerEventJson)
@@ -2438,9 +2440,18 @@ class MarmotManager(
             // Pinned here, at the moment the message enters the log, because
             // this is the last point at which the retention of its delivering
             // epoch is still the group's current retention.
-            parsed?.let { pinExpiry(nostrGroupId, it, epoch) }
+            parsed?.let {
+                pinExpiry(
+                    nostrGroupId = nostrGroupId,
+                    innerEvent = it,
+                    sourceEpoch = epoch,
+                    retentionSecondsOverride = retentionSecondsOverride,
+                    propagateErrors = propagateErrors,
+                )
+            }
         } catch (e: Exception) {
             currentCoroutineContext().ensureActive()
+            if (propagateErrors) throw e
             Log.w("MarmotManager", "Failed to persist Marmot message for $nostrGroupId", e)
         }
     }
@@ -2453,25 +2464,14 @@ class MarmotManager(
     internal suspend fun persistImportedHistoryEvent(
         nostrGroupId: HexKey,
         item: HistoryEvent,
-    ) {
-        val event = item.event
-        messageStore?.appendMessage(nostrGroupId, event.toJson())
-        messageStore?.recordEpoch(nostrGroupId, event.id, item.epoch)
-        rememberMessageEpoch(nostrGroupId, event.id, item.epoch)
-        captureMediaSecret(nostrGroupId, item.epoch)
-        if (requiresSourceAuthority(event.kind)) decideAdminAction(nostrGroupId, event, item.epoch)
-        val retentionSeconds = item.retention ?: retentionForEpoch(nostrGroupId, item.epoch)
-        if (retentionSeconds > 0L) {
-            val expiresAt =
-                if (event.createdAt > Long.MAX_VALUE - retentionSeconds) {
-                    Long.MAX_VALUE
-                } else {
-                    event.createdAt + retentionSeconds
-                }
-            messageStore?.recordExpiry(nostrGroupId, event.id, expiresAt)
-            nextExpiryLock.withLock { nextExpiry[nostrGroupId]?.let { nextExpiry[nostrGroupId] = minOf(it, expiresAt) } }
-        }
-    }
+    ) = persistDecryptedMessage(
+        nostrGroupId = nostrGroupId,
+        innerEventJson = item.event.toJson(),
+        parsed = item.event,
+        epoch = item.epoch,
+        retentionSecondsOverride = item.retention,
+        propagateErrors = true,
+    )
 
     /**
      * The winning edit for every message a set of app events edits.
@@ -3088,14 +3088,25 @@ class MarmotManager(
         nostrGroupId: HexKey,
         innerEvent: Event,
         sourceEpoch: Long?,
+        retentionSecondsOverride: Long? = null,
+        propagateErrors: Boolean = false,
     ) {
-        val seconds = retentionForEpoch(nostrGroupId, sourceEpoch)
+        val seconds = retentionSecondsOverride ?: retentionForEpoch(nostrGroupId, sourceEpoch)
         if (seconds <= 0L) return
         try {
-            val expiresAt = innerEvent.createdAt + seconds
+            val expiresAt =
+                if (innerEvent.createdAt > Long.MAX_VALUE - seconds) {
+                    Long.MAX_VALUE
+                } else {
+                    innerEvent.createdAt + seconds
+                }
             messageStore?.recordExpiry(nostrGroupId, innerEvent.id, expiresAt)
             nextExpiryLock.withLock { nextExpiry[nostrGroupId]?.let { nextExpiry[nostrGroupId] = minOf(it, expiresAt) } }
         } catch (e: Exception) {
+            if (propagateErrors) {
+                currentCoroutineContext().ensureActive()
+                throw e
+            }
             Log.w("MarmotManager", "Failed to pin expiry for ${innerEvent.id} in $nostrGroupId", e)
         }
     }

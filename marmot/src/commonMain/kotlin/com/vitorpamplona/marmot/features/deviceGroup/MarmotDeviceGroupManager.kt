@@ -1141,7 +1141,11 @@ class MarmotDeviceGroupManager internal constructor(
      */
     suspend fun refresh() {
         lock.withLock {
-            if (cached == null) start()
+            if (cached == null) {
+                start()
+            } else if (workLoadFailed) {
+                loadWork()
+            }
             val group = deviceGroup()
             val at = group?.let { "${cached?.trustedNostrGroupId}:${it.epoch}:${it.epochAuthenticator.toHexKey()}" }
             val moved = at == null || at != refreshedAt
@@ -1356,12 +1360,13 @@ class MarmotDeviceGroupManager internal constructor(
     suspend fun resetLocalCopy() {
         lock.withLock {
             val t = trust()
-            t.trustedNostrGroupId?.let { discard(it) }
+            val discarded = t.trustedNostrGroupId
+            discarded?.let { discard(it) }
             saveTrust(DeviceGroupTrust(ownSlot = t.ownSlot, ownRejections = t.ownRejections, firstCheckSlots = t.firstCheckSlots))
             keyPackageStore.save(PrivateKeyPackages())
             founding = null
             claims.clear()
-            outbox.clear()
+            if (discarded != null) outbox.removeAll { it.nostrGroupId == discarded } else outbox.clear()
             inventory = null
             inventoryClosed = 0
             inventoryExpiresAt = 0
@@ -1373,6 +1378,7 @@ class MarmotDeviceGroupManager internal constructor(
                 attachmentKeys.clear()
                 imported.clear()
                 workLoaded = true
+                workLoadFailed = false
             }
             saveWork()
         }
@@ -2359,13 +2365,30 @@ class MarmotDeviceGroupManager internal constructor(
 
     @Volatile
     private var workLoaded = false
+
+    @Volatile
+    private var workLoadFailed = false
     private val workLoadLock = Mutex()
+
+    /** Whether [DeviceGroupWorkStore.load] failed so far (meaning [saveWork] is holding off overwriting durable state). */
+    val isWorkLoadFailed: Boolean
+        get() = workLoadFailed
+
+    /**
+     * Optional notification invoked when reading [workStore] throws a non-cancellation error.
+     * Transient I/O errors recover automatically on a later read; permanently corrupt records can
+     * be cleared explicitly by the host via [clearWork].
+     */
+    @Volatile
+    var onWorkLoadError: ((Throwable) -> Unit)? = null
 
     /**
      * Loads the persisted work once. Marked loaded only after the load: marked before it, a second
      * caller arriving while the first was suspended in the store read went on with the empty lists
      * and could save them over the record. If [workStore.load] throws a non-cancellation error,
-     * [workLoaded] stays false so subsequent [saveWork] calls never overwrite durable state.
+     * [workLoaded] stays false (and [isWorkLoadFailed] becomes true plus [onWorkLoadError] fires)
+     * so subsequent [saveWork] calls never overwrite durable state until a load succeeds or the host
+     * calls [clearWork].
      */
     private suspend fun loadWork() {
         if (workLoaded) return
@@ -2376,7 +2399,9 @@ class MarmotDeviceGroupManager internal constructor(
                     workStore.load()
                 } catch (e: Exception) {
                     if (e is CancellationException) throw e
+                    workLoadFailed = true
                     Log.w(TAG, "unreadable device-group work; keeping persisted record untouched", e)
+                    onWorkLoadError?.invoke(e)
                     return@withLock
                 }
             if (work != null) {
@@ -2389,7 +2414,28 @@ class MarmotDeviceGroupManager internal constructor(
                 work.edits.forEach { if (it !in edits) edits.add(it) }
                 work.attachmentKeys.forEach { attachmentKeys[it.chat to it.ciphertextSha256] = it.fileKey }
             }
+            workLoadFailed = false
             workLoaded = true
+        }
+    }
+
+    /**
+     * Clears in-memory device-group work and resets [workStore] to an empty record, allowing a host
+     * to recover explicitly from a permanently unreadable/corrupt work record signaled via
+     * [onWorkLoadError] / [isWorkLoadFailed].
+     */
+    suspend fun clearWork() {
+        lock.withLock {
+            workLoadLock.withLock {
+                owedHistories.clear()
+                keptDeliveries.clear()
+                edits.clear()
+                attachmentKeys.clear()
+                imported.clear()
+                workLoaded = true
+                workLoadFailed = false
+            }
+            saveWork()
         }
     }
 
@@ -2466,13 +2512,18 @@ class MarmotDeviceGroupManager internal constructor(
      * be fetched yet, to be tried again by the next [importKeptHistory] pass (the app's timer, a
      * [refresh], a new delivery) until it expires a week after it was read. A cancellation
      * propagates. It runs under this manager's lock: it must not call back into this manager.
+     *
+     * **Idempotency:** Implementations must be idempotent. If persisting later in the bundle fails
+     * mid-loop (so the delivery stays kept), any event not yet complete in the message store will
+     * be passed to this hook again on retry.
      */
     @Volatile
     var beforeHistoryImport: (suspend (nostrGroupId: HexKey, events: List<Event>) -> Unit)? = null
 
     /**
      * Typed variant of [beforeHistoryImport] that delivers each fresh item's full [HistoryEvent]
-     * metadata (`epoch`, `retention`, `grant`, `keys`). When set, preferred over [beforeHistoryImport].
+     * metadata (`epoch`, `retention`, `grant`, `keys`). When set, preferred over [beforeHistoryImport],
+     * and carries the same lock and idempotency requirements across mid-loop persistence retries.
      */
     @Volatile
     var beforeHistoryImportEvents: (suspend (nostrGroupId: HexKey, events: List<HistoryEvent>) -> Unit)? = null

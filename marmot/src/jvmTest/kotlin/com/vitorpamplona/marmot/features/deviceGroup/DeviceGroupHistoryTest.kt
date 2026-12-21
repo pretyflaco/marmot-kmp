@@ -36,8 +36,10 @@ import com.vitorpamplona.marmot.features.accountSync.HistoryKeys
 import com.vitorpamplona.marmot.features.devicePairing.ConfirmedLink
 import com.vitorpamplona.marmot.features.devicePairing.ExistingDevicePairing
 import com.vitorpamplona.marmot.features.devicePairing.NewDevicePairing
+import com.vitorpamplona.marmot.groups.MarmotGroupPolicy
 import com.vitorpamplona.marmot.groups.MarmotMessageStore
 import com.vitorpamplona.marmot.mip00KeyPackages.KeyPackageUtils
+import com.vitorpamplona.mls.group.MlsGroup
 import com.vitorpamplona.mls.messages.KeyPackageBundle
 import com.vitorpamplona.quartz.marmot.mip00KeyPackages.KeyPackageEvent
 import com.vitorpamplona.quartz.nip01Core.core.Event
@@ -54,6 +56,7 @@ import kotlin.io.encoding.ExperimentalEncodingApi
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNotEquals
 import kotlin.test.assertNotNull
@@ -438,9 +441,9 @@ class DeviceGroupHistoryTest {
             // Restore the device group state -> roster returns and kept history imports cleanly.
             b.manager.groupManager.adoptGroup(
                 deviceGroupId,
-                com.vitorpamplona.mls.group.MlsGroup.restore(
+                MlsGroup.restore(
                     savedDeviceGroupState,
-                    com.vitorpamplona.marmot.groups.MarmotGroupPolicy,
+                    MarmotGroupPolicy,
                 ),
             )
             b.groups.importKeptHistory(now, fetch = false)
@@ -542,7 +545,7 @@ class DeviceGroupHistoryTest {
             val durableBefore = assertNotNull(a.workStore.load())
             assertEquals(1, durableBefore.edits.size)
 
-            // Restart A over a transiently failing workStore.load().
+            // Restart A over a transiently failing workStore.load(), capturing failure status & callback.
             val faultyWork = FaultyWorkStore(a.workStore as InMemoryDeviceGroupWorkStore)
             val restarted =
                 Device(
@@ -554,21 +557,50 @@ class DeviceGroupHistoryTest {
                     keyPackageStore = a.keyPackageStore,
                     workStore = faultyWork,
                 )
+            var callbackError: Throwable? = null
+            restarted.groups.onWorkLoadError = { callbackError = it }
             restarted.manager.restoreAll()
             restarted.groups.start()
+            assertTrue(restarted.groups.isWorkLoadFailed)
+            assertNotNull(callbackError)
 
             // Trigger an operation that modifies edits and calls saveWork() while load still fails.
             restarted.groups.importKeptHistory(now, fetch = false)
             restarted.groups.stageRename(b.slot(), "Overwritten Label")
             assertEquals(durableBefore, a.workStore.load(), "durable work must remain intact despite load failure")
 
-            // Once load recovers, durable edits return intact.
+            // Once load recovers, durable edits return intact and failure flag clears.
             faultyWork.failLoad = false
             restarted.groups.refresh()
+            assertFalse(restarted.groups.isWorkLoadFailed)
             assertNotNull(restarted.groups.stageRename(a.slot(), "Main Laptop"))
             val recoveredEdits = assertNotNull(a.workStore.load()).edits
             assertTrue(recoveredEdits.any { it.slot == b.slot() && it.label == "Desk Phone" })
             assertTrue(recoveredEdits.any { it.slot == a.slot() && it.label == "Main Laptop" })
+
+            // Permanent decode failure can be cleared explicitly by the host via clearWork().
+            faultyWork.failLoad = true
+            val corruptRestart =
+                Device(
+                    keys,
+                    stateStore = a.stateStore,
+                    messageStore = a.messageStore,
+                    bundleStore = a.bundleStore,
+                    trustStore = a.trustStore,
+                    keyPackageStore = a.keyPackageStore,
+                    workStore = faultyWork,
+                )
+            corruptRestart.manager.restoreAll()
+            corruptRestart.groups.start()
+            assertTrue(corruptRestart.groups.isWorkLoadFailed)
+            faultyWork.failLoad = false
+            corruptRestart.groups.clearWork()
+            assertFalse(corruptRestart.groups.isWorkLoadFailed)
+            assertTrue(
+                assertNotNull(a.workStore.load())
+                    .edits
+                    .isEmpty(),
+            )
         }
 
     @Test
