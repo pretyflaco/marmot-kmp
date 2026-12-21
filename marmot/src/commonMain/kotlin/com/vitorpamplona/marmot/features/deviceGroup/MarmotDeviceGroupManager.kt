@@ -201,6 +201,7 @@ class MarmotDeviceGroupManager internal constructor(
         m?.keyPackageRotationManager?.leafComponents = { key -> ownTagComponents(key) }
         loadWork()
         loadOutbox()
+        reconcilePendingDeclines()
     }
 
     suspend fun trust(): DeviceGroupTrust = cached ?: (trustStore.load() ?: DeviceGroupTrust(ownSlot)).also { cached = it }
@@ -265,6 +266,14 @@ class MarmotDeviceGroupManager internal constructor(
                 outbox = merged
             }
             outboxLoaded = true
+        }
+    }
+
+    private suspend fun requireOutboxCapacity(needed: Int) {
+        if (needed <= 0) return
+        loadOutbox()
+        check(outbox.size + needed <= DeviceGroupOutbox.MAX_EVENTS) {
+            "Device-group outbox capacity exceeded (max=${DeviceGroupOutbox.MAX_EVENTS})"
         }
     }
 
@@ -1627,19 +1636,24 @@ class MarmotDeviceGroupManager internal constructor(
 
     // ---- private KeyPackages -------------------------------------------------------------------------
 
-    private suspend fun issue(
+    private data class PreparedIssuedKeyPackages(
+        val updatedStore: PrivateKeyPackages,
+        val messages: List<ByteArray>,
+    )
+
+    private suspend fun prepareIssued(
         toSlot: HexKey,
         count: Int,
         now: Long,
         ciphersuite: MlsCiphersuite = MlsCiphersuite.DEFAULT,
-    ): List<ByteArray> {
+    ): PreparedIssuedKeyPackages? {
         val m = checkNotNull(manager)
         val kps = keyPackages()
         // The cap is per (sibling, ciphersuite) ("Private KeyPackages").
         val ownKey = ownPqKeyOrNull()
         val room = MAX_PRIVATE_PER_SIBLING - kps.issued.count { it.toSlot == toSlot && now < it.notAfter && it.ciphersuite() == ciphersuite.id && it.carriesKey(ownKey) }
         val n = minOf(count, room)
-        if (n <= 0) return emptyList()
+        if (n <= 0) return null
         val issued = ArrayList<PrivateKeyPackages.Issued>()
         val messages = ArrayList<ByteArray>()
         // A sibling's private KeyPackages carry the account's 0x8011 like the public ones.
@@ -1654,8 +1668,18 @@ class MarmotDeviceGroupManager internal constructor(
             issued.add(PrivateKeyPackages.Issued(toSlot, bundle.keyPackage.reference().toHexKey(), lifetime.notBefore, lifetime.notAfter, now, KeyPackageBundleCodec.encode(bundle)))
             messages.add(mlsMessage(bundle.keyPackage.toTlsBytes()))
         }
-        keyPackageStore.save(kps.copy(issued = kps.issued + issued))
-        return messages
+        return PreparedIssuedKeyPackages(kps.copy(issued = kps.issued + issued), messages)
+    }
+
+    private suspend fun issue(
+        toSlot: HexKey,
+        count: Int,
+        now: Long,
+        ciphersuite: MlsCiphersuite = MlsCiphersuite.DEFAULT,
+    ): List<ByteArray> {
+        val prepared = prepareIssued(toSlot, count, now, ciphersuite) ?: return emptyList()
+        keyPackageStore.save(prepared.updatedStore)
+        return prepared.messages
     }
 
     private fun mlsMessage(keyPackage: ByteArray): ByteArray =
@@ -1752,10 +1776,22 @@ class MarmotDeviceGroupManager internal constructor(
             keyPackageStore.save(kps.copy(answeredRequests = (kps.answeredRequests + event.id).takeLast(MAX_ANSWERED)))
             return
         }
-        val packages = issue(sender, request.want, now, suite)
-        if (packages.isNotEmpty()) enqueueOutbox(handOff(sender, packages, now))
-        val updated = keyPackages()
-        keyPackageStore.save(updated.copy(answeredRequests = (updated.answeredRequests + event.id).takeLast(MAX_ANSWERED)))
+        val prepared = prepareIssued(sender, request.want, now, suite)
+        if (prepared != null) {
+            val batches = PrivateKeyPackageHandOff.batches(prepared.messages)
+            // Verify capacity BEFORE advancing the MLS sender ratchet or persisting issued KeyPackages.
+            requireOutboxCapacity(batches.size)
+            val handoffs =
+                batches.map {
+                    deviceGroupEvent(PrivateKeyPackageHandOff.KIND, PrivateKeyPackageHandOff(ownSlot, sender, it).content(), now)
+                }
+            enqueueOutbox(handoffs)
+            keyPackageStore.save(
+                prepared.updatedStore.copy(answeredRequests = (prepared.updatedStore.answeredRequests + event.id).takeLast(MAX_ANSWERED)),
+            )
+        } else {
+            keyPackageStore.save(kps.copy(answeredRequests = (kps.answeredRequests + event.id).takeLast(MAX_ANSWERED)))
+        }
     }
 
     private suspend fun onHandOff(
@@ -2222,7 +2258,10 @@ class MarmotDeviceGroupManager internal constructor(
         if (!trust().trustsDeviceGroup) return emptyList()
         val s = sync()
         if (!start && now - s.lastBroadcast < BROADCAST_INTERVAL_SECS) return emptyList()
-        val out = ArrayList(sendItems(s.items, now))
+        val updatePayloads = SmallStateMessages.updates(s.items)
+        val needed = updatePayloads.size + (if (start) 1 else 0)
+        if (persistToOutbox) requireOutboxCapacity(needed)
+        val out = ArrayList(updatePayloads.map { deviceGroupEvent(SmallStateMessages.UPDATE_KIND, it, now) })
         if (start) out.add(deviceGroupEvent(SmallStateMessages.BROADCAST_REQUEST_KIND, SmallStateMessages.BROADCAST_REQUEST, now))
         if (persistToOutbox && out.isNotEmpty()) enqueueOutbox(out)
         syncStore.save(s.copy(lastBroadcast = now))
@@ -2242,7 +2281,10 @@ class MarmotDeviceGroupManager internal constructor(
     ) {
         lock.withLock {
             if (!isTrustedDeviceGroup(nostrGroupId)) return@withLock
-            enqueueOutbox(sendItems(sync().items, now))
+            val items = sync().items
+            if (items.isEmpty()) return@withLock
+            requireOutboxCapacity(SmallStateMessages.updates(items).size)
+            enqueueOutbox(sendItems(items, now))
         }
     }
 
@@ -2250,6 +2292,11 @@ class MarmotDeviceGroupManager internal constructor(
         val s = sync()
         // At most one answering broadcast an hour.
         if (now - s.lastRequestAnswered < REQUEST_ANSWER_INTERVAL_SECS) return
+        if (!trust().trustsDeviceGroup || s.items.isEmpty()) {
+            syncStore.save(s.copy(lastRequestAnswered = now, lastBroadcast = now))
+            return
+        }
+        requireOutboxCapacity(SmallStateMessages.updates(s.items).size)
         val events = sendItems(s.items, now)
         if (events.isNotEmpty()) enqueueOutbox(events)
         syncStore.save(s.copy(lastRequestAnswered = now, lastBroadcast = now))
@@ -2286,6 +2333,7 @@ class MarmotDeviceGroupManager internal constructor(
         val m = manager ?: return
         if (!groupManager.isMember(nostrGroupId)) return
         try {
+            requireOutboxCapacity(1)
             m.leaveGroup(nostrGroupId) { event -> enqueueOutbox(listOf(event)) }
         } catch (e: Exception) {
             if (e is CancellationException) throw e

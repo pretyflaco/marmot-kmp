@@ -453,11 +453,76 @@ class DeviceGroupOutboxTest {
                     outboxStore = b.outboxStore,
                 )
             bReloaded.restart()
+            val dgId = assertNotNull(b.groups.deviceGroupNostrId())
+            val ratchetBefore = bReloaded.stateStore.loadSenderRatchet(dgId)?.copyOf()
+            val stateBefore = bReloaded.stateStore.load(dgId)?.copyOf()
+            val issuedBefore =
+                bReloaded.kpStore
+                    .load()
+                    ?.issued
+                    ?.size ?: 0
+
             val kpReq = a.groups.requestKeyPackages(b.slot(), want = 1, now = now + 501)
             assertFailsWith<IllegalStateException> { bReloaded.manager.ingest(kpReq.signedEvent) }
             val peeked = bReloaded.groups.peekOutbox()
             assertEquals(DeviceGroupOutbox.MAX_EVENTS, peeked.size)
             assertTrue(peeked.any { it.marmotMessageId == "e0" })
+            assertContentEquals(ratchetBefore, bReloaded.stateStore.loadSenderRatchet(dgId))
+            assertContentEquals(stateBefore, bReloaded.stateStore.load(dgId))
+            assertEquals(
+                issuedBefore,
+                bReloaded.kpStore
+                    .load()
+                    ?.issued
+                    ?.size ?: 0,
+            )
+
+            // Free one outbox slot and retry -> hand-off now builds and succeeds cleanly.
+            bReloaded.groups.ackOutbox(listOf(peeked.first().signedEvent.id))
+            val kpReqRetry = a.groups.requestKeyPackages(b.slot(), want = 1, now = now + 502)
+            bReloaded.manager.ingest(kpReqRetry.signedEvent)
+            val afterRetry = bReloaded.groups.peekOutbox()
+            assertEquals(DeviceGroupOutbox.MAX_EVENTS, afterRetry.size)
+            val heldBefore =
+                a.kpStore
+                    .load()
+                    ?.held
+                    ?.size ?: 0
+            a.manager.ingest(afterRetry.last().signedEvent)
+            assertTrue(
+                a.kpStore
+                    .load()!!
+                    .held.size > heldBefore,
+            )
+        }
+
+    @Test
+    fun coldRestartReconcilesFailedDeclineWithoutCallingRefresh() =
+        runBlocking<Unit> {
+            val (a, b) = linkedPair()
+            val c = PersistentDevice(KeyPair())
+            c.groups.start()
+
+            val chat = "e5".repeat(32)
+            c.manager.createCurrentProfileGroup(chat, relays, null)
+            val (_, welcomes) = c.manager.addMemberInvites(chat, listOf(invite(a), invite(b)), emptyList())
+            assertIs<MarmotIngestResult.JoinedGroup>(a.manager.ingest(welcomes[0].giftWrapEvent))
+            assertIs<MarmotIngestResult.JoinedGroup>(b.manager.ingest(welcomes[1].giftWrapEvent))
+
+            val failStore = b.outboxStore as FailOnceOutboxStore
+            failStore.failAllSaves = true
+            a.groups.recordLeave(chat, now + 1).forEach { b.manager.ingest(it.signedEvent) }
+            assertTrue(b.manager.groupManager.isMember(chat))
+            assertTrue(b.groups.peekOutbox().isEmpty())
+
+            // Storage recovers and device performs a quiet cold restart without manual refresh() or inbound traffic.
+            failStore.failAllSaves = false
+            b.restart()
+
+            val recoveredOutbox = b.groups.peekOutbox()
+            assertEquals(listOf(chat), recoveredOutbox.map { it.nostrGroupId })
+            assertNull(b.manager.groupManager.getGroup(chat))
+            assertIs<MarmotIngestResult.ProposalStaged>(c.manager.ingest(recoveredOutbox.single().signedEvent))
         }
 
     @Test
