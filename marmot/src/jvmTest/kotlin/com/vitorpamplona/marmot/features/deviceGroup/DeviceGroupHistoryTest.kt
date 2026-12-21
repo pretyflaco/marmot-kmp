@@ -21,6 +21,9 @@
 package com.vitorpamplona.marmot.features.deviceGroup
 
 import com.vitorpamplona.marmot.OutboundGroupEvent
+import com.vitorpamplona.marmot.appComponents.EncryptedMediaPolicyV2
+import com.vitorpamplona.marmot.appComponents.EncryptedMediaReferenceV2
+import com.vitorpamplona.marmot.appComponents.MediaLocatorV2
 import com.vitorpamplona.marmot.appComponents.MessageRetentionV1
 import com.vitorpamplona.marmot.client.ACCEPTING_RELAY
 import com.vitorpamplona.marmot.client.MarmotIngestResult
@@ -50,12 +53,16 @@ import com.vitorpamplona.quartz.nip01Core.signers.eventTemplate
 import com.vitorpamplona.quartz.nip59Giftwrap.rumors.RumorAssembler
 import com.vitorpamplona.quartz.nipC7Chats.ChatEvent
 import com.vitorpamplona.quartz.utils.TimeUtils
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlin.io.encoding.Base64
 import kotlin.io.encoding.ExperimentalEncodingApi
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNotEquals
@@ -525,13 +532,17 @@ class DeviceGroupHistoryTest {
         private val inner: InMemoryDeviceGroupWorkStore,
     ) : DeviceGroupWorkStore {
         var failLoad = true
+        var failSave = false
 
         override suspend fun load(): DeviceGroupWork? {
             if (failLoad) throw IllegalStateException("transient work load failure")
             return inner.load()
         }
 
-        override suspend fun save(work: DeviceGroupWork) = inner.save(work)
+        override suspend fun save(work: DeviceGroupWork) {
+            if (failSave) throw IllegalStateException("transient work save failure")
+            inner.save(work)
+        }
     }
 
     @Test
@@ -642,5 +653,224 @@ class DeviceGroupHistoryTest {
             bRestarted.manager.restoreAll()
             bRestarted.groups.start()
             assertEquals(0, bRestarted.groups.keptHistoryCount())
+        }
+
+    @Test
+    fun malformedKeptDeliveryInWorkStoreFailsLoadWithoutDiscardingRecord() =
+        runBlocking<Unit> {
+            val keys = KeyPair()
+            val seedStore = InMemoryDeviceGroupWorkStore()
+            seedStore.save(
+                DeviceGroupWork(
+                    kept = listOf(DeviceGroupWork.KeptDelivery("not valid json", ByteArray(32), ByteArray(32), now)),
+                    edits = listOf(DeviceGroupWork.KeptEdit("aa".repeat(32), "Kept Name", null, listOf("bb".repeat(8)), emptyList())),
+                ),
+            )
+            val faultyStore = FaultyWorkStore(seedStore).apply { failLoad = false }
+            val a = Device(keys, workStore = faultyStore)
+            var errorCount = 0
+            a.groups.onWorkLoadError = { errorCount++ }
+            a.groups.start()
+            a.groups.refresh()
+
+            assertTrue(a.groups.isWorkLoadFailed)
+            assertEquals(1, errorCount, "onWorkLoadError fires once on failure transition")
+            assertEquals(1, seedStore.load()?.kept?.size, "malformed kept delivery remains untouched in durable store")
+            assertEquals(1, seedStore.load()?.edits?.size)
+
+            // Host can recover explicitly via clearWork(), and failed saves do not clear failure status.
+            faultyStore.failSave = true
+            assertFailsWith<IllegalStateException> { a.groups.clearWork() }
+            assertTrue(a.groups.isWorkLoadFailed)
+            assertEquals(1, seedStore.load()?.kept?.size)
+
+            faultyStore.failSave = false
+            a.groups.clearWork()
+            assertFalse(a.groups.isWorkLoadFailed)
+            assertTrue(
+                seedStore
+                    .load()
+                    ?.kept
+                    .orEmpty()
+                    .isEmpty(),
+            )
+        }
+
+    @Test
+    fun resetLocalCopyPropagatesSaveFailureWithoutClearingInMemoryOrTrustState() =
+        runBlocking<Unit> {
+            val s = Scenario()
+            s.upToTheDeliveries()
+            val backing = s.b.workStore as InMemoryDeviceGroupWorkStore
+            val faulty = FaultyWorkStore(backing).apply { failLoad = false }
+            val b =
+                Device(
+                    s.keys,
+                    stateStore = s.b.stateStore,
+                    messageStore = s.b.messageStore,
+                    bundleStore = s.b.bundleStore,
+                    trustStore = s.b.trustStore,
+                    keyPackageStore = s.b.keyPackageStore,
+                    workStore = faulty,
+                )
+            b.manager.restoreAll()
+            b.groups.start()
+            assertEquals(1, b.groups.keptHistoryCount())
+            val trustedBefore = assertNotNull(b.groups.deviceGroupNostrId())
+
+            faulty.failSave = true
+            assertFailsWith<IllegalStateException> { b.groups.resetLocalCopy() }
+            assertEquals(1, b.groups.keptHistoryCount())
+            assertEquals(trustedBefore, b.groups.deviceGroupNostrId())
+
+            faulty.failSave = false
+            b.groups.resetLocalCopy()
+            assertEquals(0, b.groups.keptHistoryCount())
+            assertNull(b.groups.deviceGroupNostrId())
+            assertTrue(
+                backing
+                    .load()
+                    ?.kept
+                    .orEmpty()
+                    .isEmpty(),
+            )
+        }
+
+    @Test
+    fun attachmentKeySaveFailureKeepsDeliveryAndRecoversWithoutRepeatingImportHook() =
+        runBlocking<Unit> {
+            val keys = KeyPair()
+            val workBackingB = InMemoryDeviceGroupWorkStore()
+            val faultyWorkB = FaultyWorkStore(workBackingB).apply { failLoad = false }
+            val a = Device(keys)
+            val b = Device(keys, workStore = faultyWorkB)
+            val c = Device(KeyPair(), deviceGroups = false)
+            val chat = "db".repeat(32)
+
+            a.manager.createCurrentProfileGroup(chat, relays, null)
+            c.manager.ingest(
+                a.manager
+                    .addMemberInvites(chat, listOf(invite(c)), emptyList())
+                    .second
+                    .single()
+                    .giftWrapEvent,
+            )
+            val mediaBytes = "marmot photo".encodeToByteArray()
+            val encrypted = c.manager.encryptMediaForSend(chat, mediaBytes, "image/jpeg", "marmot.jpg")
+            val reference =
+                EncryptedMediaReferenceV2(
+                    locators = listOf(MediaLocatorV2(EncryptedMediaPolicyV2.INITIAL_LOCATOR_KIND, "https://blossom.invalid/x")),
+                    ciphertextSha256 = encrypted.result.ciphertextSha256,
+                    plaintextSha256 = encrypted.result.plaintextSha256,
+                    nonce = encrypted.result.nonce,
+                    mediaType = "image/jpeg",
+                    filename = "marmot.jpg",
+                )
+            val picture = c.manager.buildMediaMessage(chat, reference, "look", sourceEpoch = encrypted.epoch)
+            a.manager.ingest(picture.outbound.signedEvent)
+
+            link(a, b)
+            a.ingest(b.groups.topUpSiblings(now))
+            val add = a.groups.addNewDeviceToChats(b.slot(), now).single()
+            c.manager.ingest(add.result.event!!.signedEvent)
+            val deliveries = a.groups.historyDeliveries(now)
+            b.ingest(deliveries)
+            assertEquals(1, b.groups.keptHistoryCount())
+
+            var hookCalls = 0
+            b.groups.beforeHistoryImport = { _, _ -> hookCalls++ }
+
+            // Fail saving imported attachment keys after storing event+epoch -> delivery stays kept.
+            faultyWorkB.failSave = true
+            b.ingest(add.deviceGroupEvents)
+            assertEquals(1, hookCalls)
+            assertEquals(1, b.groups.keptHistoryCount())
+            assertNull(b.groups.importedFileKey(chat, reference.ciphertextSha256.toHexKey()))
+            assertTrue(
+                workBackingB
+                    .load()
+                    ?.attachmentKeys
+                    .orEmpty()
+                    .isEmpty(),
+            )
+
+            // Recovery persists the missing attachment keys without re-running beforeHistoryImport!
+            faultyWorkB.failSave = false
+            b.groups.importKeptHistory(now, fetch = false)
+            assertEquals(1, hookCalls, "hook must not re-run when only attachment keys remained unpersisted")
+            assertEquals(0, b.groups.keptHistoryCount())
+            assertNotNull(b.groups.importedFileKey(chat, reference.ciphertextSha256.toHexKey()))
+            assertEquals(1, workBackingB.load()?.attachmentKeys?.size)
+        }
+
+    @Test
+    fun concurrentResetDuringBlobFetchNeverResurrectsPreResetWorkOrKeys() =
+        runBlocking<Unit> {
+            val keys = KeyPair()
+            val a = Device(keys)
+            val b = Device(keys)
+            val c = Device(KeyPair(), deviceGroups = false)
+            val chat = "dc".repeat(32)
+
+            a.manager.createCurrentProfileGroup(chat, relays, null)
+            c.manager.ingest(
+                a.manager
+                    .addMemberInvites(chat, listOf(invite(c)), emptyList())
+                    .second
+                    .single()
+                    .giftWrapEvent,
+            )
+            // Send >200 KB of distinct messages so history spills onto Blossom bundles.
+            val blobs = HashMap<String, ByteArray>()
+            repeat(260) { i ->
+                val msg = c.manager.buildTextMessage(chat, "msg-$i-" + "z".repeat(900))
+                a.manager.ingest(msg.outbound.signedEvent)
+            }
+            a.groups.historyBlobUploader = { bytes ->
+                blobs[HistoryDelivery.hash(bytes).toHexKey()] = bytes
+                listOf("http://127.0.0.1:1/")
+            }
+
+            link(a, b)
+            a.ingest(b.groups.topUpSiblings(now))
+            val add = a.groups.addNewDeviceToChats(b.slot(), now).single()
+            c.manager.ingest(add.result.event!!.signedEvent)
+            val deliveries = a.groups.historyDeliveries(now)
+            assertTrue(blobs.isNotEmpty(), "history should spill onto Blossom bundles")
+            b.ingest(add.deviceGroupEvents)
+            b.ingest(deliveries)
+            assertTrue(b.groups.keptHistoryCount() > 0)
+
+            val fetchEntered = CompletableDeferred<Unit>()
+            val allowFetchComplete = CompletableDeferred<Unit>()
+            b.groups.historyBlobFetcher = { url, _ ->
+                fetchEntered.complete(Unit)
+                allowFetchComplete.await()
+                blobs[url.substringAfterLast('/')]
+            }
+
+            coroutineScope {
+                val importer = launch { b.groups.importKeptHistory(now, fetch = true) }
+                fetchEntered.await()
+                b.groups.resetLocalCopy()
+                allowFetchComplete.complete(Unit)
+                importer.join()
+            }
+
+            assertEquals(0, b.groups.keptHistoryCount())
+            assertTrue(
+                b.workStore
+                    .load()
+                    ?.kept
+                    .orEmpty()
+                    .isEmpty(),
+            )
+            assertTrue(
+                b.workStore
+                    .load()
+                    ?.attachmentKeys
+                    .orEmpty()
+                    .isEmpty(),
+            )
         }
 }
