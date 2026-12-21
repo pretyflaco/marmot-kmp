@@ -50,6 +50,7 @@ data class DeviceGroupOutbox(
     val events: List<OutboundGroupEvent> = emptyList(),
 ) {
     fun encode(): ByteArray {
+        require(events.size <= MAX_EVENTS) { "device-group outbox exceeds max entries ($MAX_EVENTS)" }
         val w = TlsWriter()
         w.putUint8(VERSION)
         w.putOpaqueVarInt(
@@ -81,6 +82,7 @@ data class DeviceGroupOutbox(
             val entries = ArrayList<OutboundGroupEvent>()
             TlsReader(r.readOpaqueVarInt()).let { a ->
                 while (a.hasRemaining) {
+                    require(entries.size < MAX_EVENTS) { "device-group outbox exceeds max entries ($MAX_EVENTS)" }
                     val nostrGroupId = a.readOpaqueVarInt().decodeToString()
                     require(nostrGroupId.isNotEmpty()) { "device-group outbox entry missing nostrGroupId" }
                     val marmotMessageId = a.readOpaqueVarInt().decodeToString()
@@ -105,7 +107,7 @@ data class DeviceGroupOutbox(
                 }
             }
             require(!r.hasRemaining) { "device-group outbox has trailing bytes" }
-            return DeviceGroupOutbox(entries.takeLast(MAX_EVENTS))
+            return DeviceGroupOutbox(entries)
         }
     }
 }

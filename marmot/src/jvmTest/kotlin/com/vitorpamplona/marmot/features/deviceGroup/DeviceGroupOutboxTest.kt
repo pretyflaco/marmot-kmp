@@ -35,6 +35,7 @@ import com.vitorpamplona.marmot.features.devicePairing.ConfirmedLink
 import com.vitorpamplona.marmot.features.devicePairing.ExistingDevicePairing
 import com.vitorpamplona.marmot.features.devicePairing.NewDevicePairing
 import com.vitorpamplona.marmot.mip00KeyPackages.KeyPackageUtils
+import com.vitorpamplona.mls.codec.TlsWriter
 import com.vitorpamplona.quartz.marmot.mip03GroupMessages.GroupEvent
 import com.vitorpamplona.quartz.nip01Core.core.toHexKey
 import com.vitorpamplona.quartz.nip01Core.crypto.KeyPair
@@ -62,11 +63,20 @@ class DeviceGroupOutboxTest {
     private class FailOnceOutboxStore(
         private var persisted: ByteArray? = null,
     ) : DeviceGroupOutboxStore {
+        var failNextLoad: Boolean = false
         var failNextSave: Boolean = false
+        var failAllSaves: Boolean = false
 
-        override suspend fun load(): DeviceGroupOutbox? = persisted?.let(DeviceGroupOutbox::decode)
+        override suspend fun load(): DeviceGroupOutbox? {
+            if (failNextLoad) {
+                failNextLoad = false
+                throw IOException("simulated read failure")
+            }
+            return persisted?.let(DeviceGroupOutbox::decode)
+        }
 
         override suspend fun save(outbox: DeviceGroupOutbox) {
+            if (failAllSaves) throw IOException("simulated persistent disk failure")
             if (failNextSave) {
                 failNextSave = false
                 throw IOException("simulated disk failure")
@@ -343,7 +353,7 @@ class DeviceGroupOutboxTest {
             assertIs<MarmotIngestResult.JoinedGroup>(b.manager.ingest(welcomes[1].giftWrapEvent))
 
             val failStore = b.outboxStore as FailOnceOutboxStore
-            failStore.failNextSave = true
+            failStore.failAllSaves = true
 
             // A declines -> B fails saving SelfRemove -> B MUST retain local MLS group state rather than losing it.
             val leaveUpdate = a.groups.recordLeave(chat, now + 1)
@@ -355,7 +365,8 @@ class DeviceGroupOutboxTest {
             )
             assertTrue(b.groups.peekOutbox().isEmpty())
 
-            // Once storage recovers and admission/sync re-runs, SelfRemove persists and local group is removed cleanly.
+            // Once storage recovers and refresh() runs, SelfRemove persists and local group is removed cleanly.
+            failStore.failAllSaves = false
             val mlsId =
                 b.manager.groupManager
                     .getGroup(chat)!!
@@ -364,17 +375,17 @@ class DeviceGroupOutboxTest {
             val gen = assertNotNull(b.groups.smallState().generations[mlsId])
             assertFalse((b.groups.smallState().held("$mlsId/invite/$gen") as SmallStateItem.Invite).accept)
 
-            b.groups.onChatAdmitted(chat, inheritedGeneration = gen, founded = false)
+            b.groups.refresh()
             assertTrue(b.groups.peekOutbox().isNotEmpty())
             assertTrue(b.manager.groupManager.getGroup(chat) == null)
         }
 
     @Test
-    fun outboxIsCappedAtMaxEventsOnCodecAndRewindEnqueue() =
+    fun outboxRejectsOverflowPastMaxEventsWithoutEvictingUnackedEntries() =
         runBlocking<Unit> {
             val signer = NostrSignerSync(KeyPair())
             val excess =
-                (0 until DeviceGroupOutbox.MAX_EVENTS + 10).map { i ->
+                (0 until DeviceGroupOutbox.MAX_EVENTS + 1).map { i ->
                     val ev =
                         signer.signNormal<GroupEvent>(
                             createdAt = now + i,
@@ -384,11 +395,28 @@ class DeviceGroupOutboxTest {
                         )
                     OutboundGroupEvent(ev, "11".repeat(32), i.toString().padStart(64, '0'), epoch = i.toLong())
                 }
-            val decoded = DeviceGroupOutbox.decode(DeviceGroupOutbox(excess).encode())
-            assertEquals(DeviceGroupOutbox.MAX_EVENTS, decoded.events.size)
-            assertEquals(excess.takeLast(DeviceGroupOutbox.MAX_EVENTS).map { it.marmotMessageId }, decoded.events.map { it.marmotMessageId })
+            assertFailsWith<IllegalArgumentException> { DeviceGroupOutbox(excess).encode() }
 
-            // Pre-fill store to MAX_EVENTS and verify another enqueue preserves the newest MAX_EVENTS entries.
+            // Craft an encoded payload containing MAX_EVENTS + 1 entries -> decode must reject, not truncate.
+            val payloadWriter =
+                TlsWriter().apply {
+                    excess.forEach { entry ->
+                        putOpaqueVarInt(entry.nostrGroupId.encodeToByteArray())
+                        putOpaqueVarInt(entry.marmotMessageId.encodeToByteArray())
+                        putOpaqueVarInt(entry.signedEvent.toJson().encodeToByteArray())
+                        putUint8(1)
+                        putUint64(entry.epoch!!)
+                    }
+                }
+            val oversizedBytes =
+                TlsWriter()
+                    .apply {
+                        putUint8(DeviceGroupOutbox.VERSION)
+                        putOpaqueVarInt(payloadWriter.toByteArray())
+                    }.toByteArray()
+            assertFailsWith<IllegalArgumentException> { DeviceGroupOutbox.decode(oversizedBytes) }
+
+            // Pre-fill store to MAX_EVENTS and verify another enqueue fails closed without dropping e0.
             val keys = KeyPair()
             val a = PersistentDevice(keys)
             val b = PersistentDevice(keys)
@@ -425,17 +453,55 @@ class DeviceGroupOutboxTest {
                     outboxStore = b.outboxStore,
                 )
             bReloaded.restart()
-            bReloaded.groups.requestKeyPackages(a.slot(), want = 1, now = now + 500)
-            // Enqueue one more real event via onKeyPackageRequest -> must stay capped at MAX_EVENTS.
             val kpReq = a.groups.requestKeyPackages(b.slot(), want = 1, now = now + 501)
-            bReloaded.manager.ingest(kpReq.signedEvent)
+            assertFailsWith<IllegalStateException> { bReloaded.manager.ingest(kpReq.signedEvent) }
             val peeked = bReloaded.groups.peekOutbox()
             assertEquals(DeviceGroupOutbox.MAX_EVENTS, peeked.size)
-            assertFalse(peeked.any { it.marmotMessageId == "e0" })
+            assertTrue(peeked.any { it.marmotMessageId == "e0" })
         }
 
     @Test
-    fun resetLocalCopyClearsDeviceGroupOutboxButPreservesPendingChatSelfRemoveAcrossRestart() =
+    fun loadFailureDoesNotMarkOutboxLoadedOrOverwriteDurableEntries() =
+        runBlocking<Unit> {
+            val (a, b) = linkedPair()
+            val kpReq = a.groups.requestKeyPackages(b.slot(), want = 1, now = now + 10)
+            b.manager.ingest(kpReq.signedEvent)
+            val originalJson =
+                b.groups
+                    .peekOutbox()
+                    .single()
+                    .signedEvent
+                    .toJson()
+
+            val store = b.outboxStore as FailOnceOutboxStore
+            val restarted =
+                PersistentDevice(
+                    b.keys,
+                    stateStore = b.stateStore,
+                    messageStore = b.messageStore,
+                    bundleStore = b.bundleStore,
+                    trustStore = b.trustStore,
+                    kpStore = b.kpStore,
+                    syncStore = b.syncStore,
+                    workStore = b.workStore,
+                    outboxStore = store,
+                )
+            restarted.manager.restoreAll()
+            store.failNextLoad = true
+            assertFailsWith<IOException> { restarted.groups.start() }
+
+            // Even if a subsequent call arrives while load fails, the durable store stays intact.
+            store.failNextLoad = true
+            val kpReq2 = a.groups.requestKeyPackages(b.slot(), want = 1, now = now + 20)
+            assertFailsWith<IOException> { restarted.manager.ingest(kpReq2.signedEvent) }
+
+            // Once load succeeds, the original persisted event recovers cleanly.
+            val recovered = restarted.groups.peekOutbox()
+            assertEquals(listOf(originalJson), recovered.map { it.signedEvent.toJson() })
+        }
+
+    @Test
+    fun resetLocalCopyTwiceAndAfterFailedSavePreservesPendingChatSelfRemove() =
         runBlocking<Unit> {
             val (a, b) = linkedPair()
             val c = PersistentDevice(KeyPair())
@@ -456,16 +522,22 @@ class DeviceGroupOutboxTest {
             assertTrue(beforeReset.any { it.nostrGroupId == dgId })
             assertTrue(beforeReset.any { it.nostrGroupId == chat })
 
-            // Reset local copy: device-group entries clear from store, while pending chat SelfRemove survives restart.
+            // Simulated save failure during first reset keeps trust intact so retry filters dgId and preserves chat SelfRemove.
+            (b.outboxStore as FailOnceOutboxStore).failNextSave = true
+            assertFailsWith<IOException> { b.groups.resetLocalCopy() }
             b.groups.resetLocalCopy()
-            val afterReset = b.groups.peekOutbox()
-            assertFalse(afterReset.any { it.nostrGroupId == dgId })
-            assertEquals(1, afterReset.size)
-            assertEquals(chat, afterReset.single().nostrGroupId)
+            val afterFirstReset = b.groups.peekOutbox()
+            assertFalse(afterFirstReset.any { it.nostrGroupId == dgId })
+            assertEquals(listOf(chat), afterFirstReset.map { it.nostrGroupId })
+
+            // Second reset (when trustedNostrGroupId is already null) must still keep the pending chat SelfRemove.
+            b.groups.resetLocalCopy()
+            val afterSecondReset = b.groups.peekOutbox()
+            assertEquals(afterFirstReset.map { it.signedEvent.toJson() }, afterSecondReset.map { it.signedEvent.toJson() })
 
             b.restart()
             val afterRestart = b.groups.peekOutbox()
-            assertEquals(afterReset.map { it.signedEvent.toJson() }, afterRestart.map { it.signedEvent.toJson() })
+            assertEquals(afterFirstReset.map { it.signedEvent.toJson() }, afterRestart.map { it.signedEvent.toJson() })
             assertIs<MarmotIngestResult.ProposalStaged>(c.manager.ingest(afterRestart.single().signedEvent))
         }
 }

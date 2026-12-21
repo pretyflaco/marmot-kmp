@@ -1443,6 +1443,8 @@ class MlsGroupManager(
      * Variant of [leaveGroup] that invokes [beforeRemove] while holding [mutex] after building the
      * standalone SelfRemove proposal and before deleting local MLS state, allowing a caller to
      * durably persist the signed event atomically before local state is discarded.
+     *
+     * [beforeRemove] executes while holding [mutex] and MUST NOT re-enter [MlsGroupManager].
      */
     internal suspend fun leaveGroup(
         nostrGroupId: HexKey,

@@ -251,14 +251,7 @@ class MarmotDeviceGroupManager internal constructor(
         if (outboxLoaded) return
         outboxLoadLock.withLock {
             if (outboxLoaded) return
-            val persisted =
-                try {
-                    outboxStore.load()
-                } catch (e: Exception) {
-                    if (e is CancellationException) throw e
-                    Log.w(TAG, "unreadable device-group outbox; starting without it", e)
-                    null
-                }
+            val persisted = outboxStore.load()
             if (persisted != null) {
                 val merged = outbox.toMutableList()
                 persisted.events.forEach { entry ->
@@ -266,7 +259,10 @@ class MarmotDeviceGroupManager internal constructor(
                         merged.add(entry)
                     }
                 }
-                outbox = merged.takeLast(DeviceGroupOutbox.MAX_EVENTS)
+                check(merged.size <= DeviceGroupOutbox.MAX_EVENTS) {
+                    "Device-group outbox capacity exceeded on load (max=${DeviceGroupOutbox.MAX_EVENTS})"
+                }
+                outbox = merged
             }
             outboxLoaded = true
         }
@@ -284,9 +280,11 @@ class MarmotDeviceGroupManager internal constructor(
             }
         }
         if (!added) return
-        val bounded = updated.takeLast(DeviceGroupOutbox.MAX_EVENTS)
-        outboxStore.save(DeviceGroupOutbox(bounded))
-        outbox = bounded
+        check(updated.size <= DeviceGroupOutbox.MAX_EVENTS) {
+            "Device-group outbox capacity exceeded (max=${DeviceGroupOutbox.MAX_EVENTS})"
+        }
+        outboxStore.save(DeviceGroupOutbox(updated))
+        outbox = updated
     }
 
     /**
@@ -1236,6 +1234,7 @@ class MarmotDeviceGroupManager internal constructor(
             afterRosterChange(rosterMoved = moved)
             refreshedAt = at
             checkMove()
+            reconcilePendingDeclines()
             // A delivery read before its chat's Welcome imports once the chat is held.
             if (keptDeliveries.isNotEmpty()) importKeptHistory(TimeUtils.now(), fetch = false)
         }
@@ -1444,21 +1443,19 @@ class MarmotDeviceGroupManager internal constructor(
         lock.withLock {
             val t = trust()
             val discarded = t.trustedNostrGroupId
+            loadOutbox()
+            // Drop stale traffic for the discarded device group, but keep pending ordinary-chat
+            // SelfRemove proposals whose local MLS state was already removed during applyDecline.
+            // Persist before clearing trust so a failed save or retry never loses the filter key.
+            val kept = if (discarded != null) outbox.filterNot { it.nostrGroupId == discarded } else outbox
+            if (kept.size != outbox.size) {
+                outboxStore.save(DeviceGroupOutbox(kept))
+                outbox = kept
+            }
             discarded?.let { discard(it) }
             saveTrust(DeviceGroupTrust(ownSlot = t.ownSlot, ownRejections = t.ownRejections, firstCheckSlots = t.firstCheckSlots))
             keyPackageStore.save(PrivateKeyPackages())
             founding = null
-            loadOutbox()
-            // Drop stale traffic for the discarded device group, but keep pending ordinary-chat
-            // SelfRemove proposals whose local MLS state was already removed during applyDecline.
-            val kept =
-                if (discarded != null) {
-                    outbox.filterNot { it.nostrGroupId == discarded }
-                } else {
-                    emptyList()
-                }
-            outboxStore.save(DeviceGroupOutbox(kept))
-            outbox = kept
         }
     }
 
@@ -2272,6 +2269,16 @@ class MarmotDeviceGroupManager internal constructor(
         for (d in declines) {
             if (s.generations[d.chat] != d.generation) continue
             nostrIdOf(d.chat)?.let { applyDecline(it) }
+        }
+    }
+
+    private suspend fun reconcilePendingDeclines() {
+        if (manager == null) return
+        val s = sync()
+        for ((mlsId, gen) in s.generations) {
+            if ((s.held("$mlsId/invite/$gen") as? SmallStateItem.Invite)?.accept == false) {
+                nostrIdOf(mlsId)?.let { applyDecline(it) }
+            }
         }
     }
 
