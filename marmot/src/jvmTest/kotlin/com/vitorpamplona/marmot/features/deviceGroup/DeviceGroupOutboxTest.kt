@@ -91,7 +91,7 @@ class DeviceGroupOutboxTest {
         val messageStore: SnapshotMessageStore = SnapshotMessageStore(),
         val bundleStore: SnapshotBundleStore = SnapshotBundleStore(),
         val trustStore: InMemoryDeviceGroupTrustStore = InMemoryDeviceGroupTrustStore(),
-        val kpStore: InMemoryPrivateKeyPackageStore = InMemoryPrivateKeyPackageStore(),
+        val kpStore: PrivateKeyPackageStore = InMemoryPrivateKeyPackageStore(),
         val syncStore: InMemoryAccountSyncStore = InMemoryAccountSyncStore(),
         val workStore: InMemoryDeviceGroupWorkStore = InMemoryDeviceGroupWorkStore(),
         val outboxStore: DeviceGroupOutboxStore = FailOnceOutboxStore(),
@@ -604,5 +604,59 @@ class DeviceGroupOutboxTest {
             val afterRestart = b.groups.peekOutbox()
             assertEquals(afterFirstReset.map { it.signedEvent.toJson() }, afterRestart.map { it.signedEvent.toJson() })
             assertIs<MarmotIngestResult.ProposalStaged>(c.manager.ingest(afterRestart.single().signedEvent))
+        }
+
+    private class FailOnAnsweredKeyPackageStore(
+        private val inner: InMemoryPrivateKeyPackageStore = InMemoryPrivateKeyPackageStore(),
+    ) : PrivateKeyPackageStore by inner {
+        var failOnAnswered: Boolean = false
+
+        override suspend fun save(keyPackages: PrivateKeyPackages) {
+            if (failOnAnswered && keyPackages.answeredRequests.isNotEmpty()) {
+                failOnAnswered = false
+                throw IOException("simulated failure marking request answered")
+            }
+            inner.save(keyPackages)
+        }
+    }
+
+    @Test
+    fun issuedPrivateKeyPackagesPersistBeforeHandoffEntersOutboxAndCompleteWelcomeAfterRestart() =
+        runBlocking<Unit> {
+            val keys = KeyPair()
+            val kpStoreB = FailOnAnsweredKeyPackageStore()
+            val a = PersistentDevice(keys)
+            val b = PersistentDevice(keys, kpStore = kpStoreB)
+            val c = PersistentDevice(KeyPair())
+            a.groups.start()
+            b.groups.start()
+            c.groups.start()
+            val (link, kpBytes) = pair(a, b)
+            val founding = a.groups.approve(link, kpBytes, b.slot(), "B", now)
+            val welcome = assertNotNull(a.groups.applyStaged(founding).welcome)
+            assertIs<MarmotIngestResult.JoinedGroup>(b.manager.ingest(welcome.giftWrapEvent))
+            a.manager.ingest(assertNotNull(b.groups.applyStaged(b.groups.stageFirstCommit()).event).signedEvent)
+
+            // C creates a chat with A so A has a chat to add B into once B hands off private KeyPackages.
+            val chat = "f6".repeat(32)
+            c.manager.createCurrentProfileGroup(chat, relays, null)
+            val (_, invites) = c.manager.addMemberInvites(chat, listOf(invite(a)), emptyList())
+            assertIs<MarmotIngestResult.JoinedGroup>(a.manager.ingest(invites.single().giftWrapEvent))
+
+            // Simulate failure after outbox enqueue but when marking answeredRequests in keyPackageStore.
+            kpStoreB.failOnAnswered = true
+            val kpReq = a.groups.requestKeyPackages(b.slot(), want = 2, now = now + 10)
+            assertFailsWith<IOException> { b.manager.ingest(kpReq.signedEvent) }
+            assertEquals(2, kpStoreB.load()!!.issued.size, "issued private KeyPackages must be durable before handoff")
+            assertEquals(1, b.groups.peekOutbox().size)
+
+            // Cold restart recovers both the outbox handoff and matching local private bundles -> sibling Welcome succeeds.
+            b.restart()
+            val recoveredHandoff = b.groups.peekOutbox().single()
+            a.manager.ingest(recoveredHandoff.signedEvent)
+            val adds = a.groups.addNewDeviceToChats(b.slot(), now + 20)
+            assertEquals(1, adds.size)
+            adds.single().deviceGroupEvents.forEach { b.manager.ingest(it.signedEvent) }
+            assertTrue(b.manager.groupManager.isMember(chat))
         }
 }

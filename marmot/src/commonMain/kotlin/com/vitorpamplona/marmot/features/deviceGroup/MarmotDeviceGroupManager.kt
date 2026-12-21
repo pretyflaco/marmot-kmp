@@ -1349,6 +1349,9 @@ class MarmotDeviceGroupManager internal constructor(
                 .filter { it.slot != t.ownSlot }
                 .map { DeviceGroupTrust.CarriedRejection(it.slot, it.reason.code, it.rejectedAt, it.tagSignatureKey) }
         val movedFrom = if (oldNostrId != null && t.trustedGroupId != null) DeviceGroupTrust.MovedFrom(t.trustedGroupId, oldNostrId) else null
+        // Pre-check outbox capacity before committing the move so a full outbox never drops
+        // destination activation while clearing the pending move state.
+        if (manager != null) requireOutboxCapacity(SmallStateMessages.updates(sync().items).size + 1)
         saveTrust(
             DeviceGroupTrust(
                 ownSlot = t.ownSlot,
@@ -1779,8 +1782,11 @@ class MarmotDeviceGroupManager internal constructor(
         val prepared = prepareIssued(sender, request.want, now, suite)
         if (prepared != null) {
             val batches = PrivateKeyPackageHandOff.batches(prepared.messages)
-            // Verify capacity BEFORE advancing the MLS sender ratchet or persisting issued KeyPackages.
+            // Verify capacity BEFORE persisting KeyPackages or advancing the MLS sender ratchet,
+            // then persist private KeyPackage bundles BEFORE queuing the handoff so any durable
+            // handoff always references locally stored private bundles.
             requireOutboxCapacity(batches.size)
+            keyPackageStore.save(prepared.updatedStore)
             val handoffs =
                 batches.map {
                     deviceGroupEvent(PrivateKeyPackageHandOff.KIND, PrivateKeyPackageHandOff(ownSlot, sender, it).content(), now)
