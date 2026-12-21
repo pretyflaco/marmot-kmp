@@ -2428,26 +2428,48 @@ class MarmotManager(
         propagateErrors: Boolean = false,
     ) {
         try {
-            messageStore?.appendMessage(nostrGroupId, innerEventJson)
-            if (epoch != null && parsed != null) {
-                messageStore?.recordEpoch(nostrGroupId, parsed.id, epoch)
-                rememberMessageEpoch(nostrGroupId, parsed.id, epoch)
-                captureMediaSecret(nostrGroupId, epoch)
-                // Our own deletion or dismissal is decided the same way as a
-                // peer's: by the admin set of the epoch it was sent in.
-                if (requiresSourceAuthority(parsed.kind)) decideAdminAction(nostrGroupId, parsed, epoch)
-            }
-            // Pinned here, at the moment the message enters the log, because
-            // this is the last point at which the retention of its delivering
-            // epoch is still the group's current retention.
-            parsed?.let {
-                pinExpiry(
-                    nostrGroupId = nostrGroupId,
-                    innerEvent = it,
-                    sourceEpoch = epoch,
-                    retentionSecondsOverride = retentionSecondsOverride,
-                    propagateErrors = propagateErrors,
-                )
+            if (propagateErrors) {
+                // Strict history imports persist metadata (epoch, media secret, authority, expiry)
+                // BEFORE appending plaintext so a failed epoch/expiry write never leaves an
+                // already-stored message marked incomplete without its required expiry.
+                if (epoch != null && parsed != null) {
+                    messageStore?.recordEpoch(nostrGroupId, parsed.id, epoch)
+                    rememberMessageEpoch(nostrGroupId, parsed.id, epoch)
+                    captureMediaSecret(nostrGroupId, epoch)
+                    if (requiresSourceAuthority(parsed.kind)) decideAdminAction(nostrGroupId, parsed, epoch)
+                }
+                parsed?.let {
+                    pinExpiry(
+                        nostrGroupId = nostrGroupId,
+                        innerEvent = it,
+                        sourceEpoch = epoch,
+                        retentionSecondsOverride = retentionSecondsOverride,
+                        propagateErrors = true,
+                    )
+                }
+                messageStore?.appendMessage(nostrGroupId, innerEventJson)
+            } else {
+                messageStore?.appendMessage(nostrGroupId, innerEventJson)
+                if (epoch != null && parsed != null) {
+                    messageStore?.recordEpoch(nostrGroupId, parsed.id, epoch)
+                    rememberMessageEpoch(nostrGroupId, parsed.id, epoch)
+                    captureMediaSecret(nostrGroupId, epoch)
+                    // Our own deletion or dismissal is decided the same way as a
+                    // peer's: by the admin set of the epoch it was sent in.
+                    if (requiresSourceAuthority(parsed.kind)) decideAdminAction(nostrGroupId, parsed, epoch)
+                }
+                // Pinned here, at the moment the message enters the log, because
+                // this is the last point at which the retention of its delivering
+                // epoch is still the group's current retention.
+                parsed?.let {
+                    pinExpiry(
+                        nostrGroupId = nostrGroupId,
+                        innerEvent = it,
+                        sourceEpoch = epoch,
+                        retentionSecondsOverride = retentionSecondsOverride,
+                        propagateErrors = false,
+                    )
+                }
             }
         } catch (e: Exception) {
             currentCoroutineContext().ensureActive()
@@ -2788,13 +2810,8 @@ class MarmotManager(
     ) = moderationMutex.withLock {
         val verdicts = moderationVerdictsUnlocked(nostrGroupId)
         if (verdicts.containsKey(eventId)) return@withLock
+        messageStore?.recordModerationVerdict(nostrGroupId, eventId, granted)
         verdicts[eventId] = granted
-        try {
-            messageStore?.recordModerationVerdict(nostrGroupId, eventId, granted)
-        } catch (e: Exception) {
-            currentCoroutineContext().ensureActive()
-            Log.w("MarmotManager", "Failed to persist the imported verdict of $eventId for $nostrGroupId", e)
-        }
     }
 
     private suspend fun isAuthorizedAdminAction(
@@ -3123,7 +3140,7 @@ class MarmotManager(
      * changed has one value at every epoch, and that is the overwhelmingly
      * common case.
      */
-    private suspend fun retentionForEpoch(
+    internal suspend fun retentionForEpoch(
         nostrGroupId: HexKey,
         sourceEpoch: Long?,
     ): Long {

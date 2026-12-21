@@ -28,6 +28,7 @@ import com.vitorpamplona.marmot.appComponents.MessageRetentionV1
 import com.vitorpamplona.marmot.client.ACCEPTING_RELAY
 import com.vitorpamplona.marmot.client.MarmotIngestResult
 import com.vitorpamplona.marmot.client.MarmotManager
+import com.vitorpamplona.marmot.client.MarmotPublisher
 import com.vitorpamplona.marmot.client.SnapshotBundleStore
 import com.vitorpamplona.marmot.client.SnapshotMessageStore
 import com.vitorpamplona.marmot.client.SnapshotStateStore
@@ -92,6 +93,7 @@ class DeviceGroupHistoryTest {
         val trustStore: InMemoryDeviceGroupTrustStore = InMemoryDeviceGroupTrustStore(),
         val keyPackageStore: InMemoryPrivateKeyPackageStore = InMemoryPrivateKeyPackageStore(),
         val workStore: DeviceGroupWorkStore = InMemoryDeviceGroupWorkStore(),
+        publisher: MarmotPublisher = ACCEPTING_RELAY,
     ) {
         val signer = NostrSignerInternal(keys)
         val manager =
@@ -100,7 +102,7 @@ class DeviceGroupHistoryTest {
                 stateStore,
                 messageStore,
                 bundleStore,
-                publisher = ACCEPTING_RELAY,
+                publisher = publisher,
                 deviceGroupConfig =
                     if (deviceGroups) {
                         MarmotDeviceGroupConfig(
@@ -869,6 +871,260 @@ class DeviceGroupHistoryTest {
                 b.workStore
                     .load()
                     ?.attachmentKeys
+                    .orEmpty()
+                    .isEmpty(),
+            )
+        }
+
+    private class FaultyMessageStore(
+        private val inner: SnapshotMessageStore,
+    ) : MarmotMessageStore by inner {
+        var failAppendContaining: String? = null
+        var failRecordVerdict: Boolean = false
+        var failRecordExpiry: Boolean = false
+
+        override suspend fun appendMessage(
+            nostrGroupId: String,
+            innerEventJson: String,
+        ) {
+            val needle = failAppendContaining
+            if (needle != null && needle in innerEventJson) {
+                throw IllegalStateException("simulated append failure for $needle")
+            }
+            inner.appendMessage(nostrGroupId, innerEventJson)
+        }
+
+        override suspend fun recordModerationVerdict(
+            nostrGroupId: String,
+            innerEventId: String,
+            authorized: Boolean,
+        ) {
+            if (failRecordVerdict) throw IllegalStateException("simulated verdict store failure")
+            inner.recordModerationVerdict(nostrGroupId, innerEventId, authorized)
+        }
+
+        override suspend fun recordExpiry(
+            nostrGroupId: String,
+            innerEventId: String,
+            expiresAtSecs: Long,
+        ) {
+            if (failRecordExpiry) throw IllegalStateException("simulated expiry store failure")
+            inner.recordExpiry(nostrGroupId, innerEventId, expiresAtSecs)
+        }
+    }
+
+    @Test
+    fun partialImportFailureLeavesAttachmentKeysOutOfMemoryAndRecoversOnRetry() =
+        runBlocking<Unit> {
+            val keys = KeyPair()
+            val faultyMsgsB = FaultyMessageStore(SnapshotMessageStore())
+            val workBackingB = InMemoryDeviceGroupWorkStore()
+            val a = Device(keys)
+            val b = Device(keys, messageStore = faultyMsgsB, workStore = workBackingB)
+            val c = Device(KeyPair(), deviceGroups = false)
+            val chat = "dd".repeat(32)
+
+            a.manager.createCurrentProfileGroup(chat, relays, null)
+            c.manager.ingest(
+                a.manager
+                    .addMemberInvites(chat, listOf(invite(c)), emptyList())
+                    .second
+                    .single()
+                    .giftWrapEvent,
+            )
+            val mediaBytes = "photo-partial".encodeToByteArray()
+            val encrypted = c.manager.encryptMediaForSend(chat, mediaBytes, "image/jpeg", "p.jpg")
+            val reference =
+                EncryptedMediaReferenceV2(
+                    locators = listOf(MediaLocatorV2(EncryptedMediaPolicyV2.INITIAL_LOCATOR_KIND, "https://blossom.invalid/p")),
+                    ciphertextSha256 = encrypted.result.ciphertextSha256,
+                    plaintextSha256 = encrypted.result.plaintextSha256,
+                    nonce = encrypted.result.nonce,
+                    mediaType = "image/jpeg",
+                    filename = "p.jpg",
+                )
+            val picture = c.manager.buildMediaMessage(chat, reference, "picture-first", sourceEpoch = encrypted.epoch)
+            a.manager.ingest(picture.outbound.signedEvent)
+            val followup = c.manager.buildTextMessage(chat, "followup-fails-mid-bundle")
+            a.manager.ingest(followup.outbound.signedEvent)
+
+            link(a, b)
+            a.ingest(b.groups.topUpSiblings(now))
+            val add = a.groups.addNewDeviceToChats(b.slot(), now).single()
+            c.manager.ingest(add.result.event!!.signedEvent)
+            b.ingest(a.groups.historyDeliveries(now))
+
+            val seenBatches = ArrayList<List<String>>()
+            b.groups.beforeHistoryImport = { _, events -> seenBatches.add(events.map { it.content }) }
+
+            faultyMsgsB.failAppendContaining = "followup-fails-mid-bundle"
+            b.ingest(add.deviceGroupEvents)
+            assertEquals(1, b.groups.keptHistoryCount())
+            assertNull(b.groups.importedFileKey(chat, reference.ciphertextSha256.toHexKey()))
+            assertTrue(
+                workBackingB
+                    .load()
+                    ?.attachmentKeys
+                    .orEmpty()
+                    .isEmpty(),
+            )
+
+            faultyMsgsB.failAppendContaining = null
+            b.groups.importKeptHistory(now, fetch = false)
+            assertEquals(0, b.groups.keptHistoryCount())
+            assertEquals(listOf("followup-fails-mid-bundle"), seenBatches[1])
+            assertNotNull(b.groups.importedFileKey(chat, reference.ciphertextSha256.toHexKey()))
+        }
+
+    @Test
+    fun moderationVerdictPersistenceFailureKeepsDeliveryAndRecoversGrantOnRestart() =
+        runBlocking<Unit> {
+            val keys = KeyPair()
+            val msgBackingB = SnapshotMessageStore()
+            val faultyMsgsB = FaultyMessageStore(msgBackingB)
+            val a = Device(keys)
+            val b = Device(keys, messageStore = faultyMsgsB)
+            val c = Device(KeyPair(), deviceGroups = false)
+            val chat = "de".repeat(32)
+
+            a.manager.createCurrentProfileGroup(chat, relays, null)
+            c.manager.ingest(
+                a.manager
+                    .addMemberInvites(chat, listOf(invite(c)), emptyList())
+                    .second
+                    .single()
+                    .giftWrapEvent,
+            )
+            val spam = c.manager.buildTextMessage(chat, "spam-to-delete")
+            a.manager.ingest(spam.outbound.signedEvent)
+            val removal = a.manager.buildAdminDeletionMessage(chat, spam.innerEvent.id)
+            c.manager.ingest(removal.outbound.signedEvent)
+
+            link(a, b)
+            a.ingest(b.groups.topUpSiblings(now))
+            val add = a.groups.addNewDeviceToChats(b.slot(), now).single()
+            c.manager.ingest(add.result.event!!.signedEvent)
+            b.ingest(a.groups.historyDeliveries(now))
+
+            faultyMsgsB.failRecordVerdict = true
+            b.ingest(add.deviceGroupEvents)
+            assertEquals(1, b.groups.keptHistoryCount())
+            assertNull(b.manager.moderationVerdict(chat, removal.innerEvent.id))
+            assertTrue(msgBackingB.loadModerationVerdicts(chat).isEmpty())
+
+            faultyMsgsB.failRecordVerdict = false
+            b.groups.importKeptHistory(now, fetch = false)
+            assertEquals(0, b.groups.keptHistoryCount())
+
+            val bRestarted =
+                Device(
+                    keys,
+                    stateStore = b.stateStore,
+                    messageStore = msgBackingB,
+                    bundleStore = b.bundleStore,
+                    trustStore = b.trustStore,
+                    keyPackageStore = b.keyPackageStore,
+                    workStore = b.workStore,
+                )
+            bRestarted.manager.restoreAll()
+            bRestarted.groups.start()
+            assertEquals(listOf(spam.innerEvent.id), bRestarted.manager.adminRemovalTargets(chat, removal.innerEvent))
+        }
+
+    @Test
+    fun expiryWriteFailureDuringStrictImportNeverAppendsPlaintextWithoutExpiry() =
+        runBlocking<Unit> {
+            val keys = KeyPair()
+            val msgBackingB = SnapshotMessageStore()
+            val faultyMsgsB = FaultyMessageStore(msgBackingB)
+            val a = Device(keys)
+            val b = Device(keys, messageStore = faultyMsgsB)
+            val c = Device(KeyPair(), deviceGroups = false)
+            val chat = "df".repeat(32)
+
+            a.manager.createCurrentProfileGroup(chat, relays, null, retention = MessageRetentionV1(60uL))
+            c.manager.ingest(
+                a.manager
+                    .addMemberInvites(chat, listOf(invite(c)), emptyList())
+                    .second
+                    .single()
+                    .giftWrapEvent,
+            )
+            val sent = c.manager.buildTextMessage(chat, "ephemeral-text")
+            a.manager.ingest(sent.outbound.signedEvent)
+
+            link(a, b)
+            a.ingest(b.groups.topUpSiblings(now))
+            val add = a.groups.addNewDeviceToChats(b.slot(), now).single()
+            c.manager.ingest(add.result.event!!.signedEvent)
+            b.ingest(a.groups.historyDeliveries(now))
+
+            faultyMsgsB.failRecordExpiry = true
+            b.ingest(add.deviceGroupEvents)
+            assertEquals(1, b.groups.keptHistoryCount())
+            assertTrue(b.manager.loadStoredMessages(chat).isEmpty(), "plaintext must not be stored when expiry write fails")
+            assertTrue(msgBackingB.loadExpiries(chat).isEmpty())
+
+            faultyMsgsB.failRecordExpiry = false
+            b.groups.importKeptHistory(now, fetch = false)
+            assertEquals(0, b.groups.keptHistoryCount())
+            assertEquals(listOf("ephemeral-text"), texts(b, chat))
+            assertEquals(sent.innerEvent.createdAt + 60L, b.manager.messageExpiries(chat)[sent.innerEvent.id])
+        }
+
+    @Test
+    fun concurrentResetDuringAddSiblingToChatPreventsStaleOwedHistoryPersistence() =
+        runBlocking<Unit> {
+            val keys = KeyPair()
+            var gatePublish = false
+            val publishEntered = CompletableDeferred<Unit>()
+            val allowPublishFinish = CompletableDeferred<Unit>()
+            val a =
+                Device(
+                    keys,
+                    publisher =
+                        MarmotPublisher { _, _ ->
+                            if (gatePublish && publishEntered.complete(Unit)) {
+                                allowPublishFinish.await()
+                            }
+                            true
+                        },
+                )
+            val b = Device(keys)
+            val c = Device(KeyPair(), deviceGroups = false)
+            val chat = "e0".repeat(32)
+
+            a.manager.createCurrentProfileGroup(chat, relays, null)
+            c.manager.ingest(
+                a.manager
+                    .addMemberInvites(chat, listOf(invite(c)), emptyList())
+                    .second
+                    .single()
+                    .giftWrapEvent,
+            )
+            a.manager.ingest(
+                c.manager
+                    .buildTextMessage(chat, "history-msg")
+                    .outbound.signedEvent,
+            )
+
+            link(a, b)
+            a.ingest(b.groups.topUpSiblings(now))
+
+            gatePublish = true
+            coroutineScope {
+                val adding = launch { a.groups.addSiblingToChat(chat, b.slot(), now) }
+                publishEntered.await()
+                a.groups.resetLocalCopy()
+                allowPublishFinish.complete(Unit)
+                adding.join()
+            }
+
+            assertEquals(0, a.groups.owedHistoryCount())
+            assertTrue(
+                a.workStore
+                    .load()
+                    ?.owed
                     .orEmpty()
                     .isEmpty(),
             )

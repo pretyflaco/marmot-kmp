@@ -1260,6 +1260,26 @@ class MarmotDeviceGroupManager internal constructor(
                 .filter { it.slot != t.ownSlot }
                 .map { DeviceGroupTrust.CarriedRejection(it.slot, it.reason.code, it.rejectedAt, it.tagSignatureKey) }
         val movedFrom = if (oldNostrId != null && t.trustedGroupId != null) DeviceGroupTrust.MovedFrom(t.trustedGroupId, oldNostrId) else null
+        // `Old-group work`: clear owed histories and edits strictly before switching trust to destination.
+        if (!loadWork()) return
+        workLoadLock.withLock {
+            val nextWork =
+                DeviceGroupWork(
+                    owed = emptyList(),
+                    kept = keptDeliveries.map { DeviceGroupWork.KeptDelivery(it.content, it.key, it.hash, it.readAt) },
+                    edits = emptyList(),
+                    attachmentKeys = attachmentKeys.map { (k, v) -> DeviceGroupWork.AttachmentKey(k.first, k.second, v) },
+                )
+            try {
+                workStore.save(nextWork)
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                Log.w(TAG, "could not clear old-group work before completing move", e)
+                return
+            }
+            owedHistories.clear()
+            edits.clear()
+        }
         saveTrust(
             DeviceGroupTrust(
                 ownSlot = t.ownSlot,
@@ -1273,11 +1293,6 @@ class MarmotDeviceGroupManager internal constructor(
                 carriedRejections = carried,
             ),
         )
-        // `Old-group work`: none of it becomes destination work.
-        loadWork()
-        owedHistories.clear()
-        edits.clear()
-        saveWork()
         epochClaims.clear()
         claims.clear()
         inventory = null
@@ -1842,9 +1857,14 @@ class MarmotDeviceGroupManager internal constructor(
         if (declined(group.groupId.toHexKey())) return null
         val held = takeHeld(slot, now, group.cipherSuite.id) ?: return SiblingAdd(MarmotManager.SiblingAddResult(null, emptyList(), null), emptyList(), listOf(slot), group.cipherSuite.id)
         val relayUrls = AppDataDictionary.fromExtensionsOrEmpty(group.view().extensions)[NostrRoutingV1.COMPONENT_ID]?.let { NostrRoutingV1.decode(it).relays }.orEmpty()
+        val (resetGenBeforeAdd, trustedBeforeAdd) = lock.withLock { workResetGeneration to trust().trustedNostrGroupId }
         val result = m.addWithSiblings(nostrGroupId, emptyList(), listOf(held.keyPackage), m.groupRelays(nostrGroupId))
+        val stillSameDeviceGroup = lock.withLock { workResetGeneration == resetGenBeforeAdd && trust().trustedNostrGroupId == trustedBeforeAdd }
+        if (!stillSameDeviceGroup) return null
         // The Commit's publication succeeded: this device owes the sibling the chat's history.
-        if (result.siblingWelcome != null) owe(nostrGroupId, slot, now)
+        if (result.siblingWelcome != null) {
+            owe(nostrGroupId, slot, now, expectedGeneration = resetGenBeforeAdd, expectedDeviceGroupId = trustedBeforeAdd)
+        }
         return SiblingAdd(result, siblingWelcomes(nostrGroupId, result.siblingWelcome, listOf(slot to held), relayUrls, now), emptyList(), group.cipherSuite.id)
     }
 
@@ -2383,11 +2403,12 @@ class MarmotDeviceGroupManager internal constructor(
         get() = workLoadFailed
 
     /**
-     * Optional non-reentrant notification invoked (outside internal locks, on transition into a
-     * failure state) when reading [workStore] throws a non-cancellation error or a persisted record
-     * cannot be parsed. Transient I/O errors recover automatically on a later read; permanently
-     * corrupt records can be cleared explicitly by the host via [clearWork]. Exceptions thrown by this
-     * callback are caught and logged.
+     * Optional non-reentrant notification invoked (outside [workLoadLock] on transition into a
+     * failure state; callers may hold [lock]) when reading [workStore] throws a non-cancellation
+     * error or a persisted record cannot be parsed. Transient I/O errors recover automatically on a
+     * later read; permanently corrupt records can be cleared explicitly by the host via [clearWork].
+     * Handlers must not re-enter this manager; exceptions thrown by this callback are caught and
+     * logged.
      */
     @Volatile
     var onWorkLoadError: ((Throwable) -> Unit)? = null
@@ -2402,7 +2423,6 @@ class MarmotDeviceGroupManager internal constructor(
     private suspend fun loadWork(): Boolean {
         if (workLoaded) return true
         var errorToNotify: Throwable? = null
-        var loadedWithPreExistingInMemory = false
         workLoadLock.withLock {
             if (workLoaded) return true
             val parsed =
@@ -2426,11 +2446,11 @@ class MarmotDeviceGroupManager internal constructor(
                 }
             if (parsed == null) return@withLock
             val (work, parsedKept) = parsed
-            loadedWithPreExistingInMemory =
+            val loadedWithPreExistingInMemory =
                 owedHistories.isNotEmpty() ||
-                keptDeliveries.isNotEmpty() ||
-                edits.isNotEmpty() ||
-                attachmentKeys.isNotEmpty()
+                    keptDeliveries.isNotEmpty() ||
+                    edits.isNotEmpty() ||
+                    attachmentKeys.isNotEmpty()
             if (work != null) {
                 work.owed.forEach { owed ->
                     if (owedHistories.none { it.chat == owed.chat && it.slot == owed.slot }) owedHistories.add(owed)
@@ -2446,8 +2466,13 @@ class MarmotDeviceGroupManager internal constructor(
                     if (pair !in attachmentKeys) attachmentKeys[pair] = it.fileKey
                 }
             }
+            while (keptDeliveries.size > MAX_KEPT_DELIVERIES) keptDeliveries.removeAt(0)
+            while (attachmentKeys.size > MAX_ATTACHMENT_KEYS) attachmentKeys.remove(attachmentKeys.keys.first())
             workLoadFailed = false
             workLoaded = true
+            // Persist merged in-memory additions while still holding workLoadLock so a concurrent
+            // resetLocalCopy()/clearWork() cannot be overtaken by a stale snapshot write.
+            if (loadedWithPreExistingInMemory) saveWork()
         }
         errorToNotify?.let { err ->
             try {
@@ -2458,9 +2483,7 @@ class MarmotDeviceGroupManager internal constructor(
             }
             return false
         }
-        if (!workLoaded) return false
-        if (loadedWithPreExistingInMemory) saveWork()
-        return true
+        return workLoaded
     }
 
     /**
@@ -2515,10 +2538,18 @@ class MarmotDeviceGroupManager internal constructor(
         nostrGroupId: HexKey,
         slot: HexKey,
         now: Long,
+        expectedGeneration: Long? = null,
+        expectedDeviceGroupId: HexKey? = null,
     ) {
-        loadWork()
-        owedHistories.add(DeviceGroupWork.OwedHistory(nostrGroupId, slot, now))
-        saveWork()
+        lock.withLock {
+            if (expectedGeneration != null && (workResetGeneration != expectedGeneration || trust().trustedNostrGroupId != expectedDeviceGroupId)) {
+                return@withLock
+            }
+            val loaded = loadWork()
+            owedHistories.removeAll { it.chat == nostrGroupId && it.slot == slot }
+            owedHistories.add(DeviceGroupWork.OwedHistory(nostrGroupId, slot, now))
+            if (loaded) saveWork()
+        }
     }
 
     /** Events a history delivery brought into [nostrGroupId], already in the message store. */
@@ -2811,7 +2842,13 @@ class MarmotDeviceGroupManager internal constructor(
         val suite = tagSuite()
         val (key, hash) = HistoryDelivery.open(HistoryKeys.keyPair(seed, suite).privateKey, delivery.from, delivery.to, delivery.chat, delivery.sealed, suite) ?: return
         if (keptDeliveries.any { it.content == event.content }) return
-        if (keptDeliveries.size >= MAX_KEPT_DELIVERIES) keptDeliveries.removeAt(0)
+        if (keptDeliveries.size >= MAX_KEPT_DELIVERIES) {
+            if (!loaded) {
+                Log.w(TAG, "holding existing unpersisted kept deliveries while work load is failed; skipping overflow arrival for ${delivery.chat.take(8)}")
+                return
+            }
+            keptDeliveries.removeAt(0)
+        }
         keptDeliveries.add(KeptDelivery(delivery, event.content, key, hash, now, delivery.bundle))
         if (!loaded) return
         saveWork()
@@ -3002,16 +3039,11 @@ class MarmotDeviceGroupManager internal constructor(
                 }
             }
             for (item in fresh) {
-                item.grant?.let { granted -> m.recordImportedModerationVerdict(nostrGroupId, item.event.id, granted) }
                 try {
+                    item.grant?.let { granted -> m.recordImportedModerationVerdict(nostrGroupId, item.event.id, granted) }
                     m.persistImportedHistoryEvent(nostrGroupId, item)
                 } catch (e: Exception) {
                     if (e is CancellationException) throw e
-                    if (pendingKeys.isNotEmpty()) {
-                        pendingKeys.forEach { (hash, fileKey) -> attachmentKeys[nostrGroupId to hash] = fileKey }
-                        while (attachmentKeys.size > MAX_ATTACHMENT_KEYS) attachmentKeys.remove(attachmentKeys.keys.first())
-                        saveWork()
-                    }
                     Log.w(TAG, "persisting imported history for ${nostrGroupId.take(8)} failed; the delivery is kept", e)
                     return false
                 }
