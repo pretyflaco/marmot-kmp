@@ -73,6 +73,7 @@ data class DeviceGroupOutbox(
 
     companion object {
         const val VERSION = 1
+        const val MAX_EVENTS = 256
 
         fun decode(bytes: ByteArray): DeviceGroupOutbox {
             val r = TlsReader(bytes)
@@ -104,7 +105,7 @@ data class DeviceGroupOutbox(
                 }
             }
             require(!r.hasRemaining) { "device-group outbox has trailing bytes" }
-            return DeviceGroupOutbox(entries)
+            return DeviceGroupOutbox(entries.takeLast(MAX_EVENTS))
         }
     }
 }

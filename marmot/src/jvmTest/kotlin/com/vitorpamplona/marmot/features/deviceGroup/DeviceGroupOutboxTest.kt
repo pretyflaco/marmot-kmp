@@ -307,8 +307,10 @@ class DeviceGroupOutboxTest {
             )
 
             // Verify legacy drainOutbox still clears synchronously for existing callers.
+            @Suppress("DEPRECATION")
             val drained = a.groups.drainOutbox()
             assertContentEquals(expectedBroadcastIds, drained.map { it.signedEvent.toJson() })
+            @Suppress("DEPRECATION")
             assertTrue(a.groups.drainOutbox().isEmpty())
 
             // Verify 8-arg deprecated config constructor still links cleanly for binary compatibility.
@@ -365,5 +367,105 @@ class DeviceGroupOutboxTest {
             b.groups.onChatAdmitted(chat, inheritedGeneration = gen, founded = false)
             assertTrue(b.groups.peekOutbox().isNotEmpty())
             assertTrue(b.manager.groupManager.getGroup(chat) == null)
+        }
+
+    @Test
+    fun outboxIsCappedAtMaxEventsOnCodecAndRewindEnqueue() =
+        runBlocking<Unit> {
+            val signer = NostrSignerSync(KeyPair())
+            val excess =
+                (0 until DeviceGroupOutbox.MAX_EVENTS + 10).map { i ->
+                    val ev =
+                        signer.signNormal<GroupEvent>(
+                            createdAt = now + i,
+                            kind = GroupEvent.KIND,
+                            tags = arrayOf(arrayOf("h", "11".repeat(32))),
+                            content = "payload-$i",
+                        )
+                    OutboundGroupEvent(ev, "11".repeat(32), i.toString().padStart(64, '0'), epoch = i.toLong())
+                }
+            val decoded = DeviceGroupOutbox.decode(DeviceGroupOutbox(excess).encode())
+            assertEquals(DeviceGroupOutbox.MAX_EVENTS, decoded.events.size)
+            assertEquals(excess.takeLast(DeviceGroupOutbox.MAX_EVENTS).map { it.marmotMessageId }, decoded.events.map { it.marmotMessageId })
+
+            // Pre-fill store to MAX_EVENTS and verify another enqueue preserves the newest MAX_EVENTS entries.
+            val keys = KeyPair()
+            val a = PersistentDevice(keys)
+            val b = PersistentDevice(keys)
+            a.groups.start()
+            b.groups.start()
+            val (link, kpBytes) = pair(a, b)
+            val founding = a.groups.approve(link, kpBytes, b.slot(), "B", now)
+            val welcome = assertNotNull(a.groups.applyStaged(founding).welcome)
+            assertIs<MarmotIngestResult.JoinedGroup>(b.manager.ingest(welcome.giftWrapEvent))
+            a.manager.ingest(assertNotNull(b.groups.applyStaged(b.groups.stageFirstCommit()).event).signedEvent)
+
+            val prefilled =
+                (0 until DeviceGroupOutbox.MAX_EVENTS).map { i ->
+                    val ev =
+                        signer.signNormal<GroupEvent>(
+                            createdAt = now + i,
+                            kind = GroupEvent.KIND,
+                            tags = arrayOf(arrayOf("h", assertNotNull(b.groups.deviceGroupNostrId()))),
+                            content = "seed-$i",
+                        )
+                    OutboundGroupEvent(ev, assertNotNull(b.groups.deviceGroupNostrId()), "e$i", epoch = 1L)
+                }
+            b.outboxStore.save(DeviceGroupOutbox(prefilled))
+            val bReloaded =
+                PersistentDevice(
+                    keys,
+                    stateStore = b.stateStore,
+                    messageStore = b.messageStore,
+                    bundleStore = b.bundleStore,
+                    trustStore = b.trustStore,
+                    kpStore = b.kpStore,
+                    syncStore = b.syncStore,
+                    workStore = b.workStore,
+                    outboxStore = b.outboxStore,
+                )
+            bReloaded.restart()
+            bReloaded.groups.requestKeyPackages(a.slot(), want = 1, now = now + 500)
+            // Enqueue one more real event via onKeyPackageRequest -> must stay capped at MAX_EVENTS.
+            val kpReq = a.groups.requestKeyPackages(b.slot(), want = 1, now = now + 501)
+            bReloaded.manager.ingest(kpReq.signedEvent)
+            val peeked = bReloaded.groups.peekOutbox()
+            assertEquals(DeviceGroupOutbox.MAX_EVENTS, peeked.size)
+            assertFalse(peeked.any { it.marmotMessageId == "e0" })
+        }
+
+    @Test
+    fun resetLocalCopyClearsDeviceGroupOutboxButPreservesPendingChatSelfRemoveAcrossRestart() =
+        runBlocking<Unit> {
+            val (a, b) = linkedPair()
+            val c = PersistentDevice(KeyPair())
+            c.groups.start()
+
+            val chat = "d4".repeat(32)
+            c.manager.createCurrentProfileGroup(chat, relays, null)
+            val (_, welcomes) = c.manager.addMemberInvites(chat, listOf(invite(a), invite(b)), emptyList())
+            assertIs<MarmotIngestResult.JoinedGroup>(a.manager.ingest(welcomes[0].giftWrapEvent))
+            assertIs<MarmotIngestResult.JoinedGroup>(b.manager.ingest(welcomes[1].giftWrapEvent))
+
+            // Queue one device-group entry AND one ordinary-chat SelfRemove on B.
+            val dgId = assertNotNull(b.groups.deviceGroupNostrId())
+            a.groups.changeSetting(chat, "pin", "true", now).forEach { b.manager.ingest(it.signedEvent) }
+            b.groups.onDeviceGroupRewound(dgId, now)
+            a.groups.recordLeave(chat, now + 1).forEach { b.manager.ingest(it.signedEvent) }
+            val beforeReset = b.groups.peekOutbox()
+            assertTrue(beforeReset.any { it.nostrGroupId == dgId })
+            assertTrue(beforeReset.any { it.nostrGroupId == chat })
+
+            // Reset local copy: device-group entries clear from store, while pending chat SelfRemove survives restart.
+            b.groups.resetLocalCopy()
+            val afterReset = b.groups.peekOutbox()
+            assertFalse(afterReset.any { it.nostrGroupId == dgId })
+            assertEquals(1, afterReset.size)
+            assertEquals(chat, afterReset.single().nostrGroupId)
+
+            b.restart()
+            val afterRestart = b.groups.peekOutbox()
+            assertEquals(afterReset.map { it.signedEvent.toJson() }, afterRestart.map { it.signedEvent.toJson() })
+            assertIs<MarmotIngestResult.ProposalStaged>(c.manager.ingest(afterRestart.single().signedEvent))
         }
 }

@@ -466,6 +466,7 @@ class DeviceGroupAccountPqSeedTest {
             assertTrue(b.groups.topUpSiblings(now).isEmpty(), "no private KeyPackage while held")
             // A's request gets no answer while held either.
             b.ingest(listOf(a.groups.requestKeyPackages(b.slot(), 5, now, pq)))
+            @Suppress("DEPRECATION")
             assertTrue(b.groups.drainOutbox().isEmpty())
             // After the hour it issues under its own key.
             assertNull(b.groups.accountPqSeedHoldUntil(until))

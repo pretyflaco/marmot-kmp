@@ -1437,22 +1437,23 @@ class MlsGroupManager(
      * the pending proposal; the caller publishes the framed bytes as the
      * kind:445 content, outer-encrypted with the returned exporter key.
      */
-    suspend fun leaveGroup(nostrGroupId: HexKey): Pair<ByteArray, ByteArray> =
+    suspend fun leaveGroup(nostrGroupId: HexKey): Pair<ByteArray, ByteArray> = leaveGroup(nostrGroupId) { _, _ -> }
+
+    /**
+     * Variant of [leaveGroup] that invokes [beforeRemove] while holding [mutex] after building the
+     * standalone SelfRemove proposal and before deleting local MLS state, allowing a caller to
+     * durably persist the signed event atomically before local state is discarded.
+     */
+    internal suspend fun leaveGroup(
+        nostrGroupId: HexKey,
+        beforeRemove: suspend (framedBytes: ByteArray, exporterKey: ByteArray) -> Unit,
+    ): Pair<ByteArray, ByteArray> =
         mutex.withLock {
             val group = requireGroup(nostrGroupId)
             val result = group.buildSelfRemoveProposalMessage()
+            beforeRemove(result.first, result.second)
             removeGroupStateUnlocked(nostrGroupId)
             result
-        }
-
-    /**
-     * Builds the framed standalone SelfRemove proposal and pre-commit exporter key without yet
-     * deleting the group's local MLS state, allowing a caller to durably persist the proposal
-     * before [removeGroupState].
-     */
-    internal suspend fun buildSelfRemoveProposal(nostrGroupId: HexKey): Pair<ByteArray, ByteArray> =
-        mutex.withLock {
-            requireGroup(nostrGroupId).buildSelfRemoveProposalMessage()
         }
 
     /**

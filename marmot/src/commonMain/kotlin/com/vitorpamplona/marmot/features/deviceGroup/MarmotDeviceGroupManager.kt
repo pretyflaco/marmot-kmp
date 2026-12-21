@@ -154,7 +154,8 @@ class MarmotDeviceGroupManager internal constructor(
     @Volatile
     private var cached: DeviceGroupTrust? = null
 
-    private val outbox = ArrayList<OutboundGroupEvent>()
+    @Volatile
+    private var outbox: List<OutboundGroupEvent> = emptyList()
 
     @Volatile
     private var outboxLoaded = false
@@ -259,11 +260,13 @@ class MarmotDeviceGroupManager internal constructor(
                     null
                 }
             if (persisted != null) {
+                val merged = outbox.toMutableList()
                 persisted.events.forEach { entry ->
-                    if (outbox.none { it.signedEvent.id == entry.signedEvent.id }) {
-                        outbox.add(entry)
+                    if (merged.none { it.signedEvent.id == entry.signedEvent.id }) {
+                        merged.add(entry)
                     }
                 }
+                outbox = merged.takeLast(DeviceGroupOutbox.MAX_EVENTS)
             }
             outboxLoaded = true
         }
@@ -281,9 +284,9 @@ class MarmotDeviceGroupManager internal constructor(
             }
         }
         if (!added) return
-        outboxStore.save(DeviceGroupOutbox(updated))
-        outbox.clear()
-        outbox.addAll(updated)
+        val bounded = updated.takeLast(DeviceGroupOutbox.MAX_EVENTS)
+        outboxStore.save(DeviceGroupOutbox(bounded))
+        outbox = bounded
     }
 
     /**
@@ -294,7 +297,7 @@ class MarmotDeviceGroupManager internal constructor(
     suspend fun peekOutbox(): List<OutboundGroupEvent> =
         lock.withLock {
             loadOutbox()
-            outbox.toList()
+            outbox
         }
 
     /**
@@ -309,16 +312,22 @@ class MarmotDeviceGroupManager internal constructor(
             val remaining = outbox.filterNot { it.signedEvent.id in acked }
             if (remaining.size == outbox.size) return@withLock
             outboxStore.save(DeviceGroupOutbox(remaining))
-            outbox.clear()
-            outbox.addAll(remaining)
+            outbox = remaining
         }
     }
 
     /**
      * Legacy synchronous drain that returns queued events and clears only the in-memory list.
-     * Prefer [peekOutbox] + [ackOutbox] when using a durable [DeviceGroupOutboxStore].
+     *
+     * Because it is non-suspending, it cannot update a persistent [DeviceGroupOutboxStore]: drained
+     * events would remain in storage and reload on restart. Do not combine with a durable store;
+     * prefer [peekOutbox] + [ackOutbox].
      */
-    fun drainOutbox(): List<OutboundGroupEvent> = outbox.toList().also { outbox.clear() }
+    @Deprecated(
+        "Use peekOutbox() + ackOutbox() when using a persistent DeviceGroupOutboxStore; drainOutbox() clears only in-memory state.",
+        ReplaceWith("peekOutbox()"),
+    )
+    fun drainOutbox(): List<OutboundGroupEvent> = outbox.also { outbox = emptyList() }
 
     // =================================================================================================
     // Tags (device-tag-v1.md "Producing tags")
@@ -1432,11 +1441,25 @@ class MarmotDeviceGroupManager internal constructor(
      * keeping its chats and account. A later link is a fresh join.
      */
     suspend fun resetLocalCopy() {
-        val t = trust()
-        t.trustedNostrGroupId?.let { discard(it) }
-        saveTrust(DeviceGroupTrust(ownSlot = t.ownSlot, ownRejections = t.ownRejections, firstCheckSlots = t.firstCheckSlots))
-        keyPackageStore.save(PrivateKeyPackages())
-        founding = null
+        lock.withLock {
+            val t = trust()
+            val discarded = t.trustedNostrGroupId
+            discarded?.let { discard(it) }
+            saveTrust(DeviceGroupTrust(ownSlot = t.ownSlot, ownRejections = t.ownRejections, firstCheckSlots = t.firstCheckSlots))
+            keyPackageStore.save(PrivateKeyPackages())
+            founding = null
+            loadOutbox()
+            // Drop stale traffic for the discarded device group, but keep pending ordinary-chat
+            // SelfRemove proposals whose local MLS state was already removed during applyDecline.
+            val kept =
+                if (discarded != null) {
+                    outbox.filterNot { it.nostrGroupId == discarded }
+                } else {
+                    emptyList()
+                }
+            outboxStore.save(DeviceGroupOutbox(kept))
+            outbox = kept
+        }
     }
 
     private suspend fun discard(nostrGroupId: HexKey) {
@@ -2111,14 +2134,7 @@ class MarmotDeviceGroupManager internal constructor(
         inheritedGeneration: HexKey? = null,
         founded: Boolean,
     ) {
-        if (cached == null) {
-            val m = manager
-            if (slot == null && m != null) slot = m.keyPackageRotationManager.getOrCreateSlotDTag(KeyPackageUtils.PRIMARY_SLOT)
-            cached = trustStore.load() ?: DeviceGroupTrust(ownSlot)
-            m?.keyPackageRotationManager?.leafComponents = { key -> ownTagComponents(key) }
-            loadWork()
-            loadOutbox()
-        }
+        if (cached == null) start()
         if (nostrGroupId == trust().trustedNostrGroupId) return
         val group = groupManager.getGroup(nostrGroupId) ?: return
         val mlsId = group.groupId.toHexKey()
@@ -2263,9 +2279,7 @@ class MarmotDeviceGroupManager internal constructor(
         val m = manager ?: return
         if (!groupManager.isMember(nostrGroupId)) return
         try {
-            val event = m.buildLeaveGroupEvent(nostrGroupId)
-            enqueueOutbox(listOf(event))
-            m.completeLeaveGroup(nostrGroupId)
+            m.leaveGroup(nostrGroupId) { event -> enqueueOutbox(listOf(event)) }
         } catch (e: Exception) {
             if (e is CancellationException) throw e
             Log.w(TAG, "could not leave $nostrGroupId after a sibling's decline", e)
