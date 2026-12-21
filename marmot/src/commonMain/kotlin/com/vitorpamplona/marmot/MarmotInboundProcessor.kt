@@ -437,12 +437,14 @@ class MarmotInboundProcessor(
         // applies once the proposal is staged (MarmotReceiver gives it another
         // go then), so it must not read as a duplicate on that retry.
         //
-        // RefusedByLifecycle and GroupEventResult.Error are also excluded by the
-        // allowlist rather than remembered: transient failures stay retryable
-        // through the single MarmotManager.ingest path, with DoS on held retries
-        // bounded by the handler's per-group pending buffer. Note that because
-        // Error covers all MLS/inner validation errors, permanent errors (such as
-        // a forged inner id, author mismatch, or invalid membership_tag) are not
+        // RefusedByLifecycle returns before outer decryption and message-ID
+        // extraction, so it is also excluded here alongside
+        // GroupEventResult.Error: held retries (such as missing-proposal
+        // commits or candidate-branch messages) stay retryable through
+        // MarmotManager.ingest, with DoS on held retries bounded by
+        // MarmotReceiver's per-group pending buffer. Note that because Error
+        // covers all MLS/inner validation errors, permanent errors (such as a
+        // forged inner id, author mismatch, or invalid membership_tag) are not
         // deduplicated here and will be re-evaluated if relayed again.
         val idToRemember = messageId
         val shouldRemember =
@@ -451,9 +453,9 @@ class MarmotInboundProcessor(
                 is GroupEventResult.CommitProcessed,
                 is GroupEventResult.ProposalStaged,
                 is GroupEventResult.CommitPending,
+                is GroupEventResult.Duplicate,
                 -> true
 
-                is GroupEventResult.Duplicate,
                 is GroupEventResult.UndecryptableOuterLayer,
                 is GroupEventResult.AppMessageOnCandidateBranch,
                 is GroupEventResult.RefusedByLifecycle,

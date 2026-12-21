@@ -60,7 +60,7 @@ class MarmotRetrySafeIngestTest {
     }
 
     @Test
-    fun `refused by lifecycle does not poison processedMessageIds and applies after repair`() =
+    fun `lifecycle refusal leaves message processable after repair`() =
         runBlocking<Unit> {
             val alice = Member()
             val bob = Member()
