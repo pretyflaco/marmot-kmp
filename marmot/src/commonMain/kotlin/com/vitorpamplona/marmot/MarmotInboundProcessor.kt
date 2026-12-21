@@ -414,11 +414,36 @@ class MarmotInboundProcessor(
                 GroupEventResult.Error(groupId, "Failed to process GroupEvent: ${e.message}", e)
             }
 
-        // Remember only messages that were actually applied/admitted so any
-        // retryable failure (missing proposal, ahead-of-epoch outer layer that
-        // peeled, candidate-branch witness, or transient store error) can be
-        // replayed cleanly through the single MarmotManager.ingest path without
-        // returning a false Duplicate ("already merged").
+        // Track processed events for dedup via an explicit allowlist of applied
+        // or admitted outcomes, because for non-applied results "we saw this" is
+        // not the same as "we are done with this".
+        //
+        // UndecryptableOuterLayer is typically a future-epoch arrival buffered
+        // by the handler and replayed once a CommitProcessed advances our
+        // epoch; marking it processed would send the retry into the Duplicate
+        // early-return above and skip MLS decryption entirely.
+        //
+        // AppMessageOnCandidateBranch is the same shape one level up: the
+        // payload decrypted on a branch that was losing AT THE TIME, and
+        // convergence may still select that branch — this result is itself a
+        // witness FOR it. Remembering the id would mean a message that landed
+        // on the branch the group went on to adopt is dropped as a duplicate
+        // and never rendered, which is precisely backwards. Re-processing is
+        // safe: witnesses are a set keyed by sender account, so a resent
+        // payload adds nothing to a branch's standing and is admitted as
+        // ordinary rather than selection-relevant.
+        //
+        // A commit naming a proposal that has not arrived yet is the third: it
+        // applies once the proposal is staged (MarmotReceiver gives it another
+        // go then), so it must not read as a duplicate on that retry.
+        //
+        // RefusedByLifecycle and GroupEventResult.Error are also excluded by the
+        // allowlist rather than remembered: transient failures stay retryable
+        // through the single MarmotManager.ingest path, with DoS on held retries
+        // bounded by the handler's per-group pending buffer. Note that because
+        // Error covers all MLS/inner validation errors, permanent errors (such as
+        // a forged inner id, author mismatch, or invalid membership_tag) are not
+        // deduplicated here and will be re-evaluated if relayed again.
         val idToRemember = messageId
         val shouldRemember =
             when (result) {
@@ -941,12 +966,6 @@ class MarmotInboundProcessor(
                         // From mls-kmp 1.5.1 both windows are five and this is reached only by
                         // a message the outer layer peeled from a branch no longer held.
                         GroupEventResult.UndecryptableOuterLayer(groupId, retainedEpochCount = groupManager.retainedExporterCount(groupId))
-                    } else if (onCandidate is GroupEventResult.Error && currentEpoch != null && privMsg.epoch > currentEpoch) {
-                        GroupEventResult.Error(
-                            groupId,
-                            "Application message epoch ${privMsg.epoch} is ahead of local epoch $currentEpoch",
-                            MarmotAheadOfEpochException(groupId, privMsg.epoch, currentEpoch),
-                        )
                     } else {
                         onCandidate
                     }
@@ -1169,7 +1188,6 @@ class MarmotInboundProcessor(
                             GroupEventResult.Error(
                                 groupId,
                                 "PrivateMessage epoch ${privPeek.epoch} is ahead of local epoch $currentEpoch; ignoring",
-                                MarmotAheadOfEpochException(groupId, privPeek.epoch, currentEpoch),
                             )
                         }
 
@@ -1234,7 +1252,6 @@ class MarmotInboundProcessor(
                                 ?: GroupEventResult.Error(
                                     groupId,
                                     "Commit epoch ${pubMsg.epoch} is ahead of local epoch $currentEpoch; ignoring",
-                                    MarmotAheadOfEpochException(groupId, pubMsg.epoch, currentEpoch),
                                 )
                         }
 
@@ -1368,16 +1385,3 @@ class MarmotMissingProposalException(
         fun isMissingProposal(e: Throwable): Boolean = e.message?.contains("references unknown proposal") == true
     }
 }
-
-/**
- * An inbound event's epoch ([messageEpoch]) is ahead of the local canonical epoch
- * ([currentEpoch]), even though its outer ChaCha20-Poly1305 layer decrypted. It applies once
- * earlier epochs advance to [messageEpoch], so it is not remembered as processed;
- * [com.vitorpamplona.marmot.client.MarmotReceiver] holds it and replays it after the group
- * commits.
- */
-class MarmotAheadOfEpochException(
-    val groupId: HexKey,
-    val messageEpoch: Long,
-    val currentEpoch: Long,
-) : IllegalStateException("Group event in $groupId at epoch $messageEpoch is ahead of local epoch $currentEpoch")
