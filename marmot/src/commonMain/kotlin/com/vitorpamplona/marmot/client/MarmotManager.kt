@@ -2471,7 +2471,7 @@ class MarmotManager(
                     // Our own deletion or dismissal is decided the same way as a
                     // peer's: by the admin set of the epoch it was sent in.
                     if (requiresSourceAuthority(parsed.kind)) {
-                        decideAdminAction(nostrGroupId, parsed, epoch, propagateErrors = true)
+                        decideAdminAction(nostrGroupId, parsed, epoch, propagateErrors = false)
                     }
                 }
                 // Pinned here, at the moment the message enters the log, because

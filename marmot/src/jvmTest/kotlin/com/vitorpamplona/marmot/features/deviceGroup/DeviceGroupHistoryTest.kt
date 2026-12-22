@@ -945,6 +945,9 @@ class DeviceGroupHistoryTest {
                 )
             val picture = c.manager.buildMediaMessage(chat, reference, "picture-first", sourceEpoch = encrypted.epoch)
             a.manager.ingest(picture.outbound.signedEvent)
+            // Advance the epoch before followup so HistoryPosition strictly orders picture first.
+            val tick = c.manager.selfUpdate(chat)
+            a.manager.ingest(tick.signedEvent)
             val followup = c.manager.buildTextMessage(chat, "followup-fails-mid-bundle")
             a.manager.ingest(followup.outbound.signedEvent)
 
@@ -1128,5 +1131,35 @@ class DeviceGroupHistoryTest {
                     .orEmpty()
                     .isEmpty(),
             )
+        }
+
+    @Test
+    fun liveAdminActionRecordsInMemoryVerdictAndPinsExpiryWhenVerdictStoreThrows() =
+        runBlocking<Unit> {
+            val admin = Device(KeyPair())
+            val msgBacking = SnapshotMessageStore()
+            val faultyMsgs = FaultyMessageStore(msgBacking)
+            val reader = Device(KeyPair(), deviceGroups = false, messageStore = faultyMsgs)
+            val chat = "e1".repeat(32)
+
+            admin.manager.createCurrentProfileGroup(chat, relays, null, retention = MessageRetentionV1(60uL))
+            reader.manager.ingest(
+                admin.manager
+                    .addMemberInvites(chat, listOf(invite(reader)), emptyList())
+                    .second
+                    .single()
+                    .giftWrapEvent,
+            )
+            val spam = reader.manager.buildTextMessage(chat, "live-spam")
+            admin.manager.ingest(spam.outbound.signedEvent)
+            val removal = admin.manager.buildAdminDeletionMessage(chat, spam.innerEvent.id)
+
+            faultyMsgs.failRecordVerdict = true
+            assertIs<MarmotIngestResult.Message>(reader.manager.ingest(removal.outbound.signedEvent))
+            assertTrue(msgBacking.loadModerationVerdicts(chat).isEmpty())
+            assertEquals(true, reader.manager.moderationVerdict(chat, removal.innerEvent.id))
+            assertEquals(listOf(spam.innerEvent.id), reader.manager.adminRemovalTargets(chat, removal.innerEvent))
+            assertEquals(removal.innerEvent.createdAt + 60L, reader.manager.messageExpiries(chat)[removal.innerEvent.id])
+            assertEquals(removal.innerEvent.createdAt + 60L, msgBacking.loadExpiries(chat)[removal.innerEvent.id])
         }
 }
