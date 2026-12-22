@@ -31,6 +31,7 @@ import com.vitorpamplona.quartz.nip01Core.relay.normalizer.RelayUrlNormalizer
 import com.vitorpamplona.quartz.nip01Core.signers.NostrSignerInternal
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
@@ -572,4 +573,38 @@ class MarmotConvergenceRestartTest {
             assertEquals(m2.createdAt, cursors.groups[nostrGroupId])
             assertContentEquals(carol.context(), alice.context())
         }
+
+    /**
+     * A branch that loses one pass stays eligible (`protocol-core/convergence.md`, "Eligibility"):
+     * when it grows past the winner, a later pass must take it. Carol wins a two-against-two tie as
+     * the lower committer; then Bob's branch gains a third Commit, which opens only on Bob's
+     * second state, a state Carol holds only as a candidate.
+     */
+    private suspend fun aLosingBranchThatGrowsLaterWins(restartBetween: Boolean) {
+        val (low, high) = lowerThenHigher()
+        val (_, bob, carol) = threeMembers(bobKey = high, carolKey = low)
+        val b1 = bob.manager.selfUpdate(nostrGroupId).signedEvent
+        val b2 = bob.manager.selfUpdate(nostrGroupId).signedEvent
+        carol.manager.selfUpdate(nostrGroupId)
+        carol.manager.selfUpdate(nostrGroupId)
+        val carolsBranch = carol.context()
+
+        carol.manager.ingest(b1)
+        carol.manager.ingest(b2)
+        withTimeout(30_000) { carol.manager.driveConvergenceToSettlement(pollMs = 20) }
+        assertContentEquals(carolsBranch, carol.context(), "the lower committer wins the tie")
+
+        val b3 = bob.manager.selfUpdate(nostrGroupId).signedEvent
+        if (restartBetween) carol.restart()
+        carol.manager.ingest(b3)
+        withTimeout(30_000) { carol.manager.driveConvergenceToSettlement(pollMs = 20) }
+        assertContentEquals(bob.context(), carol.context(), "Carol must move to Bob's longer branch")
+    }
+
+    @Test
+    fun aLosingBranchThatGrowsLaterWins() = runBlocking { aLosingBranchThatGrowsLaterWins(restartBetween = false) }
+
+    /** The same across a restart, the way `amy` runs every command: the losing branch is durable too. */
+    @Test
+    fun aLosingBranchThatGrowsAfterARestartWins() = runBlocking { aLosingBranchThatGrowsLaterWins(restartBetween = true) }
 }

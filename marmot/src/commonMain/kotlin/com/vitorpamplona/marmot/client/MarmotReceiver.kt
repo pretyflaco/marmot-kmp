@@ -35,7 +35,8 @@ import kotlinx.coroutines.sync.withLock
  * at the epoch its predecessors built. So:
  *
  *  - an event whose outer layer does not open ([MarmotIngestResult.UndecryptableOuter]) is held,
- *    per group, and given another go each time a commit advances that group;
+ *    per group, and given another go each time a commit advances that group or is taken into
+ *    its convergence pass (the next Commit on a competing branch opens on that one's state);
  *  - a commit naming a proposal not received yet (a [MarmotIngestResult.Failure] caused by
  *    [MarmotMissingProposalException]) is held the same way, and given another go each time the
  *    group stages a proposal or advances;
@@ -112,6 +113,14 @@ class MarmotReceiver(
 
             is MarmotIngestResult.Commit -> {
                 replay(result.inner.groupId)
+            }
+
+            // A competing Commit's state is a candidate the next Commit on its branch, and what was
+            // sent on it, open against: what it holds may open now too.
+            is MarmotIngestResult.Ignored -> {
+                if (result.reason == MarmotIngestResult.Ignored.COMMIT_HELD_FOR_CONVERGENCE && event is GroupEvent) {
+                    event.groupId()?.let { replay(it) }
+                }
             }
 
             else -> {}

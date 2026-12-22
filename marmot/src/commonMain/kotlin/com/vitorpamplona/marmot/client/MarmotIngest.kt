@@ -97,7 +97,12 @@ sealed class MarmotIngestResult {
      */
     data class Ignored(
         val reason: String,
-    ) : MarmotIngestResult()
+    ) : MarmotIngestResult() {
+        companion object {
+            /** A divergent Commit taken into a convergence pass: it builds candidate states, not canonical ones. */
+            const val COMMIT_HELD_FOR_CONVERGENCE = "commit held for convergence"
+        }
+    }
 
     /**
      * A Welcome held until the user confirms a member's new post-quantum key
@@ -372,7 +377,7 @@ private suspend fun MarmotManager.ingestGroupEventUnrefreshed(ge: GroupEvent): M
         // means "come back", and a client that never settles repeats it
         // forever while looking idle.
         is GroupEventResult.CommitPending -> {
-            MarmotIngestResult.Ignored("commit held for convergence")
+            MarmotIngestResult.Ignored(MarmotIngestResult.Ignored.COMMIT_HELD_FOR_CONVERGENCE)
         }
 
         // Decrypted only on a losing branch: real protocol input (it may have

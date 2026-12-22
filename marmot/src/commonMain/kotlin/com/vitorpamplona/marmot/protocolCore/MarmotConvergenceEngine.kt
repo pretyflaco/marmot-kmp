@@ -179,6 +179,15 @@ class MarmotConvergenceEngine(
          */
         val settledLosers = LinkedHashSet<HexKey>()
 
+        /**
+         * The Commits of branches that lost a settled pass but stay eligible, by id, persisted with
+         * the window. Losing one pass is not permanent ineligibility (`protocol-core/convergence.md`,
+         * "Eligibility"): such a branch can grow past the winner, and its next Commit authenticates
+         * only against the loser's own states. Every later pass weighs them again, so that Commit
+         * is scored on the whole branch, and a restart rebuilds their states from them.
+         */
+        val deferredLosers = LinkedHashMap<HexKey, CandidateCommit>()
+
         /** The encoding of each retained state already written, so a write encodes only new ones. */
         val encodedStates = HashMap<String, Pair<MlsGroupState, ByteArray>>()
     }
@@ -289,6 +298,38 @@ class MarmotConvergenceEngine(
         ctx.retained.addAll(window.states.take(at + 1))
         ctx.canonicalCommits.addAll(window.commits.filter { it.sourceEpoch < epoch })
         trim(ctx)
+        window.deferredLosers.forEach { ctx.deferredLosers[it.id] = it }
+        pruneDeferredLosers(ctx)
+        // Their states are what the branch's next Commit, and any payload sent on it, opens against.
+        ctx.deferredLosers.values
+            .sortedBy { it.sourceEpoch }
+            .forEach { replayAsCandidate(ctx, it) }
+    }
+
+    /** Replay [commit] on every retained or candidate state it authenticates against, keeping the results as candidates. */
+    private fun replayAsCandidate(
+        ctx: GroupContext,
+        commit: CandidateCommit,
+    ) {
+        for (parent in ctx.retained + ctx.candidateStates.values) {
+            if (!stateEngine.authenticatesAgainst(parent, commit.bytes)) continue
+            if (!stateEngine.isAuthorized(parent, commit.bytes)) continue
+            val child = ctx.ownResults[commit.id] ?: stateEngine.replay(parent, commit.bytes) ?: continue
+            if (!stateEngine.resultingStateIsValid(child)) continue
+            ctx.candidateStates[stateEngine.stateId(child)] = child
+        }
+        trimCandidates(ctx)
+    }
+
+    /**
+     * Drop deferred losers no later pass can select: one now on the canonical path, or one whose
+     * source epoch fell out of the retained window (its branch needs a state older than the anchor,
+     * or forks outside the rollback horizon from the live tip). True if any went.
+     */
+    private fun pruneDeferredLosers(ctx: GroupContext): Boolean {
+        val oldest = ctx.retained.firstOrNull()?.let { stateEngine.epoch(it) } ?: return false
+        val canonical = ctx.canonicalCommits.mapTo(HashSet()) { it.id }
+        return ctx.deferredLosers.values.removeAll { it.sourceEpoch < oldest || it.id in canonical }
     }
 
     /**
@@ -303,7 +344,7 @@ class MarmotConvergenceEngine(
     ): WindowWrite {
         val written = HashMap<String, Pair<MlsGroupState, ByteArray>>()
         val bytes =
-            RetainedConvergenceWindow(ctx.retained.toList(), ctx.canonicalCommits.toList(), ctx.settledLosers.toList()).encode { state ->
+            RetainedConvergenceWindow(ctx.retained.toList(), ctx.canonicalCommits.toList(), ctx.settledLosers.toList(), ctx.deferredLosers.values.toList()).encode { state ->
                 val id = stateEngine.stateId(state)
                 val cached = ctx.encodedStates[id]?.takeIf { it.first === state }
                 (cached ?: (state to state.encodeTls())).also { written[id] = it }.second
@@ -686,7 +727,7 @@ class MarmotConvergenceEngine(
         // slow enough that holding the engine mutex across it would stall every
         // other group. Snapshot the inputs under the lock, resolve outside it,
         // then commit the result under the lock again.
-        val inputs = mutex.withLock { freezeInputs(groupId) } ?: return null
+        val inputs = mutex.withLock { freezeInputs(groupId) } ?: return settleWithoutBase(groupId)
 
         val graph =
             builder.build(
@@ -743,11 +784,15 @@ class MarmotConvergenceEngine(
                 val canonicalIds = ctx.canonicalCommits.mapTo(HashSet()) { it.id }
                 var losersChanged = false
                 for (commit in inputs.commits) {
-                    if (commit.id !in canonicalIds && ctx.settledLosers.add(commit.id)) losersChanged = true
+                    if (commit.id in canonicalIds) continue
+                    if (ctx.settledLosers.add(commit.id)) losersChanged = true
+                    if (ctx.deferredLosers.put(commit.id, commit) == null) losersChanged = true
                 }
                 while (ctx.settledLosers.size > MAX_SETTLED_LOSERS) ctx.settledLosers.remove(ctx.settledLosers.first())
+                if (pruneDeferredLosers(ctx)) losersChanged = true
                 if (rewound || losersChanged) write = windowSnapshot(groupId, ctx)
-                ctx.ownResults.clear()
+                // Our own losing Commits keep the state they were staged with: nothing else rebuilds it.
+                ctx.ownResults.keys.retainAll { it in ctx.deferredLosers }
                 // Keep the states of branches that LOST but stay eligible: losing
                 // one pass is not permanent ineligibility, and a payload that
                 // arrives afterwards still needs somewhere to decrypt. Everything
@@ -779,6 +824,40 @@ class MarmotConvergenceEngine(
                     outcomes = graph.outcomes,
                     decisiveRule = decisiveRule,
                 ).also { ctx.lastContested = it }
+            }
+        write?.let { writeWindow(it) }
+        return resolution
+    }
+
+    /**
+     * Close a pass none of whose Commits authenticates against a retained state, directly or
+     * through another of them: every one of its branches needs a state older than the retained
+     * anchor, so none can be selected (`protocol-core/convergence.md`, "Eligibility"), and they
+     * are stale. Returning null here instead left the pass open for good, and every caller
+     * polling for settlement spun.
+     */
+    private suspend fun settleWithoutBase(groupId: HexKey): ConvergenceResolution? {
+        var write: WindowWrite? = null
+        val resolution =
+            mutex.withLock {
+                val ctx = contexts[groupId] ?: return@withLock null
+                ctx.pass ?: return@withLock null
+                for (id in ctx.divergent.keys) ctx.settledLosers.add(id)
+                while (ctx.settledLosers.size > MAX_SETTLED_LOSERS) ctx.settledLosers.remove(ctx.settledLosers.first())
+                ctx.divergent.clear()
+                ctx.deferredLosers.clear()
+                ctx.pass = null
+                write = windowSnapshot(groupId, ctx)
+                endRecovery(ctx)
+                terminalizeIfDisbanded(groupId, ctx)
+                ConvergenceResolution(
+                    groupId = groupId,
+                    status = ConvergenceStatus.SETTLED,
+                    lifecycle = ctx.lifecycle,
+                    canonicalEpoch = groupManager.getGroup(groupId)?.epoch ?: 0L,
+                    rewound = false,
+                    outcomes = emptyList(),
+                )
             }
         write?.let { writeWindow(it) }
         return resolution
@@ -859,7 +938,7 @@ class MarmotConvergenceEngine(
      * The subtle part is the base. Branches are measured as divergences from
      * the canonical path, so if the CURRENT tip were the base the incumbent
      * would not be a branch at all and could not be compared to its
-     * challengers. The base is therefore the newest retained state a divergent
+     * challengers. The base is therefore the oldest retained state a divergent
      * commit authenticates against — everything after it is contested, the
      * incumbent included, and both sides are rebuilt from the same fork point.
      */
@@ -873,9 +952,12 @@ class MarmotConvergenceEngine(
         val tip = retained.last()
         val tipId = stateEngine.stateId(tip)
 
-        val divergent = ctx.divergent.values.toList()
+        // The losers of earlier passes compete again: a new Commit may extend one of them.
+        val divergent = ctx.divergent.values.toList() + ctx.deferredLosers.values.filter { it.id !in ctx.divergent }
+        // The oldest such state: a deferred loser may fork before the newest competitor, and a base
+        // after its fork would score the incumbent from a later point than the loser.
         val baseIndex =
-            retained.indices.lastOrNull { i ->
+            retained.indices.firstOrNull { i ->
                 divergent.any { stateEngine.authenticatesAgainst(retained[i], it.bytes) }
             } ?: return null
 
