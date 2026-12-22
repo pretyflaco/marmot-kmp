@@ -40,10 +40,12 @@ import com.vitorpamplona.marmot.features.devicePairing.ExistingDevicePairing
 import com.vitorpamplona.marmot.features.devicePairing.NewDevicePairing
 import com.vitorpamplona.marmot.mip00KeyPackages.KeyPackageUtils
 import com.vitorpamplona.quartz.marmot.mip00KeyPackages.KeyPackageEvent
+import com.vitorpamplona.quartz.marmot.mip03GroupMessages.GroupEvent
 import com.vitorpamplona.quartz.nip01Core.core.Event
 import com.vitorpamplona.quartz.nip01Core.core.toHexKey
 import com.vitorpamplona.quartz.nip01Core.crypto.KeyPair
 import com.vitorpamplona.quartz.nip01Core.signers.NostrSignerInternal
+import com.vitorpamplona.quartz.nip01Core.signers.NostrSignerSync
 import com.vitorpamplona.quartz.utils.TimeUtils
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
@@ -87,6 +89,7 @@ class DeviceGroupWorkTest {
         val stores: Stores,
         deviceGroups: Boolean = true,
         workStore: DeviceGroupWorkStore = stores.work,
+        outboxStore: DeviceGroupOutboxStore = InMemoryDeviceGroupOutboxStore(),
     ) {
         constructor(keys: KeyPair, deviceGroups: Boolean = true) : this(Stores(keys), deviceGroups)
 
@@ -100,7 +103,7 @@ class DeviceGroupWorkTest {
                 publisher = ACCEPTING_RELAY,
                 deviceGroupConfig =
                     if (deviceGroups) {
-                        MarmotDeviceGroupConfig(stores.trust, stores.privateKeyPackages, relays, workStore = workStore)
+                        MarmotDeviceGroupConfig(stores.trust, stores.privateKeyPackages, relays, workStore = workStore, outboxStore = outboxStore)
                     } else {
                         null
                     },
@@ -742,5 +745,61 @@ class DeviceGroupWorkTest {
             assertTrue(!b.groups.isMoving())
             assertEquals(first, b.groups.deviceGroupNostrId(), "the original trust is unchanged")
             assertTrue(!b.groups.trust().unlinked)
+        }
+
+    /**
+     * A move that is ready to complete while the host has let the device-group outbox fill up: the
+     * activation broadcast has nowhere to go, so the move waits. It must wait quietly. `refresh` runs
+     * after every ingested group event, so a move that threw there made every ingest throw, in every
+     * group, until the host acknowledged its outbox.
+     */
+    @Test
+    fun aMoveThatMeetsAFullOutboxWaitsWithoutBreakingIngest() =
+        runBlocking<Unit> {
+            val keys = KeyPair()
+            val a = Device(keys)
+            val c = Device(keys)
+            val d = Device(keys)
+            // B's host never acknowledged its outbox: it is at capacity.
+            val filler =
+                NostrSignerSync(KeyPair()).let { signer ->
+                    (0 until DeviceGroupOutbox.MAX_EVENTS).map { i ->
+                        val ev =
+                            signer.signNormal<GroupEvent>(
+                                createdAt = now + i,
+                                kind = GroupEvent.KIND,
+                                tags = arrayOf(arrayOf("h", "77".repeat(32))),
+                                content = "unacked-$i",
+                            )
+                        OutboundGroupEvent(ev, "77".repeat(32), "u$i", epoch = 1L)
+                    }
+                }
+            val b = Device(Stores(keys), outboxStore = InMemoryDeviceGroupOutboxStore(DeviceGroupOutbox(filler)))
+            val first = link(a, b)
+            val second = link(c, d)
+
+            val linked = pair(c, b)
+            val add = c.groups.approve(linked.link, Base64.decode(linked.keyPackage.content), b.slot(), "B moved", now)
+            val applied = c.groups.applyStaged(add)
+            d.manager.ingest(assertNotNull(applied.event).signedEvent)
+            assertIs<MarmotIngestResult.JoinedGroup>(b.manager.ingest(assertNotNull(applied.welcome).giftWrapEvent))
+            val firstCommit = assertNotNull(b.groups.applyStaged(b.groups.stageFirstCommit()).event)
+            c.manager.ingest(firstCommit.signedEvent)
+
+            // The move is due, but the outbox has no room for the activation broadcast: it waits.
+            b.groups.refresh()
+            assertTrue(b.groups.isMoving())
+            assertEquals(first, b.groups.deviceGroupNostrId())
+            // And ingest keeps working meanwhile: a sibling's heartbeat in the original group reads normally.
+            b.manager.ingest(assertNotNull(a.groups.heartbeatDue(now + 7200)).signedEvent)
+            assertTrue(b.groups.isMoving())
+            assertEquals(DeviceGroupOutbox.MAX_EVENTS, b.groups.peekOutbox().size)
+
+            // The host acknowledges what it holds; the next refresh makes the move and queues the activation.
+            b.groups.ackOutbox(b.groups.peekOutbox().map { it.signedEvent.id })
+            b.groups.refresh()
+            assertTrue(!b.groups.isMoving())
+            assertEquals(second, b.groups.deviceGroupNostrId())
+            assertTrue(b.groups.peekOutbox().isNotEmpty(), "the activation broadcast is queued once there is room")
         }
 }

@@ -270,11 +270,15 @@ class MarmotDeviceGroupManager internal constructor(
     }
 
     private suspend fun requireOutboxCapacity(needed: Int) {
-        if (needed <= 0) return
-        loadOutbox()
-        check(outbox.size + needed <= DeviceGroupOutbox.MAX_EVENTS) {
+        check(hasOutboxCapacity(needed)) {
             "Device-group outbox capacity exceeded (max=${DeviceGroupOutbox.MAX_EVENTS})"
         }
+    }
+
+    private suspend fun hasOutboxCapacity(needed: Int): Boolean {
+        if (needed <= 0) return true
+        loadOutbox()
+        return outbox.size + needed <= DeviceGroupOutbox.MAX_EVENTS
     }
 
     private suspend fun enqueueOutbox(events: List<OutboundGroupEvent>) {
@@ -304,7 +308,8 @@ class MarmotDeviceGroupManager internal constructor(
      * The outbox holds at most [DeviceGroupOutbox.MAX_EVENTS] events. While it is full, a sibling's
      * KeyPackage or broadcast request makes `MarmotManager.ingest` throw [IllegalStateException]
      * without counting the request as answered, so the sibling's next request is answered once
-     * [ackOutbox] frees room; a move waits the same way. Hosts should acknowledge promptly.
+     * [ackOutbox] frees room. A move that is ready to complete waits instead, without throwing, and
+     * is made by the first [refresh] after [ackOutbox] frees room. Hosts should acknowledge promptly.
      */
     suspend fun peekOutbox(): List<OutboundGroupEvent> =
         lock.withLock {
@@ -1360,9 +1365,14 @@ class MarmotDeviceGroupManager internal constructor(
                 .filter { it.slot != t.ownSlot }
                 .map { DeviceGroupTrust.CarriedRejection(it.slot, it.reason.code, it.rejectedAt, it.tagSignatureKey) }
         val movedFrom = if (oldNostrId != null && t.trustedGroupId != null) DeviceGroupTrust.MovedFrom(t.trustedGroupId, oldNostrId) else null
-        // Pre-check outbox capacity before committing the move so a full outbox never drops
-        // destination activation while clearing the pending move state.
-        if (manager != null) requireOutboxCapacity(SmallStateMessages.updates(sync().items).size + 1)
+        // Check outbox capacity before committing the move so a full outbox never drops destination
+        // activation while clearing the pending move state. A full outbox makes the move wait for a
+        // later refresh rather than throw: refresh runs after every ingested group event and every
+        // applied Commit, so throwing here broke all of them until the host acknowledged its outbox.
+        if (manager != null && !hasOutboxCapacity(SmallStateMessages.updates(sync().items).size + 1)) {
+            Log.w(TAG) { "the move to ${move.nostrGroupId.take(8)} waits for room in the device-group outbox" }
+            return
+        }
         // `Old-group work`: clear owed histories and edits strictly before switching trust to destination.
         if (!loadWork()) return
         workLoadLock.withLock {
