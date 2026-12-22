@@ -659,4 +659,66 @@ class DeviceGroupOutboxTest {
             adds.single().deviceGroupEvents.forEach { b.manager.ingest(it.signedEvent) }
             assertTrue(b.manager.groupManager.isMember(chat))
         }
+
+    @Test
+    fun aFullOutboxDoesNotAbortConvergenceSettlementOfARewoundDeviceGroup() =
+        runBlocking<Unit> {
+            val (a, b) = linkedPair()
+            val c = PersistentDevice(KeyPair())
+            c.groups.start()
+
+            // Both devices hold a small-state item, so whichever branch loses owes it again on rewind.
+            val chat = "f6".repeat(32)
+            c.manager.createCurrentProfileGroup(chat, relays, GroupProfileV1("Full Outbox Room", ""))
+            val (_, welcomes) = c.manager.addMemberInvites(chat, listOf(invite(a), invite(b)), emptyList())
+            assertIs<MarmotIngestResult.JoinedGroup>(a.manager.ingest(welcomes[0].giftWrapEvent))
+            assertIs<MarmotIngestResult.JoinedGroup>(b.manager.ingest(welcomes[1].giftWrapEvent))
+            a.groups.changeSetting(chat, "pin", "true", now).forEach { b.manager.ingest(it.signedEvent) }
+
+            // The host never acknowledged anything: both outboxes are at capacity.
+            val deviceGroup = assertNotNull(a.groups.deviceGroupNostrId())
+            val signer = NostrSignerSync(KeyPair())
+            for ((d, dev) in listOf(a, b).withIndex()) {
+                val filler =
+                    (0 until DeviceGroupOutbox.MAX_EVENTS).map { i ->
+                        val ev =
+                            signer.signNormal<GroupEvent>(
+                                createdAt = now + i,
+                                kind = GroupEvent.KIND,
+                                tags = arrayOf(arrayOf("h", deviceGroup)),
+                                content = "unacked-$d-$i",
+                            )
+                        OutboundGroupEvent(ev, deviceGroup, "f$d-$i", epoch = 1L)
+                    }
+                dev.outboxStore.save(DeviceGroupOutbox(filler))
+                dev.restart()
+                assertEquals(DeviceGroupOutbox.MAX_EVENTS, dev.groups.peekOutbox().size)
+            }
+
+            // Both devices commit from the same epoch, so settlement rewinds one of them.
+            val fromA = assertNotNull(a.groups.applyStaged(a.groups.stageAnnouncement("a1".repeat(32))).event)
+            val fromB = assertNotNull(b.groups.applyStaged(b.groups.stageAnnouncement("b1".repeat(32))).event)
+            a.manager.ingest(fromB.signedEvent)
+            b.manager.ingest(fromA.signedEvent)
+            a.manager.driveConvergenceToSettlement(pollMs = 1)
+            b.manager.driveConvergenceToSettlement(pollMs = 1)
+
+            // The rewound device could not queue what it owes, but settlement still finished on both.
+            assertTrue(
+                a.manager.inboundProcessor
+                    .openConvergencePasses()
+                    .isEmpty(),
+            )
+            assertTrue(
+                b.manager.inboundProcessor
+                    .openConvergencePasses()
+                    .isEmpty(),
+            )
+            val ga = assertNotNull(a.manager.groupManager.getGroup(deviceGroup))
+            val gb = assertNotNull(b.manager.groupManager.getGroup(deviceGroup))
+            assertEquals(ga.epoch, gb.epoch)
+            assertContentEquals(ga.epochAuthenticator, gb.epochAuthenticator)
+            assertEquals(DeviceGroupOutbox.MAX_EVENTS, a.groups.peekOutbox().size)
+            assertEquals(DeviceGroupOutbox.MAX_EVENTS, b.groups.peekOutbox().size)
+        }
 }

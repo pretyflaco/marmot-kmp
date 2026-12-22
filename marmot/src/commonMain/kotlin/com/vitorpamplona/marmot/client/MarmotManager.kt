@@ -2114,8 +2114,18 @@ class MarmotManager(
                     currentCoroutineContext().ensureActive()
                     Log.w("MarmotManager", "Could not derive the settled state of ${resolution.groupId}", e)
                 }
-                // The device group's own branch lost: what it sent on it is owed again.
-                if (resolution.rewound) deviceGroups?.onDeviceGroupRewound(resolution.groupId)
+                // The device group's own branch lost: what it sent on it is owed again. Queuing
+                // that fails when the host has let the outbox fill up; the items still go out on
+                // the next broadcast, and the rest of this settlement (the disband decision below,
+                // the other groups' resolutions) must not be skipped for it.
+                if (resolution.rewound) {
+                    try {
+                        deviceGroups?.onDeviceGroupRewound(resolution.groupId)
+                    } catch (e: Exception) {
+                        currentCoroutineContext().ensureActive()
+                        Log.w("MarmotManager", "Could not queue the small state the rewound device group ${resolution.groupId} owes", e)
+                    }
+                }
                 // Settlement is the only moment a pending disband can be
                 // decided: the branch is chosen, so the request has either won,
                 // lost and needs regenerating, or become impossible. Doing it
