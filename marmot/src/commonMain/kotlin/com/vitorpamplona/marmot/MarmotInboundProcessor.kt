@@ -414,9 +414,9 @@ class MarmotInboundProcessor(
                 GroupEventResult.Error(groupId, "Failed to process GroupEvent: ${e.message}", e)
             }
 
-        // Track processed events for dedup — except the two results that must
-        // stay RETRYABLE, because for both of them "we saw this" is not the
-        // same as "we are done with this".
+        // Track processed events for dedup via an explicit allowlist of applied
+        // or admitted outcomes, because for non-applied results "we saw this" is
+        // not the same as "we are done with this".
         //
         // UndecryptableOuterLayer is typically a future-epoch arrival buffered
         // by the handler and replayed once a CommitProcessed advances our
@@ -437,13 +437,32 @@ class MarmotInboundProcessor(
         // applies once the proposal is staged (MarmotReceiver gives it another
         // go then), so it must not read as a duplicate on that retry.
         //
-        // DoS is bounded for all three by the handler's per-group pending buffer.
+        // RefusedByLifecycle returns before outer decryption and message-ID
+        // extraction, so it is also excluded here alongside
+        // GroupEventResult.Error: held retries (such as missing-proposal
+        // commits or candidate-branch messages) stay retryable through
+        // MarmotManager.ingest, with DoS on held retries bounded by
+        // MarmotReceiver's per-group pending buffer. Note that because Error
+        // covers all MLS/inner validation errors, permanent errors (such as a
+        // forged inner id, author mismatch, or invalid membership_tag) are not
+        // deduplicated here and will be re-evaluated if relayed again.
         val idToRemember = messageId
-        if (idToRemember != null &&
-            result !is GroupEventResult.UndecryptableOuterLayer &&
-            result !is GroupEventResult.AppMessageOnCandidateBranch &&
-            !(result is GroupEventResult.Error && result.cause is MarmotMissingProposalException)
-        ) {
+        val shouldRemember =
+            when (result) {
+                is GroupEventResult.ApplicationMessage,
+                is GroupEventResult.CommitProcessed,
+                is GroupEventResult.ProposalStaged,
+                is GroupEventResult.CommitPending,
+                is GroupEventResult.Duplicate,
+                -> true
+
+                is GroupEventResult.UndecryptableOuterLayer,
+                is GroupEventResult.AppMessageOnCandidateBranch,
+                is GroupEventResult.RefusedByLifecycle,
+                is GroupEventResult.Error,
+                -> false
+            }
+        if (idToRemember != null && shouldRemember) {
             processedIdsMutex.withLock {
                 processedMessageIds.add(idToRemember)
                 // Trim the set if it exceeds the max size
