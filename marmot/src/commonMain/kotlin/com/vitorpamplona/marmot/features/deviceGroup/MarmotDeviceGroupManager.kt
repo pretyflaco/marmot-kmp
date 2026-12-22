@@ -300,6 +300,11 @@ class MarmotDeviceGroupManager internal constructor(
      * Pending answers and proposals queued for the device group (`marmot-kmp#32`), in FIFO order,
      * without removing them. Callers using a durable [DeviceGroupOutboxStore] should persist or
      * publish these events and remove only acknowledged ids via [ackOutbox].
+     *
+     * The outbox holds at most [DeviceGroupOutbox.MAX_EVENTS] events. While it is full, a sibling's
+     * KeyPackage or broadcast request makes `MarmotManager.ingest` throw [IllegalStateException]
+     * without counting the request as answered, so the sibling's next request is answered once
+     * [ackOutbox] frees room; a move waits the same way. Hosts should acknowledge promptly.
      */
     suspend fun peekOutbox(): List<OutboundGroupEvent> =
         lock.withLock {
