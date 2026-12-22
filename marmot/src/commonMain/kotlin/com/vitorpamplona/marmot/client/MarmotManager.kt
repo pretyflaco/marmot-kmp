@@ -2357,18 +2357,30 @@ class MarmotManager(
      *
      * Refused for an admin, which must step down first: [leave] does both.
      */
-    suspend fun leaveGroup(nostrGroupId: HexKey): OutboundGroupEvent {
-        // leaveGroup() returns the framed standalone SelfRemove proposal
-        // (PublicMessage{Proposal}) plus the pre-commit exporter key for
-        // outer encryption. Runs BEFORE we tear down the subscriptions so
-        // the pre-commit exporter is still derivable.
-        val (framedBytes, exporterKey) = groupManager.leaveGroup(nostrGroupId)
-        val outboundEvent =
-            outboundProcessor.buildCommitEvent(
-                nostrGroupId = nostrGroupId,
-                commitBytes = framedBytes,
-                exporterKey = exporterKey,
-            )
+    suspend fun leaveGroup(nostrGroupId: HexKey): OutboundGroupEvent = leaveGroup(nostrGroupId) {}
+
+    /**
+     * Variant of [leaveGroup] that builds the signed proposal and passes it to [beforeRemove] before
+     * deleting local MLS group state, under [MlsGroupManager]'s mutex.
+     */
+    internal suspend fun leaveGroup(
+        nostrGroupId: HexKey,
+        beforeRemove: suspend (OutboundGroupEvent) -> Unit,
+    ): OutboundGroupEvent {
+        // leaveGroup() builds the framed standalone SelfRemove proposal
+        // (PublicMessage{Proposal}) plus the pre-commit exporter key BEFORE
+        // deleting local state or subscriptions, so outer encryption still
+        // succeeds and callers can persist the outbox entry before teardown.
+        lateinit var outboundEvent: OutboundGroupEvent
+        groupManager.leaveGroup(nostrGroupId) { framedBytes, exporterKey ->
+            outboundEvent =
+                outboundProcessor.buildCommitEvent(
+                    nostrGroupId = nostrGroupId,
+                    commitBytes = framedBytes,
+                    exporterKey = exporterKey,
+                )
+            beforeRemove(outboundEvent)
+        }
 
         // A departure is a SelfRemove PROPOSAL, not a local commit: another
         // authorized member commits it, so the leaver has no pending state and

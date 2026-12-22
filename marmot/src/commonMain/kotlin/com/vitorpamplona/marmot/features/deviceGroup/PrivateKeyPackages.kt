@@ -208,6 +208,11 @@ class MarmotDeviceGroupConfig(
      * and imported attachment keys ([DeviceGroupWork]), so they survive a restart. Encrypt at rest.
      */
     val workStore: DeviceGroupWorkStore = InMemoryDeviceGroupWorkStore(),
+    /**
+     * Pending device-group answers and proposals ([DeviceGroupOutbox]) waiting for acknowledgement,
+     * so they survive crashes before the host persists or publishes them. Encrypt at rest.
+     */
+    val outboxStore: DeviceGroupOutboxStore = InMemoryDeviceGroupOutboxStore(),
 ) {
     @Deprecated("Kept for binary compatibility", level = DeprecationLevel.HIDDEN)
     constructor(
@@ -227,4 +232,26 @@ class MarmotDeviceGroupConfig(
         client: String,
         platform: String,
     ) : this(trustStore, privateKeyPackageStore, relays, accountSyncStore, relayProvider, client, platform, InMemoryDeviceGroupWorkStore())
+
+    @Deprecated("Kept for binary compatibility", level = DeprecationLevel.HIDDEN)
+    constructor(
+        trustStore: DeviceGroupTrustStore,
+        privateKeyPackageStore: PrivateKeyPackageStore,
+        relays: List<String>,
+        accountSyncStore: AccountSyncStore,
+        relayProvider: (suspend () -> List<String>)?,
+        client: String,
+        platform: String,
+        workStore: DeviceGroupWorkStore,
+    ) : this(
+        trustStore,
+        privateKeyPackageStore,
+        relays,
+        accountSyncStore,
+        relayProvider,
+        client,
+        platform,
+        workStore,
+        InMemoryDeviceGroupOutboxStore(),
+    )
 }
