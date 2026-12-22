@@ -57,6 +57,11 @@ internal class RetainedConvergenceWindow(
     val commits: List<CandidateCommit>,
     /** Commit digests (hex, [CandidateCommit.id]) that lost a settled pass, oldest first. */
     val settledLosers: List<String> = emptyList(),
+    /**
+     * Commits of branches that lost a settled pass but stay eligible, oldest first: a later pass
+     * weighs them again (`protocol-core/convergence.md`, "Eligibility"), restarted or not.
+     */
+    val deferredLosers: List<CandidateCommit> = emptyList(),
 ) {
     /**
      * [encodeState] lets the engine reuse the bytes of a state it already wrote: the window moves
@@ -74,12 +79,18 @@ internal class RetainedConvergenceWindow(
         }
         writer.putUint16(settledLosers.size)
         settledLosers.forEach { writer.putOpaqueVarInt(it.hexToByteArray()) }
+        writer.putUint16(deferredLosers.size)
+        deferredLosers.forEach {
+            writer.putUint64(it.sourceEpoch)
+            writer.putOpaqueVarInt(it.bytes)
+        }
         return writer.toByteArray()
     }
 
     companion object {
-        const val VERSION = 2
+        const val VERSION = 3
         private const val VERSION_ONE = 1
+        private const val VERSION_TWO = 2
 
         /** Null for bytes this version cannot read: the caller starts over from its tip. */
         fun decodeOrNull(
@@ -89,7 +100,7 @@ internal class RetainedConvergenceWindow(
             try {
                 val reader = TlsReader(bytes)
                 val version = reader.readUint8()
-                if (version != VERSION && version != VERSION_ONE) {
+                if (version != VERSION && version != VERSION_TWO && version != VERSION_ONE) {
                     null
                 } else {
                     val states = (0 until reader.readUint16()).map { MlsGroupState.decodeTls(reader.readOpaqueVarInt()) }
@@ -104,7 +115,16 @@ internal class RetainedConvergenceWindow(
                         } else {
                             (0 until reader.readUint16()).map { reader.readOpaqueVarInt().toHexKey() }
                         }
-                    if (reader.remaining != 0) null else RetainedConvergenceWindow(states, commits, losers)
+                    val deferred =
+                        if (version != VERSION) {
+                            emptyList()
+                        } else {
+                            (0 until reader.readUint16()).map {
+                                val epoch = reader.readUint64()
+                                commitOf(reader.readOpaqueVarInt(), epoch)
+                            }
+                        }
+                    if (reader.remaining != 0) null else RetainedConvergenceWindow(states, commits, losers, deferred)
                 }
             } catch (_: Exception) {
                 null

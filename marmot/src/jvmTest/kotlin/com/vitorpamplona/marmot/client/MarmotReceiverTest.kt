@@ -26,7 +26,9 @@ import com.vitorpamplona.quartz.nip01Core.core.Event
 import com.vitorpamplona.quartz.nip01Core.crypto.KeyPair
 import com.vitorpamplona.quartz.nip01Core.signers.NostrSignerInternal
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import kotlin.test.Test
+import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
@@ -178,5 +180,55 @@ class MarmotReceiverTest {
             // Joining must set the baseline. Without it the commit that added Carol became the
             // baseline instead, and Bob's timeline never said that she joined.
             assertEquals(1, bob.systemRows(nostrGroupId).size)
+        }
+
+    /**
+     * Relays deliver a competing branch out of order: its second Commit opens only on the state its
+     * first one builds, which is a candidate here, not canonical. Held when it arrives first, it
+     * must be tried again once the first is taken into the convergence pass, or the branch is
+     * scored one Commit short and loses to a shorter one.
+     */
+    @Test
+    fun `a competing branch delivered out of order is scored whole`() =
+        runBlocking<Unit> {
+            val alice = Member()
+            val bob = Member()
+            val carol = Member()
+            alice.createGroup()
+            val (_, bobWelcome) = alice.manager.addMember(nostrGroupId, bob.keyPackage(), emptyList())
+            bob.manager.ingest(bobWelcome!!.giftWrapEvent)
+            val (addCarol, carolWelcome) = alice.manager.addMember(nostrGroupId, carol.keyPackage(), emptyList())
+            bob.manager.ingest(addCarol!!.signedEvent)
+            carol.manager.ingest(carolWelcome!!.giftWrapEvent)
+
+            val b1 = bob.manager.selfUpdate(nostrGroupId).signedEvent
+            val b2 = bob.manager.selfUpdate(nostrGroupId).signedEvent
+            carol.manager.selfUpdate(nostrGroupId)
+
+            val receiver = carol.receiver()
+            assertIs<MarmotIngestResult.UndecryptableOuter>(receiver.receive(b2))
+            receiver.receive(b1)
+            assertEquals(0, receiver.pendingCount(nostrGroupId), "the second Commit opens once the first is a candidate")
+            withTimeout(30_000) { carol.manager.driveConvergenceToSettlement(pollMs = 20) }
+
+            assertEquals(
+                bob.manager.groupManager
+                    .getGroup(nostrGroupId)!!
+                    .epoch,
+                carol.manager.groupManager
+                    .getGroup(nostrGroupId)!!
+                    .epoch,
+                "Carol must land on Bob's two-Commit branch",
+            )
+            assertContentEquals(
+                bob.manager.groupManager
+                    .snapshot(nostrGroupId)!!
+                    .groupContext
+                    .toTlsBytes(),
+                carol.manager.groupManager
+                    .snapshot(nostrGroupId)!!
+                    .groupContext
+                    .toTlsBytes(),
+            )
         }
 }

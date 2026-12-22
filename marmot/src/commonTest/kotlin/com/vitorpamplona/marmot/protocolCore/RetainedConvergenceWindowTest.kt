@@ -45,22 +45,44 @@ class RetainedConvergenceWindowTest {
     }
 
     @Test
-    fun versionTwoLayoutIsPinned() {
+    fun versionTwoLayoutStillReads() {
+        // What 3.6.0 wrote: no deferred losers.
         val loser = "ab".repeat(32)
-        val window = RetainedConvergenceWindow(emptyList(), listOf(commit(byteArrayOf(7, 8), 3)), listOf(loser))
-        val expected = byteArrayOf(2, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 3, 2, 7, 8, 0, 1, 32) + ByteArray(32) { 0xab.toByte() }
+        val v2 = byteArrayOf(2, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 3, 2, 7, 8, 0, 1, 32) + ByteArray(32) { 0xab.toByte() }
+        val decoded = assertNotNull(RetainedConvergenceWindow.decodeOrNull(v2, ::commit))
+        assertEquals(3L, decoded.commits.single().sourceEpoch)
+        assertEquals(listOf(loser), decoded.settledLosers)
+        assertEquals(emptyList(), decoded.deferredLosers)
+    }
+
+    @Test
+    fun versionThreeLayoutIsPinned() {
+        val loser = "ab".repeat(32)
+        val window =
+            RetainedConvergenceWindow(
+                emptyList(),
+                listOf(commit(byteArrayOf(7, 8), 3)),
+                listOf(loser),
+                listOf(commit(byteArrayOf(5), 4)),
+            )
+        val expected =
+            byteArrayOf(3, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 3, 2, 7, 8, 0, 1, 32) + ByteArray(32) { 0xab.toByte() } +
+                byteArrayOf(0, 1, 0, 0, 0, 0, 0, 0, 0, 4, 1, 5)
         assertContentEquals(expected, window.encode())
 
         val decoded = assertNotNull(RetainedConvergenceWindow.decodeOrNull(expected, ::commit))
         assertEquals(3L, decoded.commits.single().sourceEpoch)
         assertEquals(listOf(loser), decoded.settledLosers)
+        assertEquals(4L, decoded.deferredLosers.single().sourceEpoch)
+        assertContentEquals(byteArrayOf(5), decoded.deferredLosers.single().bytes)
     }
 
     @Test
     fun unreadableBytesStartOverFromTheTip() {
-        assertNull(RetainedConvergenceWindow.decodeOrNull(byteArrayOf(3, 0, 0, 0, 0, 0, 0), ::commit), "an unknown version")
+        assertNull(RetainedConvergenceWindow.decodeOrNull(byteArrayOf(4, 0, 0, 0, 0, 0, 0), ::commit), "an unknown version")
         assertNull(RetainedConvergenceWindow.decodeOrNull(byteArrayOf(1, 0, 0, 0, 0, 9), ::commit), "trailing bytes")
         assertNull(RetainedConvergenceWindow.decodeOrNull(byteArrayOf(1, 0, 1), ::commit), "a cut record")
         assertNull(RetainedConvergenceWindow.decodeOrNull(byteArrayOf(2, 0, 0, 0, 0), ::commit), "a version 2 record without its losers")
+        assertNull(RetainedConvergenceWindow.decodeOrNull(byteArrayOf(3, 0, 0, 0, 0, 0, 0), ::commit), "a version 3 record without its deferred losers")
     }
 }
