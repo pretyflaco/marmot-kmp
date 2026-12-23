@@ -51,22 +51,115 @@ import com.vitorpamplona.quartz.nip01Core.core.toHexKey
  *
  * It holds bundle keys and attachment keys: a store MUST encrypt it at rest.
  */
-data class DeviceGroupWork(
+class DeviceGroupWork(
     val owed: List<OwedHistory> = emptyList(),
     val kept: List<KeptDelivery> = emptyList(),
     val edits: List<KeptEdit> = emptyList(),
     val attachmentKeys: List<AttachmentKey> = emptyList(),
-    val pendingKeyPackageRequests: List<PendingKeyPackageRequest> = emptyList(),
-    val rewindBroadcastPending: Boolean = false,
-    val broadcastRequestPending: Boolean = false,
 ) {
-    @Deprecated("Kept for binary compatibility", level = DeprecationLevel.HIDDEN)
+    private var _pendingKeyPackageRequests: List<PendingKeyPackageRequest> = emptyList()
+    private var _rewindBroadcastPending: Boolean = false
+    private var _broadcastRequestPending: Boolean = false
+
+    /**
+     * Inbound private KeyPackage requests waiting for room in a full device-group outbox.
+     * Multiple deferred requests from the same `(senderSlot, ciphersuite)` coalesce by keeping
+     * `maxOf(want)` and the latest `requestEventId` (with issued stock always bounded by
+     * [MarmotDeviceGroupManager.MAX_PRIVATE_PER_SIBLING]).
+     */
+    val pendingKeyPackageRequests: List<PendingKeyPackageRequest>
+        get() = _pendingKeyPackageRequests
+
+    /** Whether a rewound device group still owes a small-state re-broadcast once the outbox has room. */
+    val rewindBroadcastPending: Boolean
+        get() = _rewindBroadcastPending
+
+    /** Whether a sibling's broadcast request is still waiting for room in the outbox. */
+    val broadcastRequestPending: Boolean
+        get() = _broadcastRequestPending
+
     constructor(
         owed: List<OwedHistory>,
         kept: List<KeptDelivery>,
         edits: List<KeptEdit>,
         attachmentKeys: List<AttachmentKey>,
-    ) : this(owed, kept, edits, attachmentKeys, emptyList(), false, false)
+        pendingKeyPackageRequests: List<PendingKeyPackageRequest>,
+        rewindBroadcastPending: Boolean,
+        broadcastRequestPending: Boolean,
+    ) : this(owed, kept, edits, attachmentKeys) {
+        _pendingKeyPackageRequests = pendingKeyPackageRequests
+        _rewindBroadcastPending = rewindBroadcastPending
+        _broadcastRequestPending = broadcastRequestPending
+    }
+
+    operator fun component1(): List<OwedHistory> = owed
+
+    operator fun component2(): List<KeptDelivery> = kept
+
+    operator fun component3(): List<KeptEdit> = edits
+
+    operator fun component4(): List<AttachmentKey> = attachmentKeys
+
+    fun copy(
+        owed: List<OwedHistory> = this.owed,
+        kept: List<KeptDelivery> = this.kept,
+        edits: List<KeptEdit> = this.edits,
+        attachmentKeys: List<AttachmentKey> = this.attachmentKeys,
+    ): DeviceGroupWork =
+        DeviceGroupWork(
+            owed = owed,
+            kept = kept,
+            edits = edits,
+            attachmentKeys = attachmentKeys,
+            pendingKeyPackageRequests = pendingKeyPackageRequests,
+            rewindBroadcastPending = rewindBroadcastPending,
+            broadcastRequestPending = broadcastRequestPending,
+        )
+
+    fun withDeferredOutbox(
+        pendingKeyPackageRequests: List<PendingKeyPackageRequest> = this.pendingKeyPackageRequests,
+        rewindBroadcastPending: Boolean = this.rewindBroadcastPending,
+        broadcastRequestPending: Boolean = this.broadcastRequestPending,
+    ): DeviceGroupWork =
+        DeviceGroupWork(
+            owed = owed,
+            kept = kept,
+            edits = edits,
+            attachmentKeys = attachmentKeys,
+            pendingKeyPackageRequests = pendingKeyPackageRequests,
+            rewindBroadcastPending = rewindBroadcastPending,
+            broadcastRequestPending = broadcastRequestPending,
+        )
+
+    override fun equals(other: Any?): Boolean =
+        this === other ||
+            (
+                other is DeviceGroupWork &&
+                    owed == other.owed &&
+                    kept == other.kept &&
+                    edits == other.edits &&
+                    attachmentKeys == other.attachmentKeys &&
+                    pendingKeyPackageRequests == other.pendingKeyPackageRequests &&
+                    rewindBroadcastPending == other.rewindBroadcastPending &&
+                    broadcastRequestPending == other.broadcastRequestPending
+            )
+
+    override fun hashCode(): Int {
+        var result = owed.hashCode()
+        result = 31 * result + kept.hashCode()
+        result = 31 * result + edits.hashCode()
+        result = 31 * result + attachmentKeys.hashCode()
+        result = 31 * result + pendingKeyPackageRequests.hashCode()
+        result = 31 * result + rewindBroadcastPending.hashCode()
+        result = 31 * result + broadcastRequestPending.hashCode()
+        return result
+    }
+
+    override fun toString(): String =
+        "DeviceGroupWork(owed=$owed, kept=$kept, edits=$edits, attachmentKeys=$attachmentKeys, " +
+            "pendingKeyPackageRequests=$pendingKeyPackageRequests, " +
+            "rewindBroadcastPending=$rewindBroadcastPending, " +
+            "broadcastRequestPending=$broadcastRequestPending)"
 
     /** A chat's history this device owes the sibling in [slot], since [owedAt]. */
     data class OwedHistory(
@@ -206,7 +299,12 @@ data class DeviceGroupWork(
     companion object {
         const val VERSION = 1
         const val VERSION_V2 = 2
-        const val MAX_PENDING_KEY_PACKAGE_REQUESTS = 32
+
+        /**
+         * Upper bound on distinct deferred `(senderSlot, ciphersuite)` KeyPackage requests.
+         * Exceeds the maximum valid roster/ciphersuite cross-product (20 devices * 8 ciphersuites = 160).
+         */
+        const val MAX_PENDING_KEY_PACKAGE_REQUESTS = 256
         private const val RENAME_ID_SIZE = 16
         private const val FLAG_REWIND_BROADCAST = 1
         private const val FLAG_BROADCAST_REQUEST = 2
