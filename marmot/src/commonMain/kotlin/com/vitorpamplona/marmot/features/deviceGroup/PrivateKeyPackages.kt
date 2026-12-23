@@ -213,6 +213,17 @@ class MarmotDeviceGroupConfig(
      * so they survive crashes before the host persists or publishes them. Encrypt at rest.
      */
     val outboxStore: DeviceGroupOutboxStore = InMemoryDeviceGroupOutboxStore(),
+    /**
+     * Optional notification invoked synchronously, strictly outside [MarmotDeviceGroupManager]'s
+     * internal lock, whenever new events are durably appended to the device-group outbox (from
+     * inbound app events, `start()`, `refresh()`, chat admission declines, or background
+     * convergence settlement rewinds).
+     *
+     * Hosts can use this to wake their asynchronous outbox flusher without polling or taking over
+     * convergence settlement. Exceptions thrown by this callback are caught and logged so they
+     * never abort ingest or settlement.
+     */
+    val onOutboxUpdated: (() -> Unit)? = null,
 ) {
     @Deprecated("Kept for binary compatibility", level = DeprecationLevel.HIDDEN)
     constructor(
@@ -253,5 +264,29 @@ class MarmotDeviceGroupConfig(
         platform,
         workStore,
         InMemoryDeviceGroupOutboxStore(),
+    )
+
+    @Deprecated("Kept for binary compatibility", level = DeprecationLevel.HIDDEN)
+    constructor(
+        trustStore: DeviceGroupTrustStore,
+        privateKeyPackageStore: PrivateKeyPackageStore,
+        relays: List<String>,
+        accountSyncStore: AccountSyncStore,
+        relayProvider: (suspend () -> List<String>)?,
+        client: String,
+        platform: String,
+        workStore: DeviceGroupWorkStore,
+        outboxStore: DeviceGroupOutboxStore,
+    ) : this(
+        trustStore,
+        privateKeyPackageStore,
+        relays,
+        accountSyncStore,
+        relayProvider,
+        client,
+        platform,
+        workStore,
+        outboxStore,
+        null,
     )
 }

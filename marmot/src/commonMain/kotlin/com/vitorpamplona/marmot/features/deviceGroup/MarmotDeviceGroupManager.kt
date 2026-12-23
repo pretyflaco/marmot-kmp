@@ -121,6 +121,7 @@ class MarmotDeviceGroupManager internal constructor(
     private val platform: String = "",
     private val workStore: DeviceGroupWorkStore = InMemoryDeviceGroupWorkStore(),
     private val outboxStore: DeviceGroupOutboxStore = InMemoryDeviceGroupOutboxStore(),
+    private val onOutboxUpdated: (() -> Unit)? = null,
 ) {
     /** The device group of [manager], as its config sets it up. Call [start] before use. */
     constructor(manager: MarmotManager, config: MarmotDeviceGroupConfig) :
@@ -138,6 +139,7 @@ class MarmotDeviceGroupManager internal constructor(
             config.platform,
             config.workStore,
             config.outboxStore,
+            config.onOutboxUpdated,
         )
 
     /** Linking only, over a bare [MlsGroupManager], with this device's slot given. */
@@ -169,6 +171,35 @@ class MarmotDeviceGroupManager internal constructor(
      * [applyStaged] takes it only for its [refresh].
      */
     private val lock = Mutex()
+    private var outboxDirtyForCallback = false
+
+    private suspend inline fun <T> withOutboxNotifyLock(block: () -> T): T {
+        var shouldNotify = false
+        try {
+            return lock.withLock {
+                try {
+                    block()
+                } finally {
+                    if (outboxDirtyForCallback) {
+                        outboxDirtyForCallback = false
+                        shouldNotify = true
+                    }
+                }
+            }
+        } finally {
+            if (shouldNotify) notifyOutboxUpdated()
+        }
+    }
+
+    private fun notifyOutboxUpdated() {
+        val callback = onOutboxUpdated ?: return
+        try {
+            callback()
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            Log.w(TAG, "onOutboxUpdated callback failed", e)
+        }
+    }
 
     /**
      * The device-group state [refresh] last brought everything up to date for (group, epoch,
@@ -195,6 +226,12 @@ class MarmotDeviceGroupManager internal constructor(
      * KeyPackages it mints carry its device tag.
      */
     suspend fun start() {
+        withOutboxNotifyLock {
+            startLocked()
+        }
+    }
+
+    private suspend fun startLocked() {
         val m = manager
         if (slot == null && m != null) slot = m.keyPackageRotationManager.getOrCreateSlotDTag(KeyPackageUtils.PRIMARY_SLOT)
         cached = trustStore.load() ?: DeviceGroupTrust(ownSlot)
@@ -298,6 +335,7 @@ class MarmotDeviceGroupManager internal constructor(
         }
         outboxStore.save(DeviceGroupOutbox(updated))
         outbox = updated
+        outboxDirtyForCallback = true
     }
 
     /**
@@ -1246,9 +1284,9 @@ class MarmotDeviceGroupManager internal constructor(
      * [stageInactivity], …) are the front end's maintenance tick to stage, publish and [applyStaged].
      */
     suspend fun refresh() {
-        lock.withLock {
+        withOutboxNotifyLock {
             if (cached == null) {
-                start()
+                startLocked()
             } else if (workLoadFailed) {
                 loadWork()
             }
@@ -1592,25 +1630,25 @@ class MarmotDeviceGroupManager internal constructor(
         epoch: Long,
         now: Long = TimeUtils.now(),
     ) {
-        lock.withLock {
-            if (!isTrustedDeviceGroup(nostrGroupId)) return@withLock
-            val event = Event.fromJsonOrNull(innerEventJson) ?: return@withLock
-            val group = groupManager.getGroup(nostrGroupId) ?: return@withLock
-            val roster = DeviceRosterRules.rosterOf(group.view().extensions) ?: return@withLock
+        withOutboxNotifyLock {
+            if (!isTrustedDeviceGroup(nostrGroupId)) return@withOutboxNotifyLock
+            val event = Event.fromJsonOrNull(innerEventJson) ?: return@withOutboxNotifyLock
+            val group = groupManager.getGroup(nostrGroupId) ?: return@withOutboxNotifyLock
+            val roster = DeviceRosterRules.rosterOf(group.view().extensions) ?: return@withOutboxNotifyLock
             // The sending leaf as it was in the epoch the message was sent in (`Receiving`): the current
             // tree for the current epoch, the claims recorded while an older epoch was current otherwise.
             // A heartbeat counts only from the epoch the device holds (`Heartbeats`).
             val sender =
                 if (epoch == group.epoch) {
-                    val leaf = group.view().leafNode(senderLeafIndex) ?: return@withLock
-                    (DeviceTagV1.read(leaf, roster, tagSuite()) as? DeviceTagV1.Claim.Device)?.slot ?: return@withLock
+                    val leaf = group.view().leafNode(senderLeafIndex) ?: return@withOutboxNotifyLock
+                    (DeviceTagV1.read(leaf, roster, tagSuite()) as? DeviceTagV1.Claim.Device)?.slot ?: return@withOutboxNotifyLock
                 } else {
-                    if (event.kind == MarmotDeviceGroupKinds.HEARTBEAT) return@withLock
-                    epochClaims[epoch]?.get(senderLeafIndex) ?: return@withLock
+                    if (event.kind == MarmotDeviceGroupKinds.HEARTBEAT) return@withOutboxNotifyLock
+                    epochClaims[epoch]?.get(senderLeafIndex) ?: return@withOutboxNotifyLock
                 }
-            if (sender == ownSlot) return@withLock
+            if (sender == ownSlot) return@withOutboxNotifyLock
             // A sender the current roster no longer lists as a device is dropped whatever its old tag said.
-            if (roster.device(sender) == null) return@withLock
+            if (roster.device(sender) == null) return@withOutboxNotifyLock
             when (event.kind) {
                 MarmotDeviceGroupKinds.HEARTBEAT -> {
                     onHeartbeat(sender, roster, event.createdAt, now)
@@ -2223,7 +2261,7 @@ class MarmotDeviceGroupManager internal constructor(
         nostrGroupId: HexKey,
         inheritedGeneration: HexKey? = null,
         founded: Boolean,
-    ) = lock.withLock {
+    ) = withOutboxNotifyLock {
         onChatAdmittedLocked(nostrGroupId, inheritedGeneration, founded)
     }
 
@@ -2232,7 +2270,7 @@ class MarmotDeviceGroupManager internal constructor(
         inheritedGeneration: HexKey? = null,
         founded: Boolean,
     ) {
-        if (cached == null) start()
+        if (cached == null) startLocked()
         if (nostrGroupId == trust().trustedNostrGroupId) return
         val group = groupManager.getGroup(nostrGroupId) ?: return
         val mlsId = group.groupId.toHexKey()
@@ -2344,10 +2382,10 @@ class MarmotDeviceGroupManager internal constructor(
         nostrGroupId: HexKey,
         now: Long = TimeUtils.now(),
     ) {
-        lock.withLock {
-            if (!isTrustedDeviceGroup(nostrGroupId)) return@withLock
+        withOutboxNotifyLock {
+            if (!isTrustedDeviceGroup(nostrGroupId)) return@withOutboxNotifyLock
             val items = sync().items
-            if (items.isEmpty()) return@withLock
+            if (items.isEmpty()) return@withOutboxNotifyLock
             requireOutboxCapacity(SmallStateMessages.updates(items).size)
             enqueueOutbox(sendItems(items, now))
         }
