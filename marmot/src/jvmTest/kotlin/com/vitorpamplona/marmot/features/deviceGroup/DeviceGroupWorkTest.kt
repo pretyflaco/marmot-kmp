@@ -461,7 +461,7 @@ class DeviceGroupWorkTest {
         assertEquals(DeviceGroupWork.VERSION, v1[0].toInt())
 
         val deferred =
-            plain.copy(
+            plain.withDeferredOutbox(
                 pendingKeyPackageRequests =
                     listOf(
                         DeviceGroupWork.PendingKeyPackageRequest(
@@ -479,6 +479,27 @@ class DeviceGroupWorkTest {
         assertEquals(DeviceGroupWork.VERSION_V2, v2[0].toInt())
         assertContentEquals(v1, v2.copyOfRange(0, v1.size).also { it[0] = DeviceGroupWork.VERSION.toByte() })
         assertEquals(deferred, DeviceGroupWork.decode(v2))
+        // 4-arg copy preserves deferred fields and legacy destructuring still works.
+        val (owed, kept, edits, keys) = deferred.copy(owed = emptyList())
+        assertTrue(owed.isEmpty() && kept.isEmpty() && edits.isEmpty() && keys.isEmpty())
+        assertEquals(deferred.pendingKeyPackageRequests, deferred.copy(owed = emptyList()).pendingKeyPackageRequests)
+
+        // 38+ distinct (sibling, ciphersuite) pairs (e.g. 19 siblings * 2 suites) round-trip without eviction.
+        val thirtyEight =
+            (0 until 19).flatMap { sibling ->
+                listOf(0x0001, 0x0020).map { suite ->
+                    DeviceGroupWork.PendingKeyPackageRequest(
+                        senderSlot = sibling.toString(16).padStart(64, '0'),
+                        requestEventId = (sibling * 10 + suite).toString(16).padStart(64, '0'),
+                        want = 2,
+                        ciphersuite = suite,
+                        requestedAt = 1_800_000_000L + sibling,
+                    )
+                }
+            }
+        assertEquals(38, thirtyEight.size)
+        val decoded38 = DeviceGroupWork.decode(DeviceGroupWork().withDeferredOutbox(pendingKeyPackageRequests = thirtyEight).encode())
+        assertEquals(thirtyEight, decoded38.pendingKeyPackageRequests)
 
         // Unknown flag bits and trailing bytes are rejected.
         val badFlags = v2.copyOf().also { it[it.lastIndex] = 0x04 }
@@ -497,13 +518,8 @@ class DeviceGroupWorkTest {
                 )
             }
         assertFailsWith<IllegalArgumentException> {
-            DeviceGroupWork(pendingKeyPackageRequests = tooMany).encode()
+            DeviceGroupWork().withDeferredOutbox(pendingKeyPackageRequests = tooMany).encode()
         }
-
-        // Deprecated 4-arg constructor still links for binary compatibility.
-        @Suppress("DEPRECATION")
-        val legacy = DeviceGroupWork(plain.owed, emptyList(), emptyList(), emptyList())
-        assertEquals(plain, legacy)
     }
 
     @Test

@@ -367,9 +367,9 @@ class MarmotDeviceGroupManager internal constructor(
      * The outbox holds at most [DeviceGroupOutbox.MAX_EVENTS] events. While it is full, inbound
      * private KeyPackage requests, broadcast requests, rewound device-group small-state
      * re-broadcasts, and moves ready to complete wait quietly without throwing out of
-     * `MarmotManager.ingest` or convergence settlement: the deferred work is persisted in
-     * [DeviceGroupWork] and fulfilled by the first [refresh] or [start] after [ackOutbox] frees
-     * room. Hosts should acknowledge promptly.
+     * `MarmotManager.ingest` or convergence settlement: the deferred work is durably persisted in
+     * [DeviceGroupWork] and fulfilled as soon as [ackOutbox] frees room (or on the next [refresh]
+     * / [start]). Hosts should acknowledge promptly.
      */
     suspend fun peekOutbox(): List<OutboundGroupEvent> =
         lock.withLock {
@@ -378,8 +378,9 @@ class MarmotDeviceGroupManager internal constructor(
         }
 
     /**
-     * Removes pending outbox entries whose `signedEvent.id` is in [eventIds] and persists the
-     * updated outbox to [DeviceGroupOutboxStore].
+     * Removes pending outbox entries whose `signedEvent.id` is in [eventIds], persists the
+     * updated outbox to [DeviceGroupOutboxStore], and reconciles any deferred outbox work that
+     * was waiting for room.
      */
     suspend fun ackOutbox(eventIds: Collection<HexKey>) {
         if (eventIds.isEmpty()) return
@@ -390,6 +391,7 @@ class MarmotDeviceGroupManager internal constructor(
             if (remaining.size == outbox.size) return@withOutboxNotifyLock
             outboxStore.save(DeviceGroupOutbox(remaining))
             outbox = remaining
+            reconcilePendingOutboxWork(TimeUtils.now())
         }
     }
 
@@ -2431,9 +2433,20 @@ class MarmotDeviceGroupManager internal constructor(
                 return@withOutboxNotifyLock
             }
             enqueueOutbox(sendItems(items, now))
-            if (rewindBroadcastPending) {
+            val answeredRequest = broadcastRequestPending
+            if (rewindBroadcastPending || broadcastRequestPending) {
                 rewindBroadcastPending = false
+                broadcastRequestPending = false
                 if (workLoaded) saveWork()
+            }
+            if (answeredRequest) {
+                val s = sync()
+                syncStore.save(
+                    s.copy(
+                        lastRequestAnswered = maxOf(now, s.lastRequestAnswered),
+                        lastBroadcast = maxOf(now, s.lastBroadcast),
+                    ),
+                )
             }
         }
     }
@@ -2469,7 +2482,11 @@ class MarmotDeviceGroupManager internal constructor(
         ciphersuite: Int,
         requestedAt: Long,
     ) {
-        val loaded = loadWork()
+        check(loadWork()) { "cannot durably defer private KeyPackage request while device-group work store is unreadable" }
+        val previous = pendingKeyPackageRequests.toList()
+        roster()?.let { currentRoster ->
+            pendingKeyPackageRequests.removeAll { currentRoster.device(it.senderSlot) == null }
+        }
         val idx = pendingKeyPackageRequests.indexOfFirst { it.senderSlot == sender && it.ciphersuite == ciphersuite }
         if (idx >= 0) {
             val existing = pendingKeyPackageRequests[idx]
@@ -2481,11 +2498,9 @@ class MarmotDeviceGroupManager internal constructor(
                 )
         } else {
             if (pendingKeyPackageRequests.size >= DeviceGroupWork.MAX_PENDING_KEY_PACKAGE_REQUESTS) {
-                if (!loaded) {
-                    Log.w(TAG) { "holding existing unpersisted KeyPackage requests while work load is failed; skipping overflow from ${sender.take(8)}" }
-                    return
-                }
-                pendingKeyPackageRequests.removeAt(0)
+                pendingKeyPackageRequests.clear()
+                pendingKeyPackageRequests.addAll(previous)
+                error("Deferred private KeyPackage request capacity exceeded (max=${DeviceGroupWork.MAX_PENDING_KEY_PACKAGE_REQUESTS})")
             }
             pendingKeyPackageRequests.add(
                 DeviceGroupWork.PendingKeyPackageRequest(
@@ -2497,7 +2512,13 @@ class MarmotDeviceGroupManager internal constructor(
                 ),
             )
         }
-        if (loaded) saveWork()
+        try {
+            saveWorkStrict()
+        } catch (e: Throwable) {
+            pendingKeyPackageRequests.clear()
+            pendingKeyPackageRequests.addAll(previous)
+            throw e
+        }
     }
 
     private suspend fun clearSatisfiedPendingKeyPackageRequestLocked(
@@ -2520,7 +2541,9 @@ class MarmotDeviceGroupManager internal constructor(
         rewind: Boolean,
         broadcastRequest: Boolean,
     ) {
-        val loaded = loadWork()
+        check(loadWork()) { "cannot durably defer small-state broadcast while device-group work store is unreadable" }
+        val prevRewind = rewindBroadcastPending
+        val prevBroadcastRequest = broadcastRequestPending
         var changed = false
         if (rewind && !rewindBroadcastPending) {
             rewindBroadcastPending = true
@@ -2530,7 +2553,14 @@ class MarmotDeviceGroupManager internal constructor(
             broadcastRequestPending = true
             changed = true
         }
-        if (changed && loaded) saveWork()
+        if (!changed) return
+        try {
+            saveWorkStrict()
+        } catch (e: Throwable) {
+            rewindBroadcastPending = prevRewind
+            broadcastRequestPending = prevBroadcastRequest
+            throw e
+        }
     }
 
     private suspend fun reconcilePendingOutboxWork(now: Long) {
@@ -2993,7 +3023,9 @@ class MarmotDeviceGroupManager internal constructor(
             }
             while (keptDeliveries.size > MAX_KEPT_DELIVERIES) keptDeliveries.removeAt(0)
             while (attachmentKeys.size > MAX_ATTACHMENT_KEYS) attachmentKeys.remove(attachmentKeys.keys.first())
-            while (pendingKeyPackageRequests.size > DeviceGroupWork.MAX_PENDING_KEY_PACKAGE_REQUESTS) pendingKeyPackageRequests.removeAt(0)
+            check(pendingKeyPackageRequests.size <= DeviceGroupWork.MAX_PENDING_KEY_PACKAGE_REQUESTS) {
+                "pendingKeyPackageRequests exceeds max ${DeviceGroupWork.MAX_PENDING_KEY_PACKAGE_REQUESTS}"
+            }
             workLoadFailed = false
             workLoaded = true
             // Persist merged in-memory additions while still holding workLoadLock so a concurrent
