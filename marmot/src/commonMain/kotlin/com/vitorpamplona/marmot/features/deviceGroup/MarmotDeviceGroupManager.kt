@@ -259,6 +259,7 @@ class MarmotDeviceGroupManager internal constructor(
         loadOutbox()
         if (outbox.isNotEmpty()) outboxDirtyForCallback = true
         reconcilePendingDeclines()
+        reconcilePendingOutboxWork(TimeUtils.now())
     }
 
     suspend fun trust(): DeviceGroupTrust = cached ?: (trustStore.load() ?: DeviceGroupTrust(ownSlot)).also { cached = it }
@@ -363,11 +364,12 @@ class MarmotDeviceGroupManager internal constructor(
      * without removing them. Callers using a durable [DeviceGroupOutboxStore] should persist or
      * publish these events and remove only acknowledged ids via [ackOutbox].
      *
-     * The outbox holds at most [DeviceGroupOutbox.MAX_EVENTS] events. While it is full, a sibling's
-     * KeyPackage or broadcast request makes `MarmotManager.ingest` throw [IllegalStateException]
-     * without counting the request as answered, so the sibling's next request is answered once
-     * [ackOutbox] frees room. A move that is ready to complete waits instead, without throwing, and
-     * is made by the first [refresh] after [ackOutbox] frees room. Hosts should acknowledge promptly.
+     * The outbox holds at most [DeviceGroupOutbox.MAX_EVENTS] events. While it is full, inbound
+     * private KeyPackage requests, broadcast requests, rewound device-group small-state
+     * re-broadcasts, and moves ready to complete wait quietly without throwing out of
+     * `MarmotManager.ingest` or convergence settlement: the deferred work is durably persisted in
+     * [DeviceGroupWork] and fulfilled as soon as [ackOutbox] frees room (or on the next [refresh]
+     * / [start]). Hosts should acknowledge promptly.
      */
     suspend fun peekOutbox(): List<OutboundGroupEvent> =
         lock.withLock {
@@ -376,8 +378,9 @@ class MarmotDeviceGroupManager internal constructor(
         }
 
     /**
-     * Removes pending outbox entries whose `signedEvent.id` is in [eventIds] and persists the
-     * updated outbox to [DeviceGroupOutboxStore].
+     * Removes pending outbox entries whose `signedEvent.id` is in [eventIds], persists the
+     * updated outbox to [DeviceGroupOutboxStore], and reconciles any deferred outbox work that
+     * was waiting for room.
      */
     suspend fun ackOutbox(eventIds: Collection<HexKey>) {
         if (eventIds.isEmpty()) return
@@ -388,6 +391,7 @@ class MarmotDeviceGroupManager internal constructor(
             if (remaining.size == outbox.size) return@withOutboxNotifyLock
             outboxStore.save(DeviceGroupOutbox(remaining))
             outbox = remaining
+            reconcilePendingOutboxWork(TimeUtils.now())
         }
     }
 
@@ -1318,8 +1322,10 @@ class MarmotDeviceGroupManager internal constructor(
             refreshedAt = at
             checkMove()
             reconcilePendingDeclines()
+            val now = TimeUtils.now()
+            reconcilePendingOutboxWork(now)
             // A delivery read before its chat's Welcome imports once the chat is held.
-            if (keptDeliveries.isNotEmpty()) importKeptHistoryLocked(TimeUtils.now())
+            if (keptDeliveries.isNotEmpty()) importKeptHistoryLocked(now)
         }
     }
 
@@ -1450,6 +1456,9 @@ class MarmotDeviceGroupManager internal constructor(
             }
             owedHistories.clear()
             edits.clear()
+            pendingKeyPackageRequests.clear()
+            rewindBroadcastPending = false
+            broadcastRequestPending = false
         }
         saveTrust(
             DeviceGroupTrust(
@@ -1566,6 +1575,9 @@ class MarmotDeviceGroupManager internal constructor(
                 keptDeliveries.clear()
                 edits.clear()
                 attachmentKeys.clear()
+                pendingKeyPackageRequests.clear()
+                rewindBroadcastPending = false
+                broadcastRequestPending = false
                 imported.clear()
                 workResetGeneration++
                 workLoaded = true
@@ -1894,16 +1906,24 @@ class MarmotDeviceGroupManager internal constructor(
         val prepared = prepareIssued(sender, request.want, now, suite)
         if (prepared != null) {
             val batches = PrivateKeyPackageHandOff.batches(prepared.messages)
-            // Verify capacity BEFORE persisting KeyPackages or advancing the MLS sender ratchet,
-            // then persist private KeyPackage bundles BEFORE queuing the handoff so any durable
+            // Verify capacity BEFORE persisting KeyPackages or advancing the MLS sender ratchet.
+            // When the outbox is full, persist the deferred request in DeviceGroupWork and wait
+            // quietly without throwing out of ingest (the inbound PrivateMessage's secret-tree key
+            // has already been consumed); the first refresh() or start() after ackOutbox() fulfills it.
+            if (!hasOutboxCapacity(batches.size)) {
+                deferKeyPackageRequestLocked(sender, event.id, request.want, suite.id, now)
+                Log.w(TAG) { "private KeyPackage request from ${sender.take(8)} waits for room in the device-group outbox" }
+                return
+            }
+            // Persist private KeyPackage bundles BEFORE queuing the handoff so any durable
             // handoff always references locally stored private bundles.
-            requireOutboxCapacity(batches.size)
             keyPackageStore.save(prepared.updatedStore)
             val handoffs =
                 batches.map {
                     deviceGroupEvent(PrivateKeyPackageHandOff.KIND, PrivateKeyPackageHandOff(ownSlot, sender, it).content(), now)
                 }
             enqueueOutbox(handoffs)
+            clearSatisfiedPendingKeyPackageRequestLocked(sender, suite.id, request.want)
             keyPackageStore.save(
                 prepared.updatedStore.copy(answeredRequests = (prepared.updatedStore.answeredRequests + event.id).takeLast(MAX_ANSWERED)),
             )
@@ -2406,8 +2426,28 @@ class MarmotDeviceGroupManager internal constructor(
             if (!isTrustedDeviceGroup(nostrGroupId)) return@withOutboxNotifyLock
             val items = sync().items
             if (items.isEmpty()) return@withOutboxNotifyLock
-            requireOutboxCapacity(SmallStateMessages.updates(items).size)
+            val needed = SmallStateMessages.updates(items).size
+            if (!hasOutboxCapacity(needed)) {
+                deferSmallStateBroadcastLocked(rewind = true, broadcastRequest = false)
+                Log.w(TAG) { "rewound device-group small-state broadcast waits for room in the device-group outbox" }
+                return@withOutboxNotifyLock
+            }
             enqueueOutbox(sendItems(items, now))
+            val answeredRequest = broadcastRequestPending
+            if (rewindBroadcastPending || broadcastRequestPending) {
+                rewindBroadcastPending = false
+                broadcastRequestPending = false
+                if (workLoaded) saveWork()
+            }
+            if (answeredRequest) {
+                val s = sync()
+                syncStore.save(
+                    s.copy(
+                        lastRequestAnswered = maxOf(now, s.lastRequestAnswered),
+                        lastBroadcast = maxOf(now, s.lastBroadcast),
+                    ),
+                )
+            }
         }
     }
 
@@ -2419,10 +2459,241 @@ class MarmotDeviceGroupManager internal constructor(
             syncStore.save(s.copy(lastRequestAnswered = now, lastBroadcast = now))
             return
         }
-        requireOutboxCapacity(SmallStateMessages.updates(s.items).size)
+        val needed = SmallStateMessages.updates(s.items).size
+        if (!hasOutboxCapacity(needed)) {
+            deferSmallStateBroadcastLocked(rewind = false, broadcastRequest = true)
+            Log.w(TAG) { "broadcast request answer waits for room in the device-group outbox" }
+            return
+        }
         val events = sendItems(s.items, now)
         if (events.isNotEmpty()) enqueueOutbox(events)
         syncStore.save(s.copy(lastRequestAnswered = now, lastBroadcast = now))
+        if (rewindBroadcastPending || broadcastRequestPending) {
+            rewindBroadcastPending = false
+            broadcastRequestPending = false
+            if (workLoaded) saveWork()
+        }
+    }
+
+    private suspend fun deferKeyPackageRequestLocked(
+        sender: HexKey,
+        requestEventId: HexKey,
+        want: Int,
+        ciphersuite: Int,
+        requestedAt: Long,
+    ) {
+        check(loadWork()) { "cannot durably defer private KeyPackage request while device-group work store is unreadable" }
+        val previous = pendingKeyPackageRequests.toList()
+        roster()?.let { currentRoster ->
+            pendingKeyPackageRequests.removeAll { currentRoster.device(it.senderSlot) == null }
+        }
+        val idx = pendingKeyPackageRequests.indexOfFirst { it.senderSlot == sender && it.ciphersuite == ciphersuite }
+        if (idx >= 0) {
+            val existing = pendingKeyPackageRequests[idx]
+            pendingKeyPackageRequests[idx] =
+                existing.copy(
+                    requestEventId = requestEventId,
+                    want = maxOf(existing.want, want),
+                    requestedAt = maxOf(existing.requestedAt, requestedAt),
+                )
+        } else {
+            if (pendingKeyPackageRequests.size >= DeviceGroupWork.MAX_PENDING_KEY_PACKAGE_REQUESTS) {
+                pendingKeyPackageRequests.clear()
+                pendingKeyPackageRequests.addAll(previous)
+                error("Deferred private KeyPackage request capacity exceeded (max=${DeviceGroupWork.MAX_PENDING_KEY_PACKAGE_REQUESTS})")
+            }
+            pendingKeyPackageRequests.add(
+                DeviceGroupWork.PendingKeyPackageRequest(
+                    senderSlot = sender,
+                    requestEventId = requestEventId,
+                    want = want,
+                    ciphersuite = ciphersuite,
+                    requestedAt = requestedAt,
+                ),
+            )
+        }
+        try {
+            saveWorkStrict()
+        } catch (e: Throwable) {
+            pendingKeyPackageRequests.clear()
+            pendingKeyPackageRequests.addAll(previous)
+            throw e
+        }
+    }
+
+    private suspend fun clearSatisfiedPendingKeyPackageRequestLocked(
+        sender: HexKey,
+        ciphersuite: Int,
+        answeredWant: Int,
+    ) {
+        val idx = pendingKeyPackageRequests.indexOfFirst { it.senderSlot == sender && it.ciphersuite == ciphersuite }
+        if (idx < 0) return
+        val existing = pendingKeyPackageRequests[idx]
+        if (existing.want <= answeredWant) {
+            pendingKeyPackageRequests.removeAt(idx)
+        } else {
+            pendingKeyPackageRequests[idx] = existing.copy(want = existing.want - answeredWant)
+        }
+        if (workLoaded) saveWork()
+    }
+
+    private suspend fun deferSmallStateBroadcastLocked(
+        rewind: Boolean,
+        broadcastRequest: Boolean,
+    ) {
+        check(loadWork()) { "cannot durably defer small-state broadcast while device-group work store is unreadable" }
+        val prevRewind = rewindBroadcastPending
+        val prevBroadcastRequest = broadcastRequestPending
+        var changed = false
+        if (rewind && !rewindBroadcastPending) {
+            rewindBroadcastPending = true
+            changed = true
+        }
+        if (broadcastRequest && !broadcastRequestPending) {
+            broadcastRequestPending = true
+            changed = true
+        }
+        if (!changed) return
+        try {
+            saveWorkStrict()
+        } catch (e: Throwable) {
+            rewindBroadcastPending = prevRewind
+            broadcastRequestPending = prevBroadcastRequest
+            throw e
+        }
+    }
+
+    private suspend fun reconcilePendingOutboxWork(now: Long) {
+        if (pendingKeyPackageRequests.isEmpty() && !rewindBroadcastPending && !broadcastRequestPending) return
+        if (!workLoaded) loadWork()
+        if (!trust().trustsDeviceGroup) {
+            val hadAny = pendingKeyPackageRequests.isNotEmpty() || rewindBroadcastPending || broadcastRequestPending
+            pendingKeyPackageRequests.clear()
+            rewindBroadcastPending = false
+            broadcastRequestPending = false
+            if (hadAny && workLoaded) saveWork()
+            return
+        }
+        if (manager == null) return
+
+        // 1. Reconcile deferred small-state broadcast (from a rewind and/or sibling broadcast request).
+        if (rewindBroadcastPending || broadcastRequestPending) {
+            try {
+                val s = sync()
+                if (s.items.isEmpty()) {
+                    if (broadcastRequestPending) {
+                        syncStore.save(
+                            s.copy(
+                                lastRequestAnswered = maxOf(now, s.lastRequestAnswered),
+                                lastBroadcast = maxOf(now, s.lastBroadcast),
+                            ),
+                        )
+                    }
+                    rewindBroadcastPending = false
+                    broadcastRequestPending = false
+                    if (workLoaded) saveWork()
+                } else {
+                    val needed = SmallStateMessages.updates(s.items).size
+                    if (hasOutboxCapacity(needed)) {
+                        val events = sendItems(s.items, now)
+                        if (events.isNotEmpty()) enqueueOutbox(events)
+                        val answeredRequest = broadcastRequestPending
+                        rewindBroadcastPending = false
+                        broadcastRequestPending = false
+                        if (workLoaded) saveWork()
+                        if (answeredRequest) {
+                            syncStore.save(
+                                s.copy(
+                                    lastRequestAnswered = maxOf(now, s.lastRequestAnswered),
+                                    lastBroadcast = maxOf(now, s.lastBroadcast),
+                                ),
+                            )
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                Log.w(TAG, "could not fulfill deferred small-state broadcast yet", e)
+            }
+        }
+
+        // 2. Reconcile deferred private KeyPackage requests once room opens in the outbox.
+        if (pendingKeyPackageRequests.isEmpty()) return
+        val roster = roster() ?: return
+        var workChanged = pendingKeyPackageRequests.removeAll { roster.device(it.senderSlot) == null }
+        if (pendingKeyPackageRequests.isEmpty()) {
+            if (workChanged && workLoaded) saveWork()
+            return
+        }
+        if (!ownLeafTagged()) {
+            if (workChanged && workLoaded) saveWork()
+            return
+        }
+        val canCheckCapacity =
+            try {
+                hasOutboxCapacity(1)
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                Log.w(TAG, "could not check outbox capacity for deferred KeyPackage requests", e)
+                false
+            }
+        if (!canCheckCapacity) {
+            if (workChanged && workLoaded) saveWork()
+            return
+        }
+        try {
+            checkNotNull(manager).pqKeyPairOrNull()
+        } catch (e: AccountPqSeedUnavailableException) {
+            if (workChanged && workLoaded) saveWork()
+            return
+        }
+        for (req in pendingKeyPackageRequests.toList()) {
+            val effectiveNow = maxOf(now, req.requestedAt)
+            if (accountPqSeedHoldUntil(effectiveNow) != null) continue
+            try {
+                val kps = keyPackages()
+                if (req.requestEventId in kps.answeredRequests) {
+                    if (pendingKeyPackageRequests.remove(req)) workChanged = true
+                    continue
+                }
+                val suite = MlsCiphersuite.fromId(req.ciphersuite)?.takeIf { it.id in supportedCiphersuites() }
+                if (suite == null) {
+                    keyPackageStore.save(kps.copy(answeredRequests = (kps.answeredRequests + req.requestEventId).takeLast(MAX_ANSWERED)))
+                    if (pendingKeyPackageRequests.remove(req)) workChanged = true
+                    continue
+                }
+                val prepared = prepareIssued(req.senderSlot, req.want, effectiveNow, suite)
+                if (prepared == null) {
+                    keyPackageStore.save(kps.copy(answeredRequests = (kps.answeredRequests + req.requestEventId).takeLast(MAX_ANSWERED)))
+                    if (pendingKeyPackageRequests.remove(req)) workChanged = true
+                    continue
+                }
+                val batches = PrivateKeyPackageHandOff.batches(prepared.messages)
+                if (!hasOutboxCapacity(batches.size)) {
+                    if (!hasOutboxCapacity(1)) break
+                    continue
+                }
+                keyPackageStore.save(prepared.updatedStore)
+                val handoffs =
+                    batches.map {
+                        deviceGroupEvent(PrivateKeyPackageHandOff.KIND, PrivateKeyPackageHandOff(ownSlot, req.senderSlot, it).content(), effectiveNow)
+                    }
+                enqueueOutbox(handoffs)
+                pendingKeyPackageRequests.remove(req)
+                workChanged = false
+                try {
+                    keyPackageStore.save(
+                        prepared.updatedStore.copy(answeredRequests = (prepared.updatedStore.answeredRequests + req.requestEventId).takeLast(MAX_ANSWERED)),
+                    )
+                } finally {
+                    if (workLoaded) saveWork()
+                }
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                Log.w(TAG, "could not fulfill deferred private KeyPackage request from ${req.senderSlot.take(8)} yet", e)
+            }
+        }
+        if (workChanged && workLoaded) saveWork()
     }
 
     private suspend fun onSmallStateUpdate(event: Event) {
@@ -2644,6 +2915,15 @@ class MarmotDeviceGroupManager internal constructor(
     /** (chat Nostr id, ciphertext_sha256) to the `file_key` an imported history brought. Persisted. */
     private val attachmentKeys = LinkedHashMap<Pair<HexKey, HexKey>, HexKey>()
 
+    /** Inbound private KeyPackage requests waiting for room in a full device-group outbox. Persisted. */
+    private val pendingKeyPackageRequests = ArrayList<DeviceGroupWork.PendingKeyPackageRequest>()
+
+    /** Whether a rewound device group still owes a small-state re-broadcast once the outbox has room. Persisted. */
+    private var rewindBroadcastPending = false
+
+    /** Whether a sibling's broadcast request is still waiting for room in the outbox. Persisted. */
+    private var broadcastRequestPending = false
+
     @Volatile
     private var workLoaded = false
 
@@ -2706,7 +2986,10 @@ class MarmotDeviceGroupManager internal constructor(
                 owedHistories.isNotEmpty() ||
                     keptDeliveries.isNotEmpty() ||
                     edits.isNotEmpty() ||
-                    attachmentKeys.isNotEmpty()
+                    attachmentKeys.isNotEmpty() ||
+                    pendingKeyPackageRequests.isNotEmpty() ||
+                    rewindBroadcastPending ||
+                    broadcastRequestPending
             if (work != null) {
                 work.owed.forEach { owed ->
                     if (owedHistories.none { it.chat == owed.chat && it.slot == owed.slot }) owedHistories.add(owed)
@@ -2721,9 +3004,28 @@ class MarmotDeviceGroupManager internal constructor(
                     val pair = it.chat to it.ciphertextSha256
                     if (pair !in attachmentKeys) attachmentKeys[pair] = it.fileKey
                 }
+                work.pendingKeyPackageRequests.forEach { req ->
+                    val idx = pendingKeyPackageRequests.indexOfFirst { it.senderSlot == req.senderSlot && it.ciphersuite == req.ciphersuite }
+                    if (idx >= 0) {
+                        val existing = pendingKeyPackageRequests[idx]
+                        pendingKeyPackageRequests[idx] =
+                            existing.copy(
+                                requestEventId = if (req.requestedAt > existing.requestedAt) req.requestEventId else existing.requestEventId,
+                                want = maxOf(existing.want, req.want),
+                                requestedAt = maxOf(existing.requestedAt, req.requestedAt),
+                            )
+                    } else {
+                        pendingKeyPackageRequests.add(req)
+                    }
+                }
+                rewindBroadcastPending = rewindBroadcastPending || work.rewindBroadcastPending
+                broadcastRequestPending = broadcastRequestPending || work.broadcastRequestPending
             }
             while (keptDeliveries.size > MAX_KEPT_DELIVERIES) keptDeliveries.removeAt(0)
             while (attachmentKeys.size > MAX_ATTACHMENT_KEYS) attachmentKeys.remove(attachmentKeys.keys.first())
+            check(pendingKeyPackageRequests.size <= DeviceGroupWork.MAX_PENDING_KEY_PACKAGE_REQUESTS) {
+                "pendingKeyPackageRequests exceeds max ${DeviceGroupWork.MAX_PENDING_KEY_PACKAGE_REQUESTS}"
+            }
             workLoadFailed = false
             workLoaded = true
             // Persist merged in-memory additions while still holding workLoadLock so a concurrent
@@ -2756,6 +3058,9 @@ class MarmotDeviceGroupManager internal constructor(
                 keptDeliveries.clear()
                 edits.clear()
                 attachmentKeys.clear()
+                pendingKeyPackageRequests.clear()
+                rewindBroadcastPending = false
+                broadcastRequestPending = false
                 imported.clear()
                 workResetGeneration++
                 workLoaded = true
@@ -2770,6 +3075,9 @@ class MarmotDeviceGroupManager internal constructor(
             kept = keptDeliveries.map { DeviceGroupWork.KeptDelivery(it.content, it.key, it.hash, it.readAt) },
             edits = edits.toList(),
             attachmentKeys = attachmentKeys.map { (k, v) -> DeviceGroupWork.AttachmentKey(k.first, k.second, v) },
+            pendingKeyPackageRequests = pendingKeyPackageRequests.toList(),
+            rewindBroadcastPending = rewindBroadcastPending,
+            broadcastRequestPending = broadcastRequestPending,
         )
 
     private suspend fun saveWorkStrict() {
