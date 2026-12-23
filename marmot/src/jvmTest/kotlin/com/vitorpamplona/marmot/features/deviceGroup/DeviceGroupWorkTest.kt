@@ -57,6 +57,7 @@ import kotlin.io.encoding.ExperimentalEncodingApi
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
 import kotlin.test.assertNotEquals
 import kotlin.test.assertNotNull
@@ -448,6 +449,61 @@ class DeviceGroupWorkTest {
             bytes.toHexKey(),
         )
         assertEquals(DeviceGroupWork(), DeviceGroupWork.decode(DeviceGroupWork().encode()))
+    }
+
+    @Test
+    fun aWorkRecordWithDeferredOutboxWorkUsesVersionTwoAndRoundTrips() {
+        val plain =
+            DeviceGroupWork(
+                owed = listOf(DeviceGroupWork.OwedHistory("01".repeat(32), "02".repeat(32), 7)),
+            )
+        val v1 = plain.encode()
+        assertEquals(DeviceGroupWork.VERSION, v1[0].toInt())
+
+        val deferred =
+            plain.copy(
+                pendingKeyPackageRequests =
+                    listOf(
+                        DeviceGroupWork.PendingKeyPackageRequest(
+                            senderSlot = "aa".repeat(32),
+                            requestEventId = "bb".repeat(32),
+                            want = 5,
+                            ciphersuite = 0x0001,
+                            requestedAt = 1_800_000_123L,
+                        ),
+                    ),
+                rewindBroadcastPending = true,
+                broadcastRequestPending = true,
+            )
+        val v2 = deferred.encode()
+        assertEquals(DeviceGroupWork.VERSION_V2, v2[0].toInt())
+        assertContentEquals(v1, v2.copyOfRange(0, v1.size).also { it[0] = DeviceGroupWork.VERSION.toByte() })
+        assertEquals(deferred, DeviceGroupWork.decode(v2))
+
+        // Unknown flag bits and trailing bytes are rejected.
+        val badFlags = v2.copyOf().also { it[it.lastIndex] = 0x04 }
+        assertFailsWith<IllegalArgumentException> { DeviceGroupWork.decode(badFlags) }
+        assertFailsWith<IllegalArgumentException> { DeviceGroupWork.decode(v2 + byteArrayOf(0x00)) }
+
+        // Exceeding MAX_PENDING_KEY_PACKAGE_REQUESTS is rejected on encode.
+        val tooMany =
+            (0..DeviceGroupWork.MAX_PENDING_KEY_PACKAGE_REQUESTS).map { i ->
+                DeviceGroupWork.PendingKeyPackageRequest(
+                    senderSlot = i.toString(16).padStart(64, '0'),
+                    requestEventId = (i + 1).toString(16).padStart(64, '0'),
+                    want = 1,
+                    ciphersuite = 0x0001,
+                    requestedAt = 100L + i,
+                )
+            }
+        assertFailsWith<IllegalArgumentException> {
+            DeviceGroupWork(pendingKeyPackageRequests = tooMany).encode()
+        }
+
+        // Deprecated 4-arg constructor still links for binary compatibility.
+        @Suppress("DEPRECATION")
+        val legacy = DeviceGroupWork(plain.owed, emptyList(), emptyList(), emptyList())
+        assertEquals(plain, legacy)
     }
 
     @Test
