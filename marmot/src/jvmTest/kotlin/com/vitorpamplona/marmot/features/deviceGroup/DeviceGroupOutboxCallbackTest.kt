@@ -125,8 +125,7 @@ class DeviceGroupOutboxCallbackTest {
                         accountSyncStore = syncStore,
                         workStore = workStore,
                         outboxStore = outboxStore,
-                        onOutboxUpdated = { onOutboxUpdated?.invoke() },
-                    ),
+                    ).withOnOutboxUpdated { onOutboxUpdated?.invoke() },
             )
 
         suspend fun restart() {
@@ -238,7 +237,7 @@ class DeviceGroupOutboxCallbackTest {
         }
 
     @Test
-    fun callbackFiresOnStartAndRefreshWhenPendingDeclineDrains() =
+    fun callbackFiresOnRefreshRestartWithPersistedOutboxAndChatAdmissionDecline() =
         runBlocking<Unit> {
             val keys = KeyPair()
             val a = Device(keys)
@@ -247,25 +246,43 @@ class DeviceGroupOutboxCallbackTest {
             c.groups.start()
             linkedPair(a, b)
 
-            val chat = "c2".repeat(32)
-            c.manager.createCurrentProfileGroup(chat, relays, null)
-            val (_, welcomes) = c.manager.addMemberInvites(chat, listOf(invite(a), invite(b)), emptyList())
-            assertIs<MarmotIngestResult.JoinedGroup>(a.manager.ingest(welcomes[0].giftWrapEvent))
-            assertIs<MarmotIngestResult.JoinedGroup>(b.manager.ingest(welcomes[1].giftWrapEvent))
+            val chat1 = "c2".repeat(32)
+            c.manager.createCurrentProfileGroup(chat1, relays, null)
+            val (_, welcomes1) = c.manager.addMemberInvites(chat1, listOf(invite(a), invite(b)), emptyList())
+            assertIs<MarmotIngestResult.JoinedGroup>(a.manager.ingest(welcomes1[0].giftWrapEvent))
+            assertIs<MarmotIngestResult.JoinedGroup>(b.manager.ingest(welcomes1[1].giftWrapEvent))
 
             val failStore = b.outboxStore as FailControlOutboxStore
             failStore.failAllSaves = true
             val calls = AtomicInteger(0)
             b.onOutboxUpdated = { calls.incrementAndGet() }
 
-            a.groups.recordLeave(chat, now + 1).forEach { b.manager.ingest(it.signedEvent) }
+            a.groups.recordLeave(chat1, now + 1).forEach { b.manager.ingest(it.signedEvent) }
             assertEquals(0, calls.get(), "failed outbox save must not fire callback")
 
-            // Recover and restart -> start() reconciles pending decline and fires onOutboxUpdated.
+            // 1. Direct refresh() after storage recovery reconciles pending decline and fires callback.
             failStore.failAllSaves = false
-            b.restart()
+            b.groups.refresh()
             assertEquals(1, calls.get())
-            assertEquals(listOf(chat), b.groups.peekOutbox().map { it.nostrGroupId })
+            assertEquals(listOf(chat1), b.groups.peekOutbox().map { it.nostrGroupId })
+
+            // 2. Cold restart while unacknowledged entries are still in outboxStore wakes flusher via start().
+            b.restart()
+            assertEquals(2, calls.get())
+            b.groups.ackOutbox(b.groups.peekOutbox().map { it.signedEvent.id })
+            assertTrue(b.groups.peekOutbox().isEmpty())
+
+            // 3. Chat admission (onChatAdmitted) after a decline is already held fires callback on SelfRemove.
+            val chat2 = "c3".repeat(32)
+            c.manager.createCurrentProfileGroup(chat2, relays, null)
+            val (_, welcomes2) = c.manager.addMemberInvites(chat2, listOf(invite(a), invite(b)), emptyList())
+            assertIs<MarmotIngestResult.JoinedGroup>(a.manager.ingest(welcomes2[0].giftWrapEvent))
+            a.groups.recordLeave(chat2, now + 2).forEach { b.manager.ingest(it.signedEvent) }
+            assertEquals(2, calls.get(), "B has not joined chat2 yet")
+            // Now B joins chat2 -> onChatAdmitted applies the pre-existing decline and fires callback.
+            assertIs<MarmotIngestResult.JoinedGroup>(b.manager.ingest(welcomes2[1].giftWrapEvent))
+            assertEquals(3, calls.get())
+            assertEquals(listOf(chat2), b.groups.peekOutbox().map { it.nostrGroupId })
         }
 
     @Test
@@ -297,7 +314,7 @@ class DeviceGroupOutboxCallbackTest {
         }
 
     @Test
-    fun callbackExceptionIsCaughtAndLegacyNineArgConstructorLinks() =
+    fun callbackExceptionIsCaughtWithoutAbortingIngest() =
         runBlocking<Unit> {
             val keys = KeyPair()
             val a = Device(keys)
@@ -305,7 +322,7 @@ class DeviceGroupOutboxCallbackTest {
             linkedPair(a, b)
 
             val calls = AtomicInteger(0)
-            b.onOutboxUpdated = {
+            b.groups.onOutboxUpdated = {
                 calls.incrementAndGet()
                 throw RuntimeException("simulated host callback crash")
             }
@@ -315,21 +332,25 @@ class DeviceGroupOutboxCallbackTest {
             assertIs<MarmotIngestResult.Ignored>(b.manager.ingest(kpReq.signedEvent))
             assertEquals(1, calls.get())
             assertEquals(1, b.groups.peekOutbox().size)
-
-            // Verify 9-arg deprecated config constructor still links for binary compatibility.
-            @Suppress("DEPRECATION")
-            val legacyCfg =
-                MarmotDeviceGroupConfig(
-                    InMemoryDeviceGroupTrustStore(),
-                    InMemoryPrivateKeyPackageStore(),
-                    relays,
-                    InMemoryAccountSyncStore(),
-                    null,
-                    "client",
-                    "JVM",
-                    InMemoryDeviceGroupWorkStore(),
-                    InMemoryDeviceGroupOutboxStore(),
-                )
-            assertNull(legacyCfg.onOutboxUpdated)
         }
+
+    @Test
+    fun configWithOnOutboxUpdatedPreservesDefaults() {
+        val base =
+            MarmotDeviceGroupConfig(
+                InMemoryDeviceGroupTrustStore(),
+                InMemoryPrivateKeyPackageStore(),
+                relays,
+                client = "client",
+                platform = "JVM",
+            )
+        assertNull(base.onOutboxUpdated)
+        var fired = false
+        val withCallback = base.withOnOutboxUpdated { fired = true }
+        assertNull(base.onOutboxUpdated, "withOnOutboxUpdated returns a new config instance")
+        assertNotNull(withCallback.onOutboxUpdated).invoke()
+        assertTrue(fired)
+        assertEquals("client", withCallback.client)
+        assertEquals("JVM", withCallback.platform)
+    }
 }

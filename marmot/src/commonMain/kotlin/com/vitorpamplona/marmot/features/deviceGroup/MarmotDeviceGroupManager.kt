@@ -121,8 +121,16 @@ class MarmotDeviceGroupManager internal constructor(
     private val platform: String = "",
     private val workStore: DeviceGroupWorkStore = InMemoryDeviceGroupWorkStore(),
     private val outboxStore: DeviceGroupOutboxStore = InMemoryDeviceGroupOutboxStore(),
-    private val onOutboxUpdated: (() -> Unit)? = null,
 ) {
+    /**
+     * Optional notification invoked synchronously, strictly outside [lock], whenever new events are
+     * durably appended to the device-group outbox or [start] loads pre-existing unacknowledged
+     * entries. Initialized from [MarmotDeviceGroupConfig.onOutboxUpdated] and may also be set
+     * directly on the manager. Non-cancellation exceptions are caught and logged.
+     */
+    @Volatile
+    var onOutboxUpdated: (() -> Unit)? = null
+
     /** The device group of [manager], as its config sets it up. Call [start] before use. */
     constructor(manager: MarmotManager, config: MarmotDeviceGroupConfig) :
         this(
@@ -139,8 +147,9 @@ class MarmotDeviceGroupManager internal constructor(
             config.platform,
             config.workStore,
             config.outboxStore,
-            config.onOutboxUpdated,
-        )
+        ) {
+        this.onOutboxUpdated = config.onOutboxUpdated
+    }
 
     /** Linking only, over a bare [MlsGroupManager], with this device's slot given. */
     constructor(
@@ -175,6 +184,7 @@ class MarmotDeviceGroupManager internal constructor(
 
     private suspend inline fun <T> withOutboxNotifyLock(block: () -> T): T {
         var shouldNotify = false
+        var primary: Throwable? = null
         try {
             return lock.withLock {
                 try {
@@ -186,8 +196,17 @@ class MarmotDeviceGroupManager internal constructor(
                     }
                 }
             }
+        } catch (t: Throwable) {
+            primary = t
+            throw t
         } finally {
-            if (shouldNotify) notifyOutboxUpdated()
+            if (shouldNotify) {
+                try {
+                    notifyOutboxUpdated()
+                } catch (e: CancellationException) {
+                    if (primary != null) primary.addSuppressed(e) else throw e
+                }
+            }
         }
     }
 
@@ -238,6 +257,7 @@ class MarmotDeviceGroupManager internal constructor(
         m?.keyPackageRotationManager?.leafComponents = { key -> ownTagComponents(key) }
         loadWork()
         loadOutbox()
+        if (outbox.isNotEmpty()) outboxDirtyForCallback = true
         reconcilePendingDeclines()
     }
 
@@ -361,11 +381,11 @@ class MarmotDeviceGroupManager internal constructor(
      */
     suspend fun ackOutbox(eventIds: Collection<HexKey>) {
         if (eventIds.isEmpty()) return
-        lock.withLock {
+        withOutboxNotifyLock {
             loadOutbox()
             val acked = eventIds.toSet()
             val remaining = outbox.filterNot { it.signedEvent.id in acked }
-            if (remaining.size == outbox.size) return@withLock
+            if (remaining.size == outbox.size) return@withOutboxNotifyLock
             outboxStore.save(DeviceGroupOutbox(remaining))
             outbox = remaining
         }

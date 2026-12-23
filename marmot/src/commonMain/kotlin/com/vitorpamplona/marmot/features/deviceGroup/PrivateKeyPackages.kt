@@ -213,18 +213,39 @@ class MarmotDeviceGroupConfig(
      * so they survive crashes before the host persists or publishes them. Encrypt at rest.
      */
     val outboxStore: DeviceGroupOutboxStore = InMemoryDeviceGroupOutboxStore(),
+) {
+    private var _onOutboxUpdated: (() -> Unit)? = null
+
     /**
      * Optional notification invoked synchronously, strictly outside [MarmotDeviceGroupManager]'s
      * internal lock, whenever new events are durably appended to the device-group outbox (from
      * inbound app events, `start()`, `refresh()`, chat admission declines, or background
-     * convergence settlement rewinds).
+     * convergence settlement rewinds), and when `start()` loads pre-existing unacknowledged entries
+     * from [outboxStore].
      *
-     * Hosts can use this to wake their asynchronous outbox flusher without polling or taking over
-     * convergence settlement. Exceptions thrown by this callback are caught and logged so they
-     * never abort ingest or settlement.
+     * May run on any thread or coroutine (including background convergence settlement), coalesced
+     * per lock hold. Hosts should use this only to wake asynchronous flushing and must not
+     * synchronously re-enter `MarmotManager.ingest`. Non-cancellation exceptions thrown by this
+     * callback are caught and logged; `CancellationException` propagates (or is attached as
+     * suppressed if a primary exception is already in flight).
      */
-    val onOutboxUpdated: (() -> Unit)? = null,
-) {
+    val onOutboxUpdated: (() -> Unit)?
+        get() = _onOutboxUpdated
+
+    /** Returns a copy of this config with [onOutboxUpdated] set, preserving the 9-parameter constructor ABI. */
+    fun withOnOutboxUpdated(onOutboxUpdated: (() -> Unit)?): MarmotDeviceGroupConfig =
+        MarmotDeviceGroupConfig(
+            trustStore = trustStore,
+            privateKeyPackageStore = privateKeyPackageStore,
+            relays = relays,
+            accountSyncStore = accountSyncStore,
+            relayProvider = relayProvider,
+            client = client,
+            platform = platform,
+            workStore = workStore,
+            outboxStore = outboxStore,
+        ).also { it._onOutboxUpdated = onOutboxUpdated }
+
     @Deprecated("Kept for binary compatibility", level = DeprecationLevel.HIDDEN)
     constructor(
         trustStore: DeviceGroupTrustStore,
@@ -264,29 +285,5 @@ class MarmotDeviceGroupConfig(
         platform,
         workStore,
         InMemoryDeviceGroupOutboxStore(),
-    )
-
-    @Deprecated("Kept for binary compatibility", level = DeprecationLevel.HIDDEN)
-    constructor(
-        trustStore: DeviceGroupTrustStore,
-        privateKeyPackageStore: PrivateKeyPackageStore,
-        relays: List<String>,
-        accountSyncStore: AccountSyncStore,
-        relayProvider: (suspend () -> List<String>)?,
-        client: String,
-        platform: String,
-        workStore: DeviceGroupWorkStore,
-        outboxStore: DeviceGroupOutboxStore,
-    ) : this(
-        trustStore,
-        privateKeyPackageStore,
-        relays,
-        accountSyncStore,
-        relayProvider,
-        client,
-        platform,
-        workStore,
-        outboxStore,
-        null,
     )
 }
