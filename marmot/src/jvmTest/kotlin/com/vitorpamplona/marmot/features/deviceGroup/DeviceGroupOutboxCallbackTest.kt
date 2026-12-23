@@ -36,6 +36,7 @@ import com.vitorpamplona.marmot.mip00KeyPackages.KeyPackageUtils
 import com.vitorpamplona.quartz.nip01Core.core.toHexKey
 import com.vitorpamplona.quartz.nip01Core.crypto.KeyPair
 import com.vitorpamplona.quartz.nip01Core.signers.NostrSignerInternal
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -332,6 +333,39 @@ class DeviceGroupOutboxCallbackTest {
             assertIs<MarmotIngestResult.Ignored>(b.manager.ingest(kpReq.signedEvent))
             assertEquals(1, calls.get())
             assertEquals(1, b.groups.peekOutbox().size)
+        }
+
+    @Test
+    fun callbackCancellationPropagatesAndAttachesAsSuppressedOnPrimaryException() =
+        runBlocking<Unit> {
+            val keys = KeyPair()
+            val kpStoreB = FailOnAnsweredKeyPackageStore()
+            val a = Device(keys)
+            val b = Device(keys, kpStore = kpStoreB)
+            linkedPair(a, b)
+
+            // 1. On normal completion, CancellationException from callback propagates.
+            b.groups.onOutboxUpdated = { throw CancellationException("callback cancelled") }
+            val kpReq1 = a.groups.requestKeyPackages(b.slot(), want = 1, now = now + 10)
+            val cancelled = assertFailsWith<CancellationException> { b.manager.ingest(kpReq1.signedEvent) }
+            assertEquals("callback cancelled", cancelled.message)
+            assertEquals(1, b.groups.peekOutbox().size)
+
+            // 2. With a primary IOException in flight (after outbox enqueue), callback CancellationException is attached as suppressed.
+            val keys2 = KeyPair()
+            val kpStoreB2 = FailOnAnsweredKeyPackageStore()
+            val a2 = Device(keys2)
+            val b2 = Device(keys2, kpStore = kpStoreB2)
+            linkedPair(a2, b2)
+            kpStoreB2.failOnAnswered = true
+            b2.groups.onOutboxUpdated = { throw CancellationException("callback cancelled during failure") }
+            val kpReq2 = a2.groups.requestKeyPackages(b2.slot(), want = 1, now = now + 20)
+            val primary = assertFailsWith<IOException> { b2.manager.ingest(kpReq2.signedEvent) }
+            assertTrue(
+                primary.suppressedExceptions.any { it is CancellationException && it.message == "callback cancelled during failure" },
+                "callback CancellationException must be attached as suppressed without replacing primary IOException",
+            )
+            assertEquals(1, b2.groups.peekOutbox().size)
         }
 
     @Test
