@@ -367,9 +367,10 @@ class MarmotDeviceGroupManager internal constructor(
      * The outbox holds at most [DeviceGroupOutbox.MAX_EVENTS] events. While it is full, inbound
      * private KeyPackage requests, broadcast requests, rewound device-group small-state
      * re-broadcasts, and moves ready to complete wait quietly without throwing out of
-     * `MarmotManager.ingest` or convergence settlement: the deferred work is durably persisted in
-     * [DeviceGroupWork] and fulfilled as soon as [ackOutbox] frees room (or on the next [refresh]
-     * / [start]). Hosts should acknowledge promptly.
+     * `MarmotManager.ingest` or convergence settlement. The answers and re-broadcasts are durably
+     * persisted in [DeviceGroupWork] and queued as soon as [ackOutbox] frees room (or on the next
+     * [refresh] / [start]). A move is made by the first [refresh] that finds room, and the deferred
+     * work leaves the room to it meanwhile. Hosts should acknowledge promptly.
      */
     suspend fun peekOutbox(): List<OutboundGroupEvent> =
         lock.withLock {
@@ -381,6 +382,9 @@ class MarmotDeviceGroupManager internal constructor(
      * Removes pending outbox entries whose `signedEvent.id` is in [eventIds], persists the
      * updated outbox to [DeviceGroupOutboxStore], and reconciles any deferred outbox work that
      * was waiting for room.
+     *
+     * That work may put new events in the outbox, so a host reads [peekOutbox] again after
+     * acknowledging, until it is empty; [onOutboxUpdated] is called when it did.
      */
     suspend fun ackOutbox(eventIds: Collection<HexKey>) {
         if (eventIds.isEmpty()) return
@@ -1402,6 +1406,7 @@ class MarmotDeviceGroupManager internal constructor(
      * failed, the destination is forgotten and the original trust is left as it was.
      */
     private suspend fun checkMove() {
+        moveWaitsForRoom = false
         val t = trust()
         val move = t.move ?: return
         val group = groupManager.getGroup(move.nostrGroupId)
@@ -1435,6 +1440,7 @@ class MarmotDeviceGroupManager internal constructor(
         // applied Commit, so throwing here broke all of them until the host acknowledged its outbox.
         if (manager != null && !hasOutboxCapacity(SmallStateMessages.updates(sync().items).size + 1)) {
             Log.w(TAG) { "the move to ${move.nostrGroupId.take(8)} waits for room in the device-group outbox" }
+            moveWaitsForRoom = true
             return
         }
         // `Old-group work`: clear owed histories and edits strictly before switching trust to destination.
@@ -1587,6 +1593,7 @@ class MarmotDeviceGroupManager internal constructor(
             saveTrust(DeviceGroupTrust(ownSlot = t.ownSlot, ownRejections = t.ownRejections, firstCheckSlots = t.firstCheckSlots))
             keyPackageStore.save(PrivateKeyPackages())
             founding = null
+            unqueuedKeyPackages.clear()
             claims.clear()
             inventory = null
             inventoryClosed = 0
@@ -1766,8 +1773,21 @@ class MarmotDeviceGroupManager internal constructor(
     private data class PreparedIssuedKeyPackages(
         val updatedStore: PrivateKeyPackages,
         val messages: List<ByteArray>,
+        val refs: List<HexKey>,
     )
 
+    /**
+     * KeyPackages issued and stored whose hand-off could not be queued, by (sibling, ciphersuite).
+     * The next answer hands these over before it issues more, so an outbox store that keeps failing
+     * does not use up [MAX_PRIVATE_PER_SIBLING] on KeyPackages the sibling never gets. They stay
+     * stored rather than being withdrawn: a save that threw may still have reached the disk.
+     */
+    private val unqueuedKeyPackages = HashMap<Pair<HexKey, Int>, MutableSet<HexKey>>()
+
+    /**
+     * Up to [count] KeyPackages for [toSlot], still to be saved and handed over: the ones in
+     * [unqueuedKeyPackages] first, then new ones. Null when the sibling may hold no more.
+     */
     private suspend fun prepareIssued(
         toSlot: HexKey,
         count: Int,
@@ -1779,12 +1799,17 @@ class MarmotDeviceGroupManager internal constructor(
         // The cap is per (sibling, ciphersuite) ("Private KeyPackages").
         val ownKey = ownPqKeyOrNull()
         val room = MAX_PRIVATE_PER_SIBLING - kps.issued.count { it.toSlot == toSlot && now < it.notAfter && it.ciphersuite() == ciphersuite.id && it.carriesKey(ownKey) }
-        val n = minOf(count, room)
-        if (n <= 0) return null
+        val reused = reusableKeyPackages(kps, toSlot, ciphersuite.id, ownKey, now).take(count)
+        val n = minOf(count - reused.size, room)
+        if (reused.isEmpty() && n <= 0) return null
         val issued = ArrayList<PrivateKeyPackages.Issued>()
         val messages = ArrayList<ByteArray>()
         // A sibling's private KeyPackages carry the account's 0x8011 like the public ones.
         val pqIdentity = m.pqKeyPairOrNull()
+        for ((old, keyPackage) in reused) {
+            issued.add(PrivateKeyPackages.Issued(old.toSlot, old.ref, old.notBefore, old.notAfter, now, old.bundle))
+            messages.add(mlsMessage(keyPackage.toTlsBytes()))
+        }
         repeat(n) {
             val bundle =
                 CurrentProfileGroupFactory.createKeyPackage(signer, false, ciphersuite, m.supportedComponents, false, null, m.supportedCiphersuites, pqIdentity) { key ->
@@ -1795,7 +1820,57 @@ class MarmotDeviceGroupManager internal constructor(
             issued.add(PrivateKeyPackages.Issued(toSlot, bundle.keyPackage.reference().toHexKey(), lifetime.notBefore, lifetime.notAfter, now, KeyPackageBundleCodec.encode(bundle)))
             messages.add(mlsMessage(bundle.keyPackage.toTlsBytes()))
         }
-        return PreparedIssuedKeyPackages(kps.copy(issued = kps.issued + issued), messages)
+        val refs = issued.map { it.ref }
+        val reusedRefs = reused.mapTo(HashSet()) { it.first.ref }
+        return PreparedIssuedKeyPackages(kps.copy(issued = kps.issued.filterNot { it.ref in reusedRefs } + issued), messages, refs)
+    }
+
+    /** The [unqueuedKeyPackages] for [toSlot] that a sibling would still accept, with their KeyPackages. */
+    private suspend fun reusableKeyPackages(
+        kps: PrivateKeyPackages,
+        toSlot: HexKey,
+        ciphersuite: Int,
+        ownKey: ByteArray?,
+        now: Long,
+    ): List<Pair<PrivateKeyPackages.Issued, MlsKeyPackage>> {
+        val unqueued = unqueuedKeyPackages[toSlot to ciphersuite] ?: return emptyList()
+        val roster = roster() ?: return emptyList()
+        return kps.issued
+            .filter { it.ref in unqueued && it.toSlot == toSlot && now < it.notAfter && it.carriesKey(ownKey) }
+            .map { it to KeyPackageBundleCodec.decode(it.bundle).keyPackage }
+            // A sibling drops a whole hand-off over one KeyPackage whose tag no longer reads as ours.
+            .filter { (_, keyPackage) -> DeviceTagV1.read(keyPackage.leafNode, roster, tagSuite()) == DeviceTagV1.Claim.Device(ownSlot) }
+    }
+
+    /**
+     * Stores the KeyPackages of [prepared] and queues [batches], their hand-off to [toSlot]. Stored
+     * first, so a durable hand-off always names KeyPackages this device holds.
+     */
+    private suspend fun storeAndQueueHandOff(
+        toSlot: HexKey,
+        ciphersuite: Int,
+        prepared: PreparedIssuedKeyPackages,
+        batches: List<List<ByteArray>>,
+        now: Long,
+    ) {
+        val key = toSlot to ciphersuite
+        unqueuedKeyPackages.getOrPut(key) { HashSet() }.addAll(prepared.refs)
+        keyPackageStore.save(prepared.updatedStore)
+        enqueueOutbox(
+            batches.map {
+                deviceGroupEvent(PrivateKeyPackageHandOff.KIND, PrivateKeyPackageHandOff(ownSlot, toSlot, it).content(), now)
+            },
+        )
+        forgetUnqueued(key, prepared.refs)
+    }
+
+    private fun forgetUnqueued(
+        key: Pair<HexKey, Int>,
+        refs: List<HexKey>,
+    ) {
+        val unqueued = unqueuedKeyPackages[key] ?: return
+        unqueued.removeAll(refs.toSet())
+        if (unqueued.isEmpty()) unqueuedKeyPackages.remove(key)
     }
 
     private suspend fun issue(
@@ -1806,6 +1881,7 @@ class MarmotDeviceGroupManager internal constructor(
     ): List<ByteArray> {
         val prepared = prepareIssued(toSlot, count, now, ciphersuite) ?: return emptyList()
         keyPackageStore.save(prepared.updatedStore)
+        forgetUnqueued(toSlot to ciphersuite.id, prepared.refs)
         return prepared.messages
     }
 
@@ -1915,14 +1991,7 @@ class MarmotDeviceGroupManager internal constructor(
                 Log.w(TAG) { "private KeyPackage request from ${sender.take(8)} waits for room in the device-group outbox" }
                 return
             }
-            // Persist private KeyPackage bundles BEFORE queuing the handoff so any durable
-            // handoff always references locally stored private bundles.
-            keyPackageStore.save(prepared.updatedStore)
-            val handoffs =
-                batches.map {
-                    deviceGroupEvent(PrivateKeyPackageHandOff.KIND, PrivateKeyPackageHandOff(ownSlot, sender, it).content(), now)
-                }
-            enqueueOutbox(handoffs)
+            storeAndQueueHandOff(sender, suite.id, prepared, batches, now)
             clearSatisfiedPendingKeyPackageRequestLocked(sender, suite.id, request.want)
             keyPackageStore.save(
                 prepared.updatedStore.copy(answeredRequests = (prepared.updatedStore.answeredRequests + event.id).takeLast(MAX_ANSWERED)),
@@ -2440,13 +2509,7 @@ class MarmotDeviceGroupManager internal constructor(
                 if (workLoaded) saveWork()
             }
             if (answeredRequest) {
-                val s = sync()
-                syncStore.save(
-                    s.copy(
-                        lastRequestAnswered = maxOf(now, s.lastRequestAnswered),
-                        lastBroadcast = maxOf(now, s.lastBroadcast),
-                    ),
-                )
+                markBroadcastRequestAnswered(now)
             }
         }
     }
@@ -2467,12 +2530,22 @@ class MarmotDeviceGroupManager internal constructor(
         }
         val events = sendItems(s.items, now)
         if (events.isNotEmpty()) enqueueOutbox(events)
-        syncStore.save(s.copy(lastRequestAnswered = now, lastBroadcast = now))
+        markBroadcastRequestAnswered(now)
         if (rewindBroadcastPending || broadcastRequestPending) {
             rewindBroadcastPending = false
             broadcastRequestPending = false
             if (workLoaded) saveWork()
         }
+    }
+
+    /**
+     * Records that a sibling's broadcast request was answered at [now]. Reads the state again: a
+     * user's change ([changeSetting], [markRead], …) does not take [lock], so one made while the
+     * broadcast was encrypted and queued would be undone by saving the copy read before it.
+     */
+    private suspend fun markBroadcastRequestAnswered(now: Long) {
+        val s = sync()
+        syncStore.save(s.copy(lastRequestAnswered = maxOf(now, s.lastRequestAnswered), lastBroadcast = maxOf(now, s.lastBroadcast)))
     }
 
     private suspend fun deferKeyPackageRequestLocked(
@@ -2575,6 +2648,8 @@ class MarmotDeviceGroupManager internal constructor(
             return
         }
         if (manager == null) return
+        // The room goes to a move that waits for it: the move drops this work with the group it is for.
+        if (moveWaitsForRoom) return
 
         // 1. Reconcile deferred small-state broadcast (from a rewind and/or sibling broadcast request).
         if (rewindBroadcastPending || broadcastRequestPending) {
@@ -2582,12 +2657,7 @@ class MarmotDeviceGroupManager internal constructor(
                 val s = sync()
                 if (s.items.isEmpty()) {
                     if (broadcastRequestPending) {
-                        syncStore.save(
-                            s.copy(
-                                lastRequestAnswered = maxOf(now, s.lastRequestAnswered),
-                                lastBroadcast = maxOf(now, s.lastBroadcast),
-                            ),
-                        )
+                        markBroadcastRequestAnswered(now)
                     }
                     rewindBroadcastPending = false
                     broadcastRequestPending = false
@@ -2602,12 +2672,7 @@ class MarmotDeviceGroupManager internal constructor(
                         broadcastRequestPending = false
                         if (workLoaded) saveWork()
                         if (answeredRequest) {
-                            syncStore.save(
-                                s.copy(
-                                    lastRequestAnswered = maxOf(now, s.lastRequestAnswered),
-                                    lastBroadcast = maxOf(now, s.lastBroadcast),
-                                ),
-                            )
+                            markBroadcastRequestAnswered(now)
                         }
                     }
                 }
@@ -2647,10 +2712,13 @@ class MarmotDeviceGroupManager internal constructor(
             if (workChanged && workLoaded) saveWork()
             return
         }
+        handOffsNeeded.keys.retainAll(pendingKeyPackageRequests.toSet())
         for (req in pendingKeyPackageRequests.toList()) {
             val effectiveNow = maxOf(now, req.requestedAt)
             if (accountPqSeedHoldUntil(effectiveNow) != null) continue
             try {
+                // Making KeyPackages is the expensive part: not again until what they need fits.
+                if (!hasOutboxCapacity(handOffsNeeded[req] ?: 1)) continue
                 val kps = keyPackages()
                 if (req.requestEventId in kps.answeredRequests) {
                     if (pendingKeyPackageRequests.remove(req)) workChanged = true
@@ -2670,15 +2738,10 @@ class MarmotDeviceGroupManager internal constructor(
                 }
                 val batches = PrivateKeyPackageHandOff.batches(prepared.messages)
                 if (!hasOutboxCapacity(batches.size)) {
-                    if (!hasOutboxCapacity(1)) break
+                    handOffsNeeded[req] = batches.size
                     continue
                 }
-                keyPackageStore.save(prepared.updatedStore)
-                val handoffs =
-                    batches.map {
-                        deviceGroupEvent(PrivateKeyPackageHandOff.KIND, PrivateKeyPackageHandOff(ownSlot, req.senderSlot, it).content(), effectiveNow)
-                    }
-                enqueueOutbox(handoffs)
+                storeAndQueueHandOff(req.senderSlot, suite.id, prepared, batches, effectiveNow)
                 pendingKeyPackageRequests.remove(req)
                 workChanged = false
                 try {
@@ -2917,6 +2980,12 @@ class MarmotDeviceGroupManager internal constructor(
 
     /** Inbound private KeyPackage requests waiting for room in a full device-group outbox. Persisted. */
     private val pendingKeyPackageRequests = ArrayList<DeviceGroupWork.PendingKeyPackageRequest>()
+
+    /** How many hand-offs answering a deferred request took when they did not fit in the outbox. */
+    private val handOffsNeeded = HashMap<DeviceGroupWork.PendingKeyPackageRequest, Int>()
+
+    /** Whether a move is ready but for room in the outbox, as [checkMove] last found it. */
+    private var moveWaitsForRoom = false
 
     /** Whether a rewound device group still owes a small-state re-broadcast once the outbox has room. Persisted. */
     private var rewindBroadcastPending = false

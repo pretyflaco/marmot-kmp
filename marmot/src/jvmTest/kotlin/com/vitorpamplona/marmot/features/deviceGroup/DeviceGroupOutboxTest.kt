@@ -37,10 +37,14 @@ import com.vitorpamplona.marmot.features.devicePairing.NewDevicePairing
 import com.vitorpamplona.marmot.mip00KeyPackages.KeyPackageUtils
 import com.vitorpamplona.mls.codec.TlsWriter
 import com.vitorpamplona.quartz.marmot.mip03GroupMessages.GroupEvent
+import com.vitorpamplona.quartz.nip01Core.core.Event
+import com.vitorpamplona.quartz.nip01Core.core.HexKey
 import com.vitorpamplona.quartz.nip01Core.core.toHexKey
 import com.vitorpamplona.quartz.nip01Core.crypto.KeyPair
+import com.vitorpamplona.quartz.nip01Core.signers.NostrSigner
 import com.vitorpamplona.quartz.nip01Core.signers.NostrSignerInternal
 import com.vitorpamplona.quartz.nip01Core.signers.NostrSignerSync
+import com.vitorpamplona.quartz.nip57Zaps.ZapRequestEvent
 import kotlinx.coroutines.runBlocking
 import java.io.IOException
 import kotlin.io.encoding.Base64
@@ -85,6 +89,53 @@ class DeviceGroupOutboxTest {
         }
     }
 
+    /** Counts what it signs: every KeyPackage a device makes takes one signature of the account. */
+    private class CountingSigner(
+        private val inner: NostrSigner,
+    ) : NostrSigner(inner.pubKey) {
+        var signatures = 0
+
+        override fun isWriteable() = inner.isWriteable()
+
+        override suspend fun <T : Event> sign(
+            createdAt: Long,
+            kind: Int,
+            tags: Array<Array<String>>,
+            content: String,
+        ): T {
+            signatures++
+            return inner.sign(createdAt, kind, tags, content)
+        }
+
+        override suspend fun nip04Encrypt(
+            plaintext: String,
+            toPublicKey: HexKey,
+        ) = inner.nip04Encrypt(plaintext, toPublicKey)
+
+        override suspend fun nip04Decrypt(
+            ciphertext: String,
+            fromPublicKey: HexKey,
+        ) = inner.nip04Decrypt(ciphertext, fromPublicKey)
+
+        override suspend fun nip44Encrypt(
+            plaintext: String,
+            toPublicKey: HexKey,
+        ) = inner.nip44Encrypt(plaintext, toPublicKey)
+
+        override suspend fun nip44Decrypt(
+            ciphertext: String,
+            fromPublicKey: HexKey,
+        ) = inner.nip44Decrypt(ciphertext, fromPublicKey)
+
+        override suspend fun decryptZapEvent(event: ZapRequestEvent) = inner.decryptZapEvent(event)
+
+        override suspend fun deriveKey(nonce: HexKey) = inner.deriveKey(nonce)
+
+        override suspend fun signPsbt(psbtHex: String) = inner.signPsbt(psbtHex)
+
+        override fun hasForegroundSupport() = inner.hasForegroundSupport()
+    }
+
     private inner class PersistentDevice(
         val keys: KeyPair,
         val stateStore: SnapshotStateStore = SnapshotStateStore(),
@@ -96,7 +147,7 @@ class DeviceGroupOutboxTest {
         val workStore: DeviceGroupWorkStore = InMemoryDeviceGroupWorkStore(),
         val outboxStore: DeviceGroupOutboxStore = FailOnceOutboxStore(),
     ) {
-        val signer = NostrSignerInternal(keys)
+        val signer = CountingSigner(NostrSignerInternal(keys))
         var manager = buildManager()
         val groups get() = manager.deviceGroups!!
 
@@ -149,10 +200,10 @@ class DeviceGroupOutboxTest {
         return linked.link to kpBytes
     }
 
-    private suspend fun linkedPair(): Pair<PersistentDevice, PersistentDevice> {
+    private suspend fun linkedPair(outboxStoreB: DeviceGroupOutboxStore = FailOnceOutboxStore()): Pair<PersistentDevice, PersistentDevice> {
         val keys = KeyPair()
         val a = PersistentDevice(keys)
-        val b = PersistentDevice(keys)
+        val b = PersistentDevice(keys, outboxStore = outboxStoreB)
         a.groups.start()
         b.groups.start()
         val (link, kpBytes) = pair(a, b)
@@ -951,5 +1002,158 @@ class DeviceGroupOutboxTest {
             assertFalse(cleared.rewindBroadcastPending)
             assertFalse(cleared.broadcastRequestPending)
             assertTrue(cleared.pendingKeyPackageRequests.isEmpty())
+        }
+
+    /** A disk with room to shrink a record but not to grow one: acknowledging works, queuing does not. */
+    private class NearlyFullOutboxStore(
+        private val beforeSave: suspend (DeviceGroupOutbox) -> Unit = {},
+    ) : DeviceGroupOutboxStore {
+        private var saved = DeviceGroupOutbox()
+        var diskFull = false
+
+        override suspend fun load(): DeviceGroupOutbox = saved
+
+        override suspend fun save(outbox: DeviceGroupOutbox) {
+            if (diskFull && outbox.events.size > saved.events.size) throw IOException("simulated full disk")
+            beforeSave(outbox)
+            saved = outbox
+        }
+    }
+
+    private fun fullOutbox(nostrGroupId: String): DeviceGroupOutbox {
+        val signer = NostrSignerSync(KeyPair())
+        return DeviceGroupOutbox(
+            (0 until DeviceGroupOutbox.MAX_EVENTS).map { i ->
+                val event = signer.signNormal<GroupEvent>(createdAt = now + i, kind = GroupEvent.KIND, tags = arrayOf(arrayOf("h", nostrGroupId)), content = "unacked-$i")
+                OutboundGroupEvent(event, nostrGroupId, "unacked-$i", epoch = 1L)
+            },
+        )
+    }
+
+    /** Two linked devices, the second over [outboxStore], which already holds as many events as fit. */
+    private suspend fun linkedPairWithFullOutbox(outboxStore: DeviceGroupOutboxStore): Pair<PersistentDevice, PersistentDevice> {
+        val (a, b) = linkedPair(outboxStore)
+        outboxStore.save(fullOutbox(assertNotNull(b.groups.deviceGroupNostrId())))
+        b.restart()
+        return a to b
+    }
+
+    private suspend fun PersistentDevice.issued() =
+        kpStore
+            .load()
+            ?.issued
+            .orEmpty()
+            .map { it.ref }
+
+    private suspend fun PersistentDevice.pendingRequests() = workStore.load()?.pendingKeyPackageRequests.orEmpty()
+
+    @Test
+    fun aDeferredKeyPackageRequestSurvivesRepeatedOutboxFailuresWithoutIssuingMore() =
+        runBlocking<Unit> {
+            val store = NearlyFullOutboxStore()
+            val (a, b) = linkedPairWithFullOutbox(store)
+            b.manager.ingest(a.groups.requestKeyPackages(b.slot(), want = 100, now = now + 1).signedEvent)
+            assertEquals(1, b.pendingRequests().size)
+
+            // Every attempt to queue the hand-off fails. Four of them would have used up the 300 a sibling may hold.
+            store.diskFull = true
+            b.groups.ackOutbox(b.groups.peekOutbox().map { it.signedEvent.id })
+            val issued = b.issued()
+            assertEquals(100, issued.size)
+            repeat(4) { b.groups.refresh() }
+            assertEquals(issued, b.issued())
+            assertEquals(1, b.pendingRequests().size)
+            assertTrue(b.groups.peekOutbox().isEmpty())
+
+            // The disk recovers: the sibling gets exactly the KeyPackages issued for it.
+            store.diskFull = false
+            b.groups.refresh()
+            assertEquals(issued, b.issued())
+            assertTrue(b.pendingRequests().isEmpty())
+            b.groups.peekOutbox().forEach { a.manager.ingest(it.signedEvent) }
+            assertEquals(issued.toSet(), assertNotNull(a.kpStore.load()).held.mapTo(HashSet()) { it.ref })
+        }
+
+    @Test
+    fun aRequestWhoseAnswerCouldNotBeQueuedIsAnsweredWithTheSameKeyPackagesNextTime() =
+        runBlocking<Unit> {
+            val store = NearlyFullOutboxStore()
+            val (a, b) = linkedPair(store)
+            store.diskFull = true
+            assertFailsWith<IOException> { b.manager.ingest(a.groups.requestKeyPackages(b.slot(), want = 3, now = now + 1).signedEvent) }
+            val issued = b.issued()
+            assertEquals(3, issued.size)
+
+            // The sibling asks again, for more: the three it never got, and two new ones.
+            store.diskFull = false
+            b.manager.ingest(a.groups.requestKeyPackages(b.slot(), want = 5, now = now + 2).signedEvent)
+            assertEquals(5, b.issued().size)
+            assertTrue(b.issued().containsAll(issued))
+            b.groups.peekOutbox().forEach { a.manager.ingest(it.signedEvent) }
+            assertEquals(5, a.groups.heldFrom(b.slot(), now + 3))
+
+            // What was handed over is never handed over again.
+            b.manager.ingest(a.groups.requestKeyPackages(b.slot(), want = 1, now = now + 4).signedEvent)
+            assertEquals(6, b.issued().size)
+        }
+
+    @Test
+    fun aDeferredRequestThatDoesNotFitGeneratesItsKeyPackagesOnlyOnce() =
+        runBlocking<Unit> {
+            val (a, b) = linkedPairWithFullOutbox(NearlyFullOutboxStore())
+            b.manager.ingest(a.groups.requestKeyPackages(b.slot(), want = 100, now = now + 1).signedEvent)
+
+            // One free place, and the hand-offs need more. Each KeyPackage made takes a signature of the account.
+            b.groups.ackOutbox(
+                listOf(
+                    b.groups
+                        .peekOutbox()
+                        .first()
+                        .signedEvent.id,
+                ),
+            )
+            val signed = b.signer.signatures
+            assertTrue(signed >= 100, "the probe counts KeyPackages: $signed")
+            repeat(3) { b.groups.refresh() }
+            assertEquals(signed, b.signer.signatures)
+            assertEquals(1, b.pendingRequests().size)
+
+            b.groups.ackOutbox(b.groups.peekOutbox().map { it.signedEvent.id })
+            assertTrue(b.pendingRequests().isEmpty())
+            assertEquals(100, b.issued().size)
+        }
+
+    @Test
+    fun aSettingChangedWhileADeferredBroadcastIsQueuedIsKept() =
+        runBlocking<Unit> {
+            var onSave: suspend (DeviceGroupOutbox) -> Unit = {}
+            val store = NearlyFullOutboxStore { onSave(it) }
+            val (a, b) = linkedPair(store)
+            val c = PersistentDevice(KeyPair())
+            c.groups.start()
+            val chat = "d9".repeat(32)
+            c.manager.createCurrentProfileGroup(chat, relays, null)
+            val (_, welcomes) = c.manager.addMemberInvites(chat, listOf(invite(b)), emptyList())
+            assertIs<MarmotIngestResult.JoinedGroup>(b.manager.ingest(welcomes[0].giftWrapEvent))
+            b.groups.changeSetting(chat, "pin", "true", now)
+            store.save(fullOutbox(assertNotNull(b.groups.deviceGroupNostrId())))
+            b.restart()
+            a.groups.broadcastDue(now + 10, start = true).forEach { b.manager.ingest(it.signedEvent) }
+            assertTrue(assertNotNull(b.workStore.load()).broadcastRequestPending)
+
+            // The user mutes the chat while the deferred broadcast is being written to the outbox.
+            var notified = 0
+            b.groups.onOutboxUpdated = { notified++ }
+            onSave = { if (it.events.isNotEmpty()) b.groups.changeSetting(chat, "mute", "true", now + 11) }
+            b.groups.ackOutbox(b.groups.peekOutbox().map { it.signedEvent.id })
+            assertFalse(assertNotNull(b.workStore.load()).broadcastRequestPending)
+            assertEquals(1, notified, "an acknowledgement that queues deferred work wakes the host")
+
+            val mlsId =
+                b.manager.groupManager
+                    .getGroup(chat)!!
+                    .groupId
+                    .toHexKey()
+            assertNotNull(b.groups.smallState().held("$mlsId/mute"))
         }
 }

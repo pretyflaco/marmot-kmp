@@ -867,6 +867,17 @@ class DeviceGroupWorkTest {
             assertTrue(b.groups.isMoving())
             assertEquals(DeviceGroupOutbox.MAX_EVENTS, b.groups.peekOutbox().size)
 
+            // An answer the group being left still waits for does not take the room the move needs.
+            b.manager.ingest(a.groups.requestKeyPackages(b.slot(), want = 1, now = now).signedEvent)
+            assertEquals(1, assertNotNull(b.stores.work.load()).pendingKeyPackageRequests.size)
+            b.groups.ackOutbox(
+                b.groups
+                    .peekOutbox()
+                    .take(1)
+                    .map { it.signedEvent.id },
+            )
+            assertEquals(DeviceGroupOutbox.MAX_EVENTS - 1, b.groups.peekOutbox().size)
+
             // The host acknowledges what it holds; the next refresh makes the move and queues the activation.
             b.groups.ackOutbox(b.groups.peekOutbox().map { it.signedEvent.id })
             b.groups.refresh()
