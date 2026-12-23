@@ -214,6 +214,38 @@ class MarmotDeviceGroupConfig(
      */
     val outboxStore: DeviceGroupOutboxStore = InMemoryDeviceGroupOutboxStore(),
 ) {
+    private var _onOutboxUpdated: (() -> Unit)? = null
+
+    /**
+     * Optional notification invoked synchronously, strictly outside [MarmotDeviceGroupManager]'s
+     * internal lock, whenever new events are durably appended to the device-group outbox (from
+     * inbound app events, `start()`, `refresh()`, chat admission declines, or background
+     * convergence settlement rewinds), and when `start()` loads pre-existing unacknowledged entries
+     * from [outboxStore].
+     *
+     * May run on any thread or coroutine (including background convergence settlement), coalesced
+     * per lock hold. Hosts should use this only to wake asynchronous flushing and must not
+     * synchronously re-enter `MarmotManager.ingest`. Non-cancellation exceptions thrown by this
+     * callback are caught and logged; `CancellationException` propagates (or is attached as
+     * suppressed if a primary exception is already in flight).
+     */
+    val onOutboxUpdated: (() -> Unit)?
+        get() = _onOutboxUpdated
+
+    /** Returns a copy of this config with [onOutboxUpdated] set, preserving the 9-parameter constructor ABI. */
+    fun withOnOutboxUpdated(onOutboxUpdated: (() -> Unit)?): MarmotDeviceGroupConfig =
+        MarmotDeviceGroupConfig(
+            trustStore = trustStore,
+            privateKeyPackageStore = privateKeyPackageStore,
+            relays = relays,
+            accountSyncStore = accountSyncStore,
+            relayProvider = relayProvider,
+            client = client,
+            platform = platform,
+            workStore = workStore,
+            outboxStore = outboxStore,
+        ).also { it._onOutboxUpdated = onOutboxUpdated }
+
     @Deprecated("Kept for binary compatibility", level = DeprecationLevel.HIDDEN)
     constructor(
         trustStore: DeviceGroupTrustStore,
