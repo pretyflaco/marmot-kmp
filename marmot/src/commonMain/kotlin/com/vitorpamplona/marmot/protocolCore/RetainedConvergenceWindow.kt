@@ -43,13 +43,16 @@ import com.vitorpamplona.quartz.nip01Core.core.toHexKey
  * already decided.
  *
  * The encoding is a persisted format, so it never changes in place: a new layout takes a new
- * [VERSION] and keeps reading the older ones.
+ * [VERSION] and keeps reading the older ones. Version 4 is written only when there is an own result
+ * to keep: without one the bytes are version 3, which 3.7.0 reads.
  *
  * ```text
- * uint8 version = 2  (1: the same, without settled_losers)
+ * uint8 version = 3 | 4
  * uint16 state_count;  state_count  x opaque<V> MlsGroupState
  * uint16 commit_count; commit_count x (uint64 source_epoch, opaque<V> framed_commit)
- * uint16 loser_count;  loser_count  x opaque<V> commit_digest          (version 2 only)
+ * uint16 loser_count;  loser_count  x opaque<V> commit_digest                              (from version 2)
+ * uint16 defer_count;  defer_count  x (uint64 source_epoch, opaque<V> framed_commit)       (from version 3)
+ * uint16 own_count;    own_count    x (opaque<V> commit_digest, opaque<V> MlsGroupState)   (from version 4)
  * ```
  */
 internal class RetainedConvergenceWindow(
@@ -62,6 +65,11 @@ internal class RetainedConvergenceWindow(
      * weighs them again (`protocol-core/convergence.md`, "Eligibility"), restarted or not.
      */
     val deferredLosers: List<CandidateCommit> = emptyList(),
+    /**
+     * The state each deferred loser WE authored produces, by commit digest. A committer cannot
+     * replay its own Commit, so no restart could rebuild that branch without it.
+     */
+    val ownResults: Map<String, MlsGroupState> = emptyMap(),
 ) {
     /**
      * [encodeState] lets the engine reuse the bytes of a state it already wrote: the window moves
@@ -69,7 +77,7 @@ internal class RetainedConvergenceWindow(
      */
     fun encode(encodeState: (MlsGroupState) -> ByteArray = { it.encodeTls() }): ByteArray {
         val writer = TlsWriter()
-        writer.putUint8(VERSION)
+        writer.putUint8(if (ownResults.isEmpty()) VERSION_THREE else VERSION)
         writer.putUint16(states.size)
         states.forEach { writer.putOpaqueVarInt(encodeState(it)) }
         writer.putUint16(commits.size)
@@ -84,13 +92,21 @@ internal class RetainedConvergenceWindow(
             writer.putUint64(it.sourceEpoch)
             writer.putOpaqueVarInt(it.bytes)
         }
+        if (ownResults.isNotEmpty()) {
+            writer.putUint16(ownResults.size)
+            ownResults.forEach { (id, state) ->
+                writer.putOpaqueVarInt(id.hexToByteArray())
+                writer.putOpaqueVarInt(encodeState(state))
+            }
+        }
         return writer.toByteArray()
     }
 
     companion object {
-        const val VERSION = 3
+        const val VERSION = 4
         private const val VERSION_ONE = 1
         private const val VERSION_TWO = 2
+        private const val VERSION_THREE = 3
 
         /** Null for bytes this version cannot read: the caller starts over from its tip. */
         fun decodeOrNull(
@@ -100,7 +116,7 @@ internal class RetainedConvergenceWindow(
             try {
                 val reader = TlsReader(bytes)
                 val version = reader.readUint8()
-                if (version != VERSION && version != VERSION_TWO && version != VERSION_ONE) {
+                if (version !in VERSION_ONE..VERSION) {
                     null
                 } else {
                     val states = (0 until reader.readUint16()).map { MlsGroupState.decodeTls(reader.readOpaqueVarInt()) }
@@ -110,13 +126,13 @@ internal class RetainedConvergenceWindow(
                             commitOf(reader.readOpaqueVarInt(), epoch)
                         }
                     val losers =
-                        if (version == VERSION_ONE) {
+                        if (version < VERSION_TWO) {
                             emptyList()
                         } else {
                             (0 until reader.readUint16()).map { reader.readOpaqueVarInt().toHexKey() }
                         }
                     val deferred =
-                        if (version != VERSION) {
+                        if (version < VERSION_THREE) {
                             emptyList()
                         } else {
                             (0 until reader.readUint16()).map {
@@ -124,7 +140,16 @@ internal class RetainedConvergenceWindow(
                                 commitOf(reader.readOpaqueVarInt(), epoch)
                             }
                         }
-                    if (reader.remaining != 0) null else RetainedConvergenceWindow(states, commits, losers, deferred)
+                    val ownResults =
+                        if (version < VERSION) {
+                            emptyMap()
+                        } else {
+                            (0 until reader.readUint16()).associate {
+                                val id = reader.readOpaqueVarInt().toHexKey()
+                                id to MlsGroupState.decodeTls(reader.readOpaqueVarInt())
+                            }
+                        }
+                    if (reader.remaining != 0) null else RetainedConvergenceWindow(states, commits, losers, deferred, ownResults)
                 }
             } catch (_: Exception) {
                 null

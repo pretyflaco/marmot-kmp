@@ -79,7 +79,8 @@ class RetainedConvergenceWindowTest {
 
     @Test
     fun unreadableBytesStartOverFromTheTip() {
-        assertNull(RetainedConvergenceWindow.decodeOrNull(byteArrayOf(4, 0, 0, 0, 0, 0, 0), ::commit), "an unknown version")
+        assertNull(RetainedConvergenceWindow.decodeOrNull(byteArrayOf(5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0), ::commit), "an unknown version")
+        assertNull(RetainedConvergenceWindow.decodeOrNull(byteArrayOf(4, 0, 0, 0, 0, 0, 0, 0, 0), ::commit), "a version 4 record without its own results")
         assertNull(RetainedConvergenceWindow.decodeOrNull(byteArrayOf(1, 0, 0, 0, 0, 9), ::commit), "trailing bytes")
         assertNull(RetainedConvergenceWindow.decodeOrNull(byteArrayOf(1, 0, 1), ::commit), "a cut record")
         assertNull(RetainedConvergenceWindow.decodeOrNull(byteArrayOf(2, 0, 0, 0, 0), ::commit), "a version 2 record without its losers")
