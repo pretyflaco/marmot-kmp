@@ -1162,4 +1162,116 @@ class DeviceGroupHistoryTest {
             assertEquals(removal.innerEvent.createdAt + 60L, reader.manager.messageExpiries(chat)[removal.innerEvent.id])
             assertEquals(removal.innerEvent.createdAt + 60L, msgBacking.loadExpiries(chat)[removal.innerEvent.id])
         }
+
+    /** A store read that fails once while a history is built must not read as "sent". */
+    @Test
+    fun aHistoryThatCouldNotBeBuiltStaysOwed() =
+        runBlocking<Unit> {
+            val keys = KeyPair()
+            var failing = ""
+            val inner = SnapshotMessageStore()
+            val store =
+                object : MarmotMessageStore by inner {
+                    override suspend fun loadMessages(nostrGroupId: String): List<String> {
+                        check(failing != "messages") { "database is locked" }
+                        return inner.loadMessages(nostrGroupId)
+                    }
+
+                    override suspend fun loadEpochs(nostrGroupId: String): Map<String, Long> {
+                        check(failing != "epochs") { "database is locked" }
+                        return inner.loadEpochs(nostrGroupId)
+                    }
+
+                    override suspend fun loadExpiries(nostrGroupId: String): Map<String, Long> {
+                        check(failing != "expiries") { "database is locked" }
+                        return inner.loadExpiries(nostrGroupId)
+                    }
+                }
+            val a = Device(keys, messageStore = store)
+            val b = Device(keys)
+            val chat = "d4".repeat(32)
+            a.manager.createCurrentProfileGroup(chat, relays, null)
+            a.manager.addMemberInvites(chat, listOf(invite(Device(KeyPair(), deviceGroups = false))), emptyList())
+            a.manager.buildTextMessage(chat, "hi from A")
+            link(a, b)
+            a.ingest(b.groups.topUpSiblings(now))
+            a.groups.addNewDeviceToChats(b.slot(), now)
+
+            for (table in listOf("messages", "epochs", "expiries")) {
+                failing = table
+                assertTrue(a.groups.historyDeliveries(now).isEmpty(), table)
+                assertEquals(1, a.groups.owedHistoryCount(), "not sent for want of the $table, so still owed")
+            }
+            failing = ""
+            assertEquals(1, a.groups.historyDeliveries(now).size)
+            assertEquals(0, a.groups.owedHistoryCount())
+        }
+
+    /** A store that keeps each delivery as its own record; [failUpdates] plays a disk that refuses them. */
+    private class SplitWorkStore : DeviceGroupWorkStore {
+        var record: DeviceGroupWork? = null
+        var fullSaves = 0
+        var updates = 0
+        var failUpdates = false
+
+        override suspend fun load(): DeviceGroupWork? = record
+
+        override suspend fun save(work: DeviceGroupWork) {
+            fullSaves++
+            record = work
+        }
+
+        override suspend fun updateKept(
+            added: List<DeviceGroupWork.KeptDelivery>,
+            removed: List<DeviceGroupWork.KeptDelivery>,
+        ): Boolean {
+            check(!failUpdates) { "disk full" }
+            updates++
+            val work = record ?: DeviceGroupWork()
+            val gone = removed.map { it.content }.toSet()
+            record = work.copy(kept = work.kept.filter { it.content !in gone } + added)
+            return true
+        }
+    }
+
+    @Test
+    fun aStoreThatSplitsKeptDeliveriesIsNotRewrittenForEachOne() =
+        runBlocking<Unit> {
+            val keys = KeyPair()
+            val a = Device(keys)
+            val work = SplitWorkStore()
+            val b = Device(keys, workStore = work)
+            val chats = listOf("d1", "d2", "d3").map { it.repeat(32) }
+            for (chat in chats) {
+                a.manager.createCurrentProfileGroup(chat, relays, null)
+                a.manager.addMemberInvites(chat, listOf(invite(Device(KeyPair(), deviceGroups = false))), emptyList())
+                a.manager.buildTextMessage(chat, "in ${chat.take(2)}")
+            }
+            link(a, b)
+            a.ingest(b.groups.topUpSiblings(now))
+            val adds = a.groups.addNewDeviceToChats(b.slot(), now)
+            val deliveries = a.groups.historyDeliveries(now)
+            assertEquals(3, deliveries.size)
+
+            val savesBefore = work.fullSaves
+            b.ingest(deliveries.take(1))
+            assertEquals(1, work.record?.kept?.size)
+            assertEquals(savesBefore, work.fullSaves, "an arrival writes only itself")
+
+            // An update that fails leaves the record behind; the next write must bring all of it.
+            work.failUpdates = true
+            b.ingest(deliveries.subList(1, 2))
+            assertEquals(1, work.record?.kept?.size)
+            work.failUpdates = false
+            b.ingest(deliveries.drop(2))
+            assertEquals(3, work.record?.kept?.size, "the delivery whose update failed is not lost")
+            assertEquals(savesBefore + 1, work.fullSaves)
+
+            // Joining a chat drops its delivery from the record, again without a full save.
+            b.ingest(adds.first().deviceGroupEvents)
+            assertEquals(2, b.groups.keptHistoryCount())
+            assertEquals(2, work.record?.kept?.size)
+            assertEquals(savesBefore + 1, work.fullSaves)
+            assertEquals(2, work.updates)
+        }
 }

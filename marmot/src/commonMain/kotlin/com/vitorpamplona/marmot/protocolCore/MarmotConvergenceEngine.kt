@@ -168,7 +168,8 @@ class MarmotConvergenceEngine(
          * The state each of OUR divergent Commits produces, by commit id: the pending state it was
          * staged with. A committer cannot replay its own Commit (MLS encrypts the UpdatePath to
          * everyone but the committer), so without it our branch had no state, dropped out of
-         * selection, and we stayed on the peer's branch while the others picked ours.
+         * selection, and we stayed on the peer's branch while the others picked ours. Those of
+         * [deferredLosers] are persisted with the window: a peer can still extend one.
          */
         val ownResults = HashMap<HexKey, MlsGroupState>()
 
@@ -222,6 +223,14 @@ class MarmotConvergenceEngine(
 
         /** How many settled losing Commit ids a group remembers: a few passes' worth. */
         private const val MAX_SETTLED_LOSERS = 64
+
+        /**
+         * How many Commits of losing branches stay eligible: every one is replayed by each later
+         * pass and rewritten with the window, so one member flooding an epoch must not set that
+         * cost. It equals the candidate states kept ([trimCandidates]): the next Commit of a branch
+         * whose state is gone would open against nothing anyway.
+         */
+        private const val MAX_DEFERRED_LOSERS = 24
     }
 
     /**
@@ -299,6 +308,7 @@ class MarmotConvergenceEngine(
         ctx.canonicalCommits.addAll(window.commits.filter { it.sourceEpoch < epoch })
         trim(ctx)
         window.deferredLosers.forEach { ctx.deferredLosers[it.id] = it }
+        ctx.ownResults.putAll(window.ownResults)
         pruneDeferredLosers(ctx)
         // Their states are what the branch's next Commit, and any payload sent on it, opens against.
         ctx.deferredLosers.values
@@ -324,12 +334,15 @@ class MarmotConvergenceEngine(
     /**
      * Drop deferred losers no later pass can select: one now on the canonical path, or one whose
      * source epoch fell out of the retained window (its branch needs a state older than the anchor,
-     * or forks outside the rollback horizon from the live tip). True if any went.
+     * or forks outside the rollback horizon from the live tip), and our own results nothing needs
+     * any more. True if any loser went.
      */
     private fun pruneDeferredLosers(ctx: GroupContext): Boolean {
         val oldest = ctx.retained.firstOrNull()?.let { stateEngine.epoch(it) } ?: return false
         val canonical = ctx.canonicalCommits.mapTo(HashSet()) { it.id }
-        return ctx.deferredLosers.values.removeAll { it.sourceEpoch < oldest || it.id in canonical }
+        val pruned = ctx.deferredLosers.values.removeAll { it.sourceEpoch < oldest || it.id in canonical }
+        ctx.ownResults.keys.retainAll { it in ctx.deferredLosers || it in ctx.divergent }
+        return pruned
     }
 
     /**
@@ -344,7 +357,13 @@ class MarmotConvergenceEngine(
     ): WindowWrite {
         val written = HashMap<String, Pair<MlsGroupState, ByteArray>>()
         val bytes =
-            RetainedConvergenceWindow(ctx.retained.toList(), ctx.canonicalCommits.toList(), ctx.settledLosers.toList(), ctx.deferredLosers.values.toList()).encode { state ->
+            RetainedConvergenceWindow(
+                states = ctx.retained.toList(),
+                commits = ctx.canonicalCommits.toList(),
+                settledLosers = ctx.settledLosers.toList(),
+                deferredLosers = ctx.deferredLosers.values.toList(),
+                ownResults = ctx.ownResults.filterKeys { it in ctx.deferredLosers },
+            ).encode { state ->
                 val id = stateEngine.stateId(state)
                 val cached = ctx.encodedStates[id]?.takeIf { it.first === state }
                 (cached ?: (state to state.encodeTls())).also { written[id] = it }.second
@@ -393,6 +412,7 @@ class MarmotConvergenceEngine(
                 }
                 ctx.canonicalCommits.addLast(candidateOf(commitBytes, sourceEpoch))
                 trim(ctx)
+                pruneDeferredLosers(ctx)
                 admitDisbandForSelection(groupId, ctx)
                 windowSnapshot(groupId, ctx)
             }
@@ -541,7 +561,7 @@ class MarmotConvergenceEngine(
             val ctx = contexts.getOrPut(groupId) { GroupContext() }
             val candidate = candidateOf(commitBytes, sourceEpoch)
             // A contest already settled against it: redelivered, it is the same input again.
-            if (candidate.id in ctx.settledLosers) return@withLock ConvergenceAdmission.DUPLICATE
+            if (candidate.id in ctx.settledLosers || candidate.id in ctx.deferredLosers) return@withLock ConvergenceAdmission.DUPLICATE
             if (ctx.divergent.containsKey(candidate.id)) {
                 ctx.pass?.admit(candidate, InputRelevance.ORDINARY)
                 return@withLock ConvergenceAdmission.DUPLICATE
@@ -727,7 +747,24 @@ class MarmotConvergenceEngine(
         // slow enough that holding the engine mutex across it would stall every
         // other group. Snapshot the inputs under the lock, resolve outside it,
         // then commit the result under the lock again.
-        val inputs = mutex.withLock { freezeInputs(groupId) } ?: return settleWithoutBase(groupId)
+        var closed: ConvergenceResolution? = null
+        var write: WindowWrite? = null
+        val inputs =
+            mutex.withLock {
+                val frozen = freezeInputs(groupId)
+                // Under the same lock: a Commit admitted after the freeze has a base, and must not
+                // be closed as one that has none.
+                val ctx = contexts[groupId]
+                if (frozen == null && ctx?.pass != null) {
+                    closed = closeWithoutBase(groupId, ctx)
+                    write = windowSnapshot(groupId, ctx)
+                }
+                frozen
+            }
+        if (inputs == null) {
+            write?.let { writeWindow(it) }
+            return closed
+        }
 
         val graph =
             builder.build(
@@ -773,47 +810,60 @@ class MarmotConvergenceEngine(
             }
         }
 
-        var write: WindowWrite? = null
         val resolution =
             mutex.withLock {
                 val ctx = contexts[groupId] ?: return@withLock null
                 if (rewound) {
+                    // Our own Commits this rewind abandons: a peer may yet extend them, and only the
+                    // states the window is about to drop can rebuild that branch.
+                    for (commit in inputs.commits) {
+                        val state = inputs.knownResults[commit.id] ?: continue
+                        if (stateEngine.isOwnCommit(state, commit.bytes)) ctx.ownResults[commit.id] = state
+                    }
                     adoptBranch(ctx, graph, selectedTipId, inputs.baseId)
                 }
                 // Every Commit this pass weighed that is not on the canonical path now lost it.
                 val canonicalIds = ctx.canonicalCommits.mapTo(HashSet()) { it.id }
-                var losersChanged = false
+                var windowChanged = rewound
                 for (commit in inputs.commits) {
-                    if (commit.id in canonicalIds) continue
-                    if (ctx.settledLosers.add(commit.id)) losersChanged = true
-                    if (ctx.deferredLosers.put(commit.id, commit) == null) losersChanged = true
+                    if (commit.id !in canonicalIds && ctx.settledLosers.add(commit.id)) windowChanged = true
                 }
                 while (ctx.settledLosers.size > MAX_SETTLED_LOSERS) ctx.settledLosers.remove(ctx.settledLosers.first())
-                if (pruneDeferredLosers(ctx)) losersChanged = true
-                if (rewound || losersChanged) write = windowSnapshot(groupId, ctx)
-                // Our own losing Commits keep the state they were staged with: nothing else rebuilds it.
-                ctx.ownResults.keys.retainAll { it in ctx.deferredLosers }
+
+                val ancestry = inputs.ancestry.toSet()
+                val losers = losersToKeep(graph, ranked, ancestry, inputs.commits, canonicalIds)
+                if (losers.keys.toSet() != ctx.deferredLosers.keys.toSet()) windowChanged = true
+                ctx.deferredLosers.clear()
+                ctx.deferredLosers.putAll(losers)
+                // Only what this pass weighed: a Commit admitted while it was being resolved is the
+                // next pass's input.
+                inputs.commits.forEach { ctx.divergent.remove(it.id) }
+                if (pruneDeferredLosers(ctx)) windowChanged = true
+                if (windowChanged) write = windowSnapshot(groupId, ctx)
+
                 // Keep the states of branches that LOST but stay eligible: losing
                 // one pass is not permanent ineligibility, and a payload that
                 // arrives afterwards still needs somewhere to decrypt. Everything
                 // now on the canonical path is dropped from the candidate set — it
-                // is reachable as retained state.
+                // is reachable as retained state. Best branch last, because the
+                // trim takes the oldest.
                 val canonical = ctx.retained.map { stateEngine.stateId(it) }.toSet()
                 ctx.candidateStates.keys.retainAll { it !in canonical }
-                graph.branches
-                    .mapNotNull { graph.branchTips[it.tipDigestHex] }
-                    .forEach { tipId ->
-                        var cursor: String? = tipId
-                        while (cursor != null && cursor !in canonical) {
-                            graph.statesById[cursor]?.let { ctx.candidateStates[cursor] = it }
-                            cursor = graph.parentOf[cursor]
-                        }
+                for (branch in ranked.asReversed()) {
+                    for (stateId in branchPath(graph, branch, ancestry)) {
+                        if (stateId in canonical || graph.producedBy[stateId]?.id !in ctx.deferredLosers) continue
+                        ctx.candidateStates.remove(stateId)
+                        ctx.candidateStates[stateId] = graph.statesById.getValue(stateId)
                     }
+                }
                 trimCandidates(ctx)
-                ctx.divergent.clear()
                 ctx.pass = null
                 endRecovery(ctx)
                 terminalizeIfDisbanded(groupId, ctx)
+                if (ctx.divergent.isNotEmpty() && ctx.lifecycle != GroupLifecycleState.DISBANDED) {
+                    val next = openPass(groupId, ctx)
+                    ctx.divergent.values.forEach { next.admit(it, InputRelevance.SELECTION_RELEVANT) }
+                }
                 val epoch = groupManager.getGroup(groupId)?.epoch ?: inputs.tipEpoch
                 ConvergenceResolution(
                     groupId = groupId,
@@ -836,31 +886,62 @@ class MarmotConvergenceEngine(
      * are stale. Returning null here instead left the pass open for good, and every caller
      * polling for settlement spun.
      */
-    private suspend fun settleWithoutBase(groupId: HexKey): ConvergenceResolution? {
-        var write: WindowWrite? = null
-        val resolution =
-            mutex.withLock {
-                val ctx = contexts[groupId] ?: return@withLock null
-                ctx.pass ?: return@withLock null
-                for (id in ctx.divergent.keys) ctx.settledLosers.add(id)
-                while (ctx.settledLosers.size > MAX_SETTLED_LOSERS) ctx.settledLosers.remove(ctx.settledLosers.first())
-                ctx.divergent.clear()
-                ctx.deferredLosers.clear()
-                ctx.pass = null
-                write = windowSnapshot(groupId, ctx)
-                endRecovery(ctx)
-                terminalizeIfDisbanded(groupId, ctx)
-                ConvergenceResolution(
-                    groupId = groupId,
-                    status = ConvergenceStatus.SETTLED,
-                    lifecycle = ctx.lifecycle,
-                    canonicalEpoch = groupManager.getGroup(groupId)?.epoch ?: 0L,
-                    rewound = false,
-                    outcomes = emptyList(),
-                )
-            }
-        write?.let { writeWindow(it) }
-        return resolution
+    private fun closeWithoutBase(
+        groupId: HexKey,
+        ctx: GroupContext,
+    ): ConvergenceResolution {
+        ctx.settledLosers.addAll(ctx.divergent.keys)
+        while (ctx.settledLosers.size > MAX_SETTLED_LOSERS) ctx.settledLosers.remove(ctx.settledLosers.first())
+        ctx.divergent.clear()
+        ctx.deferredLosers.clear()
+        ctx.ownResults.clear()
+        ctx.pass = null
+        endRecovery(ctx)
+        terminalizeIfDisbanded(groupId, ctx)
+        return ConvergenceResolution(
+            groupId = groupId,
+            status = ConvergenceStatus.SETTLED,
+            lifecycle = ctx.lifecycle,
+            canonicalEpoch = groupManager.getGroup(groupId)?.epoch ?: 0L,
+            rewound = false,
+            outcomes = emptyList(),
+        )
+    }
+
+    /**
+     * The states [branch] adds to the canonical path it forks from, its tip first. Ends at
+     * [ancestry], where the graph builder ended the same walk to make it a branch, and not at a
+     * state no Commit produced: a Commit that removes us replays to its parent's own state id, so
+     * the parent then reads as produced from itself.
+     */
+    private fun branchPath(
+        graph: CandidateGraph<MlsGroupState>,
+        branch: CandidateBranch,
+        ancestry: Set<String>,
+    ): List<String> = generateSequence(graph.branchTips[branch.tipDigestHex]) { graph.parentOf[it] }.takeWhile { it !in ancestry }.toList()
+
+    /**
+     * The Commits of a settled pass that later passes weigh again, at most [MAX_DEFERRED_LOSERS]:
+     * whole branches, best ranked first, then those still missing an ancestor. One the graph found
+     * stale (unauthorized, or with no valid result) can never be selected and is not kept.
+     */
+    private fun losersToKeep(
+        graph: CandidateGraph<MlsGroupState>,
+        ranked: List<CandidateBranch>,
+        ancestry: Set<String>,
+        weighed: List<CandidateCommit>,
+        canonicalIds: Set<HexKey>,
+    ): Map<HexKey, CandidateCommit> {
+        val keep = HashSet<HexKey>()
+        for (branch in ranked) {
+            val missing = branchPath(graph, branch, ancestry).map { graph.producedBy.getValue(it).id }.filter { it !in canonicalIds && it !in keep }
+            if (keep.size + missing.size <= MAX_DEFERRED_LOSERS) keep.addAll(missing)
+        }
+        for (outcome in graph.outcomes) {
+            if (keep.size >= MAX_DEFERRED_LOSERS) break
+            if (outcome.disposition == ConvergenceDisposition.DEFERRED && outcome.commitId !in canonicalIds) keep.add(outcome.commitId)
+        }
+        return weighed.filter { it.id in keep }.associateBy { it.id }
     }
 
     /**

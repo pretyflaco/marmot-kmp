@@ -22,8 +22,14 @@ package com.vitorpamplona.marmot.client
 
 import com.vitorpamplona.marmot.appComponents.GroupProfileV1
 import com.vitorpamplona.marmot.groups.MlsGroupStateStore
+import com.vitorpamplona.marmot.protocolCore.CandidateCommit
+import com.vitorpamplona.marmot.protocolCore.ConvergenceAdmission
+import com.vitorpamplona.marmot.protocolCore.MarmotConvergenceEngine
+import com.vitorpamplona.marmot.protocolCore.RetainedConvergenceWindow
+import com.vitorpamplona.mls.codec.TlsWriter
 import com.vitorpamplona.quartz.nip01Core.core.Event
 import com.vitorpamplona.quartz.nip01Core.core.HexKey
+import com.vitorpamplona.quartz.nip01Core.core.hexToByteArray
 import com.vitorpamplona.quartz.nip01Core.core.toHexKey
 import com.vitorpamplona.quartz.nip01Core.crypto.KeyPair
 import com.vitorpamplona.quartz.nip01Core.relay.normalizer.NormalizedRelayUrl
@@ -48,11 +54,29 @@ import kotlin.test.assertTrue
 class MarmotConvergenceRestartTest {
     private val nostrGroupId = "e".repeat(64)
 
+    private class HookedStateStore(
+        private val inner: MlsGroupStateStore = SnapshotStateStore(),
+    ) : MlsGroupStateStore by inner {
+        /** Runs once, inside the next group-state write. */
+        var duringSave: (suspend () -> Unit)? = null
+
+        override suspend fun save(
+            nostrGroupId: String,
+            state: ByteArray,
+        ) {
+            duringSave?.let {
+                duringSave = null
+                it()
+            }
+            inner.save(nostrGroupId, state)
+        }
+    }
+
     private class Member(
         keyPair: KeyPair = KeyPair(),
     ) {
         val signer = NostrSignerInternal(keyPair)
-        val store: MlsGroupStateStore = SnapshotStateStore()
+        val store = HookedStateStore()
         val messages = SnapshotMessageStore()
         val bundles = SnapshotBundleStore()
         val published = mutableListOf<Event>()
@@ -607,4 +631,127 @@ class MarmotConvergenceRestartTest {
     /** The same across a restart, the way `amy` runs every command: the losing branch is durable too. */
     @Test
     fun aLosingBranchThatGrowsAfterARestartWins() = runBlocking { aLosingBranchThatGrowsLaterWins(restartBetween = true) }
+
+    /**
+     * Carol's own applied Commit loses and the group rewinds; then Alice, who had not seen Bob's,
+     * extends Carol's. Everyone else replays Carol's Commit and moves to that longer branch. Carol
+     * cannot replay a Commit she authored, so she must have kept the state it produced.
+     */
+    private suspend fun ourLosingCommitThatAPeerExtendsWins(restartBetween: Boolean) {
+        val (low, high) = lowerThenHigher()
+        val (alice, bob, carol) = threeMembers(bobKey = low, carolKey = high)
+        val c1 = carol.manager.selfUpdate(nostrGroupId).signedEvent
+        alice.manager.ingest(c1)
+        val a2 = alice.manager.selfUpdate(nostrGroupId).signedEvent
+        val b1 = bob.manager.selfUpdate(nostrGroupId).signedEvent
+
+        carol.manager.ingest(b1)
+        withTimeout(30_000) { carol.manager.driveConvergenceToSettlement(pollMs = 20) }
+        assertContentEquals(bob.context(), carol.context(), "the lower committer wins the tie")
+
+        if (restartBetween) carol.restart()
+        for ((member, events) in listOf(carol to listOf(a2), alice to listOf(b1), bob to listOf(c1, a2))) {
+            events.forEach { member.manager.ingest(it) }
+            withTimeout(30_000) { member.manager.driveConvergenceToSettlement(pollMs = 20) }
+        }
+        assertContentEquals(alice.context(), bob.context(), "Bob must move to the longer branch")
+        assertContentEquals(alice.context(), carol.context(), "Carol must move back to the branch her own Commit began")
+    }
+
+    @Test
+    fun ourLosingCommitThatAPeerExtendsWins() = runBlocking { ourLosingCommitThatAPeerExtendsWins(restartBetween = false) }
+
+    @Test
+    fun ourLosingCommitThatAPeerExtendsAfterARestartWins() = runBlocking { ourLosingCommitThatAPeerExtendsWins(restartBetween = true) }
+
+    /**
+     * A Commit admitted while a pass is being resolved was not weighed by it, so it is the next
+     * pass's input. Cleared with the settled ones, it was lost for good: its redelivery reads as a
+     * duplicate.
+     */
+    @Test
+    fun aCommitAdmittedWhileAPassSettlesIsWeighedByTheNext() =
+        runBlocking {
+            val (_, bob, carol) = threeMembers()
+            val groups = carol.manager.groupManager
+            val engine = MarmotConvergenceEngine(groups)
+            engine.trackGroup(nostrGroupId)
+            val fork = groups.snapshot(nostrGroupId)!!
+            val epoch = fork.groupContext.epoch
+            val theirs =
+                List(3) {
+                    bob.manager.groupManager
+                        .commit(nostrGroupId)
+                        .framedCommitBytes
+                }
+            engine.recordApplied(nostrGroupId, groups.commit(nostrGroupId).framedCommitBytes, epoch, fork)
+
+            assertEquals(ConvergenceAdmission.ADMITTED, engine.offerDivergent(nostrGroupId, theirs[0], epoch))
+            assertEquals(ConvergenceAdmission.ADMITTED, engine.offerDivergent(nostrGroupId, theirs[1], epoch + 1))
+            var late: ConvergenceAdmission? = null
+            carol.store.duringSave = { late = engine.offerDivergent(nostrGroupId, theirs[2], epoch + 2) }
+            assertTrue(assertNotNull(engine.settle(nostrGroupId)).rewound)
+            assertEquals(ConvergenceAdmission.ADMITTED, late)
+
+            assertTrue(nostrGroupId in engine.openPasses(), "the late Commit opens the next pass")
+            assertTrue(assertNotNull(engine.settle(nostrGroupId)).rewound)
+            assertContentEquals(bob.context(), carol.context())
+        }
+
+    /** One member flooding an epoch must not set what every later pass and window write costs. */
+    @Test
+    fun aFloodOfLosingCommitsIsBoundedAndForgottenWithTheirEpoch() =
+        runBlocking {
+            val (_, bob, carol) = threeMembers()
+            val engine = MarmotConvergenceEngine(carol.manager.groupManager)
+            engine.trackGroup(nostrGroupId)
+
+            suspend fun advance() {
+                val groups = carol.manager.groupManager
+                val before = groups.snapshot(nostrGroupId)!!
+                engine.recordApplied(nostrGroupId, groups.commit(nostrGroupId).framedCommitBytes, before.groupContext.epoch, before)
+            }
+
+            suspend fun kept() = RetainedConvergenceWindow.decodeOrNull(carol.store.loadConvergenceWindow(nostrGroupId)!!) { bytes, epoch -> CandidateCommit("", bytes, epoch) }!!.deferredLosers.size
+
+            val fork = bob.manager.groupManager.snapshot(nostrGroupId)!!
+            repeat(2) { advance() }
+            repeat(40) {
+                val commit =
+                    bob.manager.groupManager
+                        .commit(nostrGroupId)
+                        .framedCommitBytes
+                bob.manager.groupManager.installStateIfAt(nostrGroupId, bob.manager.groupManager.snapshot(nostrGroupId)!!, fork)
+                assertEquals(ConvergenceAdmission.ADMITTED, engine.offerDivergent(nostrGroupId, commit, fork.groupContext.epoch))
+            }
+            assertNotNull(engine.settle(nostrGroupId))
+            assertEquals(24, kept())
+
+            repeat(6) { advance() }
+            assertEquals(0, kept(), "their epoch left the window, with no pass needed to notice")
+        }
+
+    /** Version 4 of the persisted window: version 3 and then our own results, only when there are any. */
+    @Test
+    fun theWindowsOwnResultsLayoutIsPinned() =
+        runBlocking {
+            val (alice) = threeMembers()
+            val state = alice.manager.groupManager.snapshot(nostrGroupId)!!
+            val loser = "ab".repeat(32)
+            val deferred = CandidateCommit(loser, byteArrayOf(5), 4)
+            val without = RetainedConvergenceWindow(emptyList(), emptyList(), emptyList(), listOf(deferred)).encode()
+            assertEquals(3, without[0].toInt(), "3.7.0 still reads a window with no own result")
+
+            val encoded = RetainedConvergenceWindow(emptyList(), emptyList(), emptyList(), listOf(deferred), mapOf(loser to state)).encode()
+            val tail =
+                TlsWriter().run {
+                    putUint16(1)
+                    putOpaqueVarInt(loser.hexToByteArray())
+                    putOpaqueVarInt(state.encodeTls())
+                    toByteArray()
+                }
+            assertContentEquals(byteArrayOf(4) + without.drop(1).toByteArray() + tail, encoded)
+            val decoded = assertNotNull(RetainedConvergenceWindow.decodeOrNull(encoded) { bytes, epoch -> CandidateCommit(loser, bytes, epoch) })
+            assertContentEquals(state.encodeTls(), decoded.ownResults.getValue(loser).encodeTls())
+        }
 }

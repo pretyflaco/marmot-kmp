@@ -95,6 +95,15 @@ class MlsCandidateStateEngine(
         }
     }
 
+    /** Whether the member whose leaf [state] holds authored [commit], which it then cannot [replay]. */
+    fun isOwnCommit(
+        state: MlsGroupState,
+        commit: ByteArray,
+    ): Boolean {
+        val sender = publicMessageOrNull(commit)?.sender ?: return false
+        return sender.senderType == SenderType.MEMBER && sender.leafIndex == state.myLeafIndex
+    }
+
     override fun replay(
         state: MlsGroupState,
         commit: ByteArray,

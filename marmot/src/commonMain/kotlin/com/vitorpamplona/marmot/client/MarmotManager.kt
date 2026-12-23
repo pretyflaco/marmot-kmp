@@ -3106,6 +3106,24 @@ class MarmotManager(
             emptyList()
         }
 
+    /** What the message store holds of a group, for a history delivery. */
+    internal class StoredHistory(
+        val messages: List<String>,
+        val epochs: Map<HexKey, Long>,
+        val expiries: Map<HexKey, Long>,
+    )
+
+    /**
+     * [loadStoredMessages], [storedEpochs] and [messageExpiries] in one read that throws when any of
+     * them fails. A history must not be built on their empty fallbacks: no messages or epochs reads
+     * as a chat with nothing to send, and no expiries sends disappearing messages without theirs.
+     */
+    internal suspend fun storedHistory(nostrGroupId: HexKey): StoredHistory {
+        val store = messageStore ?: return StoredHistory(emptyList(), emptyMap(), emptyMap())
+        pruneExpiredMessages(nostrGroupId)
+        return StoredHistory(store.loadMessages(nostrGroupId), store.loadEpochs(nostrGroupId), store.loadExpiries(nostrGroupId))
+    }
+
     /**
      * The group's disappearing-message duration in seconds, or 0 when off.
      *

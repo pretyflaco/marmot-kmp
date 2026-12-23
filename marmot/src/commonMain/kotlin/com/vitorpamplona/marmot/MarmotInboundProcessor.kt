@@ -353,8 +353,15 @@ class MarmotInboundProcessor(
         // together (two relays, a live subscription beside a catch-up) would
         // otherwise both pass the dedup check before either is remembered, and
         // two commits of one group would race each other into the MLS state.
+        return withIngestLock(groupId) { processGroupEventLocked(groupId, groupEvent) }
+    }
+
+    private suspend fun <T> withIngestLock(
+        groupId: HexKey,
+        block: suspend () -> T,
+    ): T {
         val ingestLock = processedIdsMutex.withLock { ingestLocks.getOrPut(groupId) { Mutex() } }
-        return ingestLock.withLock { processGroupEventLocked(groupId, groupEvent) }
+        return ingestLock.withLock { block() }
     }
 
     private suspend fun processGroupEventLocked(
@@ -886,16 +893,14 @@ class MarmotInboundProcessor(
         framedCommitBytes: ByteArray,
         sourceEpoch: Long,
         resultingState: MlsGroupState,
-    ): GroupEventResult {
-        val ingestLock = processedIdsMutex.withLock { ingestLocks.getOrPut(groupId) { Mutex() } }
-        return ingestLock.withLock {
+    ): GroupEventResult =
+        withIngestLock(groupId) {
             markMessageProcessed(marmotMessageId(framedCommitBytes))
             when (convergence.offerOwnDivergent(groupId, framedCommitBytes, sourceEpoch, resultingState)) {
                 ConvergenceAdmission.ADMITTED -> GroupEventResult.CommitPending(groupId, sourceEpoch, forkDetected = true)
                 ConvergenceAdmission.DUPLICATE, ConvergenceAdmission.NOT_A_CANDIDATE -> GroupEventResult.Duplicate(groupId)
             }
         }
-    }
 
     /**
      * Resolve [groupId]'s open convergence pass now, without waiting for its
@@ -904,8 +909,11 @@ class MarmotInboundProcessor(
      * The pass timers are scheduling, not semantics, so closing one early
      * changes WHEN the frozen batch is resolved and never what it resolves to.
      * Returns null when no pass is open.
+     *
+     * Not while an event of the group is being ingested: a Commit applied between the rewind and
+     * the moment the retained window follows it would be missing from that window.
      */
-    suspend fun resolveConvergence(groupId: HexKey): ConvergenceResolution? = convergence.settle(groupId)
+    suspend fun resolveConvergence(groupId: HexKey): ConvergenceResolution? = withIngestLock(groupId) { convergence.settle(groupId) }
 
     /**
      * Resolve every group whose convergence pass has reached its cutoff.
@@ -914,7 +922,10 @@ class MarmotInboundProcessor(
      * carry it — so the app layer should also drive this from a timer for as
      * long as [openConvergencePasses] is non-empty.
      */
-    suspend fun settleDueConvergence(): List<ConvergenceResolution> = convergence.settleAllDue()
+    suspend fun settleDueConvergence(): List<ConvergenceResolution> =
+        convergence.openPasses().keys.mapNotNull { groupId ->
+            withIngestLock(groupId) { convergence.settleIfDue(groupId) }
+        }
 
     /** The last pass of [groupId] that settled a contest between branches, and how. */
     suspend fun lastContestedResolution(groupId: HexKey): ConvergenceResolution? = convergence.lastContestedResolution(groupId)
