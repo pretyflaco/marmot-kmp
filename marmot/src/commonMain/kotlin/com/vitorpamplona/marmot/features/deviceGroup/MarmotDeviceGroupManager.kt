@@ -1449,7 +1449,7 @@ class MarmotDeviceGroupManager internal constructor(
             val nextWork =
                 DeviceGroupWork(
                     owed = emptyList(),
-                    kept = keptDeliveries.map { DeviceGroupWork.KeptDelivery(it.content, it.key, it.hash, it.readAt) },
+                    kept = keptDeliveries.map { it.toWork() },
                     edits = emptyList(),
                     attachmentKeys = attachmentKeys.map { (k, v) -> DeviceGroupWork.AttachmentKey(k.first, k.second, v) },
                 )
@@ -2964,7 +2964,9 @@ class MarmotDeviceGroupManager internal constructor(
         val hash: ByteArray,
         val readAt: Long,
         var ciphertext: ByteArray?,
-    )
+    ) {
+        fun toWork() = DeviceGroupWork.KeptDelivery(content, key, hash, readAt)
+    }
 
     /** Histories this device owes the siblings its own Commits added to chats; persisted in [workStore]. */
     private val owedHistories = ArrayList<DeviceGroupWork.OwedHistory>()
@@ -2998,6 +3000,9 @@ class MarmotDeviceGroupManager internal constructor(
 
     @Volatile
     private var workLoadFailed = false
+
+    /** Whether the last write of [workStore] did not complete, so its record may lag what is held here. */
+    private var workSaveOwed = false
     private val workLoadLock = Mutex()
     private val historySendLock = Mutex()
     private val historyImportLock = Mutex()
@@ -3141,7 +3146,7 @@ class MarmotDeviceGroupManager internal constructor(
     private fun buildDeviceGroupWork(): DeviceGroupWork =
         DeviceGroupWork(
             owed = owedHistories.toList(),
-            kept = keptDeliveries.map { DeviceGroupWork.KeptDelivery(it.content, it.key, it.hash, it.readAt) },
+            kept = keptDeliveries.map { it.toWork() },
             edits = edits.toList(),
             attachmentKeys = attachmentKeys.map { (k, v) -> DeviceGroupWork.AttachmentKey(k.first, k.second, v) },
             pendingKeyPackageRequests = pendingKeyPackageRequests.toList(),
@@ -3151,7 +3156,9 @@ class MarmotDeviceGroupManager internal constructor(
 
     private suspend fun saveWorkStrict() {
         check(workLoaded) { "cannot strictly save device-group work before initial load succeeds" }
+        workSaveOwed = true
         workStore.save(buildDeviceGroupWork())
+        workSaveOwed = false
     }
 
     private suspend fun saveWork() {
@@ -3165,6 +3172,33 @@ class MarmotDeviceGroupManager internal constructor(
             if (e is CancellationException) throw e
             Log.w(TAG, "could not save the device-group work", e)
         }
+    }
+
+    /** [saveWork] for a change of [keptDeliveries] alone, which a store may write without the rest. */
+    private suspend fun saveKept(
+        added: List<KeptDelivery> = emptyList(),
+        removed: List<KeptDelivery> = emptyList(),
+    ) {
+        if (added.isEmpty() && removed.isEmpty()) return
+        // After a failed write the record misses more than this change: only a whole save repairs it.
+        if (!workLoaded || workSaveOwed) return saveWork()
+        workSaveOwed = true
+        val written =
+            try {
+                workStore.updateKept(added.map { it.toWork() }, removed.map { it.toWork() })
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                Log.w(TAG, "could not update the kept history deliveries", e)
+                return
+            }
+        if (written) workSaveOwed = false else saveWork()
+    }
+
+    /** Removes the kept deliveries read a week ago or more, and returns them. */
+    private fun removeExpiredKept(now: Long): List<KeptDelivery> {
+        val expired = keptDeliveries.filter { now >= it.readAt + HistoryDelivery.LIFETIME_SECS }
+        keptDeliveries.removeAll(expired)
+        return expired
     }
 
     private suspend fun owe(
@@ -3284,7 +3318,7 @@ class MarmotDeviceGroupManager internal constructor(
      * [MAX_HISTORY_BUNDLES] inline bundles goes inline; a longer one goes through Blossom when the app
      * set a [historyBlobUploader] (its newest [MAX_HISTORY_BUNDLES] bundles), else as its newest
      * inline bundles. Returns the events to publish in the device group; a history is forgotten once
-     * its deliveries are built, and stays owed when an upload failed or [loadWork] failed.
+     * its deliveries are built, and stays owed when building it, an upload or [loadWork] failed.
      */
     suspend fun historyDeliveries(now: Long): List<OutboundGroupEvent> =
         historySendLock.withLock {
@@ -3313,13 +3347,14 @@ class MarmotDeviceGroupManager internal constructor(
                     val suite = tagSuite()
                     val uploader = historyBlobUploader
                     val prepared =
-                        owedHistories.toList().map { owed ->
+                        owedHistories.toList().mapNotNull { owed ->
                             try {
                                 prepareDeliveriesFor(owed, roster, suite, uploader, now)
                             } catch (e: Exception) {
                                 if (e is CancellationException) throw e
                                 Log.w(TAG, "could not build the history of ${owed.chat.take(8)} for ${owed.slot.take(8)}", e)
-                                PreparedHistoryExport(owed, emptyList(), ByteArray(0), "", suite)
+                                // Still owed: a read that failed once must not lose the history for good.
+                                null
                             }
                         }
                     Triple(gen, uploader, prepared)
@@ -3430,10 +3465,10 @@ class MarmotDeviceGroupManager internal constructor(
         now: Long,
     ): List<HistoryEvent> {
         val m = manager ?: return emptyList()
-        val epochs = m.storedEpochs(nostrGroupId)
-        val expiries = m.messageExpiries(nostrGroupId)
-        return m
-            .loadStoredMessages(nostrGroupId)
+        val stored = m.storedHistory(nostrGroupId)
+        val epochs = stored.epochs
+        val expiries = stored.expiries
+        return stored.messages
             .mapNotNull { json ->
                 val event = Event.fromJsonOrNull(json) ?: return@mapNotNull null
                 val epoch = epochs[event.id] ?: return@mapNotNull null
@@ -3475,16 +3510,18 @@ class MarmotDeviceGroupManager internal constructor(
         val suite = tagSuite()
         val (key, hash) = HistoryDelivery.open(HistoryKeys.keyPair(seed, suite).privateKey, delivery.from, delivery.to, delivery.chat, delivery.sealed, suite) ?: return
         if (keptDeliveries.any { it.content == event.content }) return
+        val evicted = ArrayList<KeptDelivery>()
         if (keptDeliveries.size >= MAX_KEPT_DELIVERIES) {
             if (!loaded) {
                 Log.w(TAG, "holding existing unpersisted kept deliveries while work load is failed; skipping overflow arrival for ${delivery.chat.take(8)}")
                 return
             }
-            keptDeliveries.removeAt(0)
+            evicted.add(keptDeliveries.removeAt(0))
         }
-        keptDeliveries.add(KeptDelivery(delivery, event.content, key, hash, now, delivery.bundle))
+        val kept = KeptDelivery(delivery, event.content, key, hash, now, delivery.bundle)
+        keptDeliveries.add(kept)
         if (!loaded) return
-        saveWork()
+        saveKept(added = listOf(kept), removed = evicted)
         importKeptHistoryLocked(now)
     }
 
@@ -3511,17 +3548,9 @@ class MarmotDeviceGroupManager internal constructor(
             val fetchPlan =
                 lock.withLock {
                     if (!loadWork()) return@withLock null
-                    val expired = keptDeliveries.removeAll { now >= it.readAt + HistoryDelivery.LIFETIME_SECS }
-                    if (keptDeliveries.isEmpty()) {
-                        if (expired) saveWork()
-                        return@withLock null
-                    }
-                    val roster =
-                        roster() ?: run {
-                            if (expired) saveWork()
-                            return@withLock null
-                        }
-                    if (expired) saveWork()
+                    saveKept(removed = removeExpiredKept(now))
+                    if (keptDeliveries.isEmpty()) return@withLock null
+                    val roster = roster() ?: return@withLock null
                     val gen = workResetGeneration
                     val targets =
                         keptDeliveries.mapNotNull { kept ->
@@ -3555,20 +3584,16 @@ class MarmotDeviceGroupManager internal constructor(
 
     private suspend fun importKeptHistoryLocked(now: Long) {
         if (!loadWork()) return
-        var changed = keptDeliveries.removeAll { now >= it.readAt + HistoryDelivery.LIFETIME_SECS }
-        if (keptDeliveries.isEmpty()) {
-            if (changed) saveWork()
-            return
-        }
-        val roster = roster()
+        val removed = ArrayList(removeExpiredKept(now))
+        val roster = if (keptDeliveries.isEmpty()) null else roster()
         if (roster == null) {
-            if (changed) saveWork()
+            saveKept(removed = removed)
             return
         }
         for (kept in keptDeliveries.toList()) {
             if (roster.device(kept.delivery.from) == null) {
                 keptDeliveries.remove(kept)
-                changed = true
+                removed.add(kept)
                 continue
             }
             val nostrId = nostrIdOf(kept.delivery.chat) ?: continue
@@ -3577,7 +3602,7 @@ class MarmotDeviceGroupManager internal constructor(
                 // Other bytes than the sealed hash: an inline one is dropped, a fetched one is tried again.
                 if (kept.delivery.bundle != null) {
                     keptDeliveries.remove(kept)
-                    changed = true
+                    removed.add(kept)
                 } else {
                     kept.ciphertext = null
                 }
@@ -3592,9 +3617,9 @@ class MarmotDeviceGroupManager internal constructor(
             }
             // Imported, or a bundle that does not open or parse, which no later pass would open.
             keptDeliveries.remove(kept)
-            changed = true
+            removed.add(kept)
         }
-        if (changed) saveWork()
+        saveKept(removed = removed)
     }
 
     private suspend fun fetchBlob(
@@ -3621,7 +3646,7 @@ class MarmotDeviceGroupManager internal constructor(
      * stored, and the attachment keys are kept for files of epochs this device never held.
      *
      * [beforeHistoryImportEvents] (or [beforeHistoryImport]) runs first, with only the fresh
-     * events not yet complete in the store. Returns `false` when the hook throws, when persisting any
+     * events not yet complete in the store. Returns `false` when the store cannot be read, when the hook throws, when persisting any
      * fresh event fails, or when persisting imported attachment keys fails (so the caller keeps the
      * delivery for retry). Returns `true` otherwise, including when nothing is missing.
      */
@@ -3630,9 +3655,17 @@ class MarmotDeviceGroupManager internal constructor(
         bundle: HistoryBundles.Parsed,
     ): Boolean {
         val m = manager ?: return true
-        val storedEpochs = m.storedEpochs(nostrGroupId)
-        val storedIds = m.loadStoredMessages(nostrGroupId).mapNotNullTo(HashSet()) { Event.fromJsonOrNull(it)?.id }
-        val storedExpiries = m.messageExpiries(nostrGroupId)
+        val stored =
+            try {
+                m.storedHistory(nostrGroupId)
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                Log.w(TAG, "could not read what ${nostrGroupId.take(8)} holds; the delivery is kept", e)
+                return false
+            }
+        val storedEpochs = stored.epochs
+        val storedIds = stored.messages.mapNotNullTo(HashSet()) { Event.fromJsonOrNull(it)?.id }
+        val storedExpiries = stored.expiries
         val seen = HashSet<HexKey>()
         val fresh = ArrayList<HistoryEvent>()
         val missingKeysFromStored = ArrayList<Pair<HexKey, HexKey>>()

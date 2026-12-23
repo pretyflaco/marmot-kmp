@@ -387,6 +387,22 @@ interface DeviceGroupWorkStore {
     suspend fun load(): DeviceGroupWork?
 
     suspend fun save(work: DeviceGroupWork)
+
+    /**
+     * Change only the kept deliveries of the record: drop [removed] (matched by content; one it does
+     * not hold is no error), then add [added] at the end. Up to [MarmotDeviceGroupManager.MAX_KEPT_DELIVERIES]
+     * deliveries of up to 32 KiB can wait for their chats, and rewriting all of them with [save] as
+     * each arrives costs about 900 MB for a full set. A store that keeps each delivery as its own
+     * record overrides this; [load] MUST then return the record with the change applied, [save] MUST
+     * still replace all of it, and the write MUST be durable before this returns.
+     *
+     * @return false when this store does not implement it, having changed nothing: the caller then
+     *   falls back to [save].
+     */
+    suspend fun updateKept(
+        added: List<DeviceGroupWork.KeptDelivery>,
+        removed: List<DeviceGroupWork.KeptDelivery>,
+    ): Boolean = false
 }
 
 /** A [DeviceGroupWorkStore] in memory, for tests and headless runs. */
