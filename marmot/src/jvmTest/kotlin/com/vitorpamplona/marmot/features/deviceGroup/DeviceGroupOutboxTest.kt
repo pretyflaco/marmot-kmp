@@ -463,7 +463,9 @@ class DeviceGroupOutboxTest {
                     ?.size ?: 0
 
             val kpReq = a.groups.requestKeyPackages(b.slot(), want = 1, now = now + 501)
-            assertFailsWith<IllegalStateException> { bReloaded.manager.ingest(kpReq.signedEvent) }
+            // When full, ingest waits quietly without throwing, evicting e0, advancing the sender
+            // ratchet, or persisting unused private KeyPackages: the request is durably deferred.
+            assertIs<MarmotIngestResult.Ignored>(bReloaded.manager.ingest(kpReq.signedEvent))
             val peeked = bReloaded.groups.peekOutbox()
             assertEquals(DeviceGroupOutbox.MAX_EVENTS, peeked.size)
             assertTrue(peeked.any { it.marmotMessageId == "e0" })
@@ -476,19 +478,42 @@ class DeviceGroupOutboxTest {
                     ?.issued
                     ?.size ?: 0,
             )
+            assertEquals(
+                1,
+                bReloaded.workStore
+                    .load()
+                    ?.pendingKeyPackageRequests
+                    ?.size,
+            )
 
-            // Free one outbox slot and retry -> hand-off now builds and succeeds cleanly.
+            // Deferred request survives a cold restart while outbox is still full.
+            bReloaded.restart()
+            assertEquals(DeviceGroupOutbox.MAX_EVENTS, bReloaded.groups.peekOutbox().size)
+            assertEquals(
+                1,
+                bReloaded.workStore
+                    .load()
+                    ?.pendingKeyPackageRequests
+                    ?.size,
+            )
+
+            // Free one outbox slot and refresh -> the original deferred request is fulfilled with no retry needed.
             bReloaded.groups.ackOutbox(listOf(peeked.first().signedEvent.id))
-            val kpReqRetry = a.groups.requestKeyPackages(b.slot(), want = 1, now = now + 502)
-            bReloaded.manager.ingest(kpReqRetry.signedEvent)
-            val afterRetry = bReloaded.groups.peekOutbox()
-            assertEquals(DeviceGroupOutbox.MAX_EVENTS, afterRetry.size)
+            bReloaded.groups.refresh()
+            val afterRefresh = bReloaded.groups.peekOutbox()
+            assertEquals(DeviceGroupOutbox.MAX_EVENTS, afterRefresh.size)
+            assertTrue(
+                bReloaded.workStore
+                    .load()
+                    ?.pendingKeyPackageRequests
+                    .isNullOrEmpty(),
+            )
             val heldBefore =
                 a.kpStore
                     .load()
                     ?.held
                     ?.size ?: 0
-            a.manager.ingest(afterRetry.last().signedEvent)
+            a.manager.ingest(afterRefresh.last().signedEvent)
             assertTrue(
                 a.kpStore
                     .load()!!
@@ -720,5 +745,128 @@ class DeviceGroupOutboxTest {
             assertContentEquals(ga.epochAuthenticator, gb.epochAuthenticator)
             assertEquals(DeviceGroupOutbox.MAX_EVENTS, a.groups.peekOutbox().size)
             assertEquals(DeviceGroupOutbox.MAX_EVENTS, b.groups.peekOutbox().size)
+
+            // The rewound device recorded rewindBroadcastPending in DeviceGroupWork; freeing room
+            // and restarting/refreshing automatically queues the owed small-state broadcast.
+            val rewound = listOf(a, b).single { it.workStore.load()?.rewindBroadcastPending == true }
+            rewound.restart()
+            assertTrue(rewound.workStore.load()?.rewindBroadcastPending == true)
+            rewound.groups.ackOutbox(rewound.groups.peekOutbox().map { it.signedEvent.id })
+            rewound.groups.refresh()
+            assertFalse(rewound.workStore.load()?.rewindBroadcastPending == true)
+            assertTrue(rewound.groups.peekOutbox().isNotEmpty(), "deferred rewind small-state broadcast must drain once room opens")
+        }
+
+    @Test
+    fun deferredBroadcastRequestAndCoalescedKeyPackageRequestsDrainAfterAckAndRestart() =
+        runBlocking<Unit> {
+            val (a, b) = linkedPair()
+            val c = PersistentDevice(KeyPair())
+            c.groups.start()
+
+            // Give B a small-state item so a broadcast request from A has updates to answer with.
+            val chat = "a9".repeat(32)
+            c.manager.createCurrentProfileGroup(chat, relays, GroupProfileV1("Coalesce Room", ""))
+            val (_, welcomes) = c.manager.addMemberInvites(chat, listOf(invite(a), invite(b)), emptyList())
+            assertIs<MarmotIngestResult.JoinedGroup>(a.manager.ingest(welcomes[0].giftWrapEvent))
+            assertIs<MarmotIngestResult.JoinedGroup>(b.manager.ingest(welcomes[1].giftWrapEvent))
+            b.groups.changeSetting(chat, "mute", "true", now)
+
+            // Pre-fill B's outbox to MAX_EVENTS.
+            val dgId = assertNotNull(b.groups.deviceGroupNostrId())
+            val fillerSigner = NostrSignerSync(KeyPair())
+            val filler =
+                (0 until DeviceGroupOutbox.MAX_EVENTS).map { i ->
+                    val ev =
+                        fillerSigner.signNormal<GroupEvent>(
+                            createdAt = now + i,
+                            kind = GroupEvent.KIND,
+                            tags = arrayOf(arrayOf("h", dgId)),
+                            content = "full-$i",
+                        )
+                    OutboundGroupEvent(ev, dgId, "full-$i", epoch = 1L)
+                }
+            b.outboxStore.save(DeviceGroupOutbox(filler))
+            b.restart()
+
+            // Send a broadcast request AND two KeyPackage requests for the same (sender, suite).
+            val startBroadcast = a.groups.broadcastDue(now + 10, start = true)
+            startBroadcast.forEach { assertIs<MarmotIngestResult.Ignored>(b.manager.ingest(it.signedEvent)) }
+            val kpReq1 = a.groups.requestKeyPackages(b.slot(), want = 1, now = now + 20)
+            val kpReq2 = a.groups.requestKeyPackages(b.slot(), want = 3, now = now + 21)
+            assertIs<MarmotIngestResult.Ignored>(b.manager.ingest(kpReq1.signedEvent))
+            assertIs<MarmotIngestResult.Ignored>(b.manager.ingest(kpReq2.signedEvent))
+
+            val deferredWork = assertNotNull(b.workStore.load())
+            assertTrue(deferredWork.broadcastRequestPending)
+            assertEquals(1, deferredWork.pendingKeyPackageRequests.size, "requests for same (sender, suite) coalesce")
+            assertEquals(3, deferredWork.pendingKeyPackageRequests.single().want)
+
+            // Cold restart preserves deferred work; freeing room + start() drains both without losing either.
+            b.groups.ackOutbox(b.groups.peekOutbox().map { it.signedEvent.id })
+            b.restart()
+            val drainedWork = assertNotNull(b.workStore.load())
+            assertFalse(drainedWork.broadcastRequestPending)
+            assertTrue(drainedWork.pendingKeyPackageRequests.isEmpty())
+
+            val queued = b.groups.peekOutbox()
+            assertEquals(2, queued.size, "small-state update + coalesced 3-KP handoff")
+            val heldBefore = a.groups.heldFrom(b.slot(), now + 30)
+            queued.forEach { a.manager.ingest(it.signedEvent) }
+            assertEquals(heldBefore + 3, a.groups.heldFrom(b.slot(), now + 30))
+            val mlsId =
+                a.manager.groupManager
+                    .getGroup(chat)!!
+                    .groupId
+                    .toHexKey()
+            assertNotNull(a.groups.smallState().held("$mlsId/mute"))
+        }
+
+    @Test
+    fun resetLocalCopyClearsDeferredOutboxWork() =
+        runBlocking<Unit> {
+            val (a, b) = linkedPair()
+            val c = PersistentDevice(KeyPair())
+            c.groups.start()
+
+            val chat = "b9".repeat(32)
+            c.manager.createCurrentProfileGroup(chat, relays, null)
+            val (_, welcomes) = c.manager.addMemberInvites(chat, listOf(invite(a), invite(b)), emptyList())
+            assertIs<MarmotIngestResult.JoinedGroup>(a.manager.ingest(welcomes[0].giftWrapEvent))
+            assertIs<MarmotIngestResult.JoinedGroup>(b.manager.ingest(welcomes[1].giftWrapEvent))
+            b.groups.changeSetting(chat, "pin", "true", now)
+
+            val dgId = assertNotNull(b.groups.deviceGroupNostrId())
+            val fillerSigner = NostrSignerSync(KeyPair())
+            val filler =
+                (0 until DeviceGroupOutbox.MAX_EVENTS).map { i ->
+                    val ev =
+                        fillerSigner.signNormal<GroupEvent>(
+                            createdAt = now + i,
+                            kind = GroupEvent.KIND,
+                            tags = arrayOf(arrayOf("h", dgId)),
+                            content = "fill-$i",
+                        )
+                    OutboundGroupEvent(ev, dgId, "fill-$i", epoch = 1L)
+                }
+            b.outboxStore.save(DeviceGroupOutbox(filler))
+            b.restart()
+
+            b.groups.onDeviceGroupRewound(dgId, now + 10)
+            b.manager.ingest(a.groups.requestKeyPackages(b.slot(), want = 2, now = now + 11).signedEvent)
+            assertTrue(b.workStore.load()?.rewindBroadcastPending == true)
+            assertEquals(
+                1,
+                b.workStore
+                    .load()
+                    ?.pendingKeyPackageRequests
+                    ?.size,
+            )
+
+            b.groups.resetLocalCopy()
+            val cleared = assertNotNull(b.workStore.load())
+            assertFalse(cleared.rewindBroadcastPending)
+            assertFalse(cleared.broadcastRequestPending)
+            assertTrue(cleared.pendingKeyPackageRequests.isEmpty())
         }
 }

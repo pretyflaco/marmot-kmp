@@ -30,19 +30,23 @@ import com.vitorpamplona.quartz.nip01Core.core.toHexKey
  * Device-group work a device keeps across restarts that is not trust (`account-sync.md` "History
  * deliveries", `device-group.md` "Labels, clients and platforms"): the histories it owes siblings
  * its Commits added to chats, the deliveries it read and cannot import yet, the user edits of roster
- * labels it may have to make again after a lost fork, and the attachment keys imported histories
- * brought.
+ * labels it may have to make again after a lost fork, the attachment keys imported histories
+ * brought, and inbound answers/re-broadcasts waiting for room in a full device-group outbox.
  *
- * Persisted format (API): [encode] / [decode], version 1, in the Marmot binary profile:
+ * Persisted format (API): [encode] / [decode], version 1 or 2, in the Marmot binary profile:
  *
  * ```text
- * uint8 version = 1;
+ * uint8 version = 1 | 2;
  * OwedV1 owed<V>;    OwedV1 = opaque chat<V> (the chat's Nostr group id); opaque slot[32]; uint64 owed_at
  * KeptV1 kept<V>;    KeptV1 = opaque content<V> (the kind 473 content, UTF-8); opaque key[32];
  *                             opaque ciphertext_sha256[32]; uint64 read_at
  * EditV1 edits<V>;   EditV1 = opaque slot[32]; opaque label<V> (UTF-8); optional<uint32> settings;
  *                             opaque written<V> (16-byte rename_ids); opaque replaced<V> (16-byte rename_ids)
  * KeyV1 keys<V>;     KeyV1  = opaque chat<V> (Nostr group id); opaque ciphertext_sha256[32]; opaque file_key[32]
+ * // Version 2 only (written only when any v2 field is non-empty/true; otherwise written as version 1):
+ * PendingKpV2 pending_kp<V>; PendingKpV2 = opaque sender_slot[32]; opaque request_event_id[32];
+ *                                          uint16 want; uint16 ciphersuite; uint64 requested_at
+ * uint8 flags;               // bit 0 = rewindBroadcastPending, bit 1 = broadcastRequestPending
  * ```
  *
  * It holds bundle keys and attachment keys: a store MUST encrypt it at rest.
@@ -52,7 +56,18 @@ data class DeviceGroupWork(
     val kept: List<KeptDelivery> = emptyList(),
     val edits: List<KeptEdit> = emptyList(),
     val attachmentKeys: List<AttachmentKey> = emptyList(),
+    val pendingKeyPackageRequests: List<PendingKeyPackageRequest> = emptyList(),
+    val rewindBroadcastPending: Boolean = false,
+    val broadcastRequestPending: Boolean = false,
 ) {
+    @Deprecated("Kept for binary compatibility", level = DeprecationLevel.HIDDEN)
+    constructor(
+        owed: List<OwedHistory>,
+        kept: List<KeptDelivery>,
+        edits: List<KeptEdit>,
+        attachmentKeys: List<AttachmentKey>,
+    ) : this(owed, kept, edits, attachmentKeys, emptyList(), false, false)
+
     /** A chat's history this device owes the sibling in [slot], since [owedAt]. */
     data class OwedHistory(
         val chat: HexKey,
@@ -92,9 +107,30 @@ data class DeviceGroupWork(
         val fileKey: HexKey,
     )
 
+    /**
+     * A sibling's private KeyPackage request (kind 459) waiting for room in the device-group outbox
+     * so it can be answered by the next [MarmotDeviceGroupManager.refresh] or
+     * [MarmotDeviceGroupManager.start] without losing the already-decrypted request.
+     */
+    data class PendingKeyPackageRequest(
+        val senderSlot: HexKey,
+        val requestEventId: HexKey,
+        val want: Int,
+        val ciphersuite: Int,
+        val requestedAt: Long,
+    ) {
+        init {
+            require(senderSlot.length == 64 && LOWER_HEX.matches(senderSlot)) { "senderSlot must be 32 bytes of lowercase hex" }
+            require(requestEventId.length == 64 && LOWER_HEX.matches(requestEventId)) { "requestEventId must be 32 bytes of lowercase hex" }
+            require(want in 1..PrivateKeyPackageRequest.MAX_WANT) { "want must be 1 to ${PrivateKeyPackageRequest.MAX_WANT}" }
+            require(ciphersuite in 0..0xFFFF) { "ciphersuite must be 16 bits" }
+        }
+    }
+
     fun encode(): ByteArray {
+        val hasV2 = pendingKeyPackageRequests.isNotEmpty() || rewindBroadcastPending || broadcastRequestPending
         val w = TlsWriter()
-        w.putUint8(VERSION)
+        w.putUint8(if (hasV2) VERSION_V2 else VERSION)
         w.putOpaqueVarInt(
             TlsWriter()
                 .also { a ->
@@ -143,12 +179,39 @@ data class DeviceGroupWork(
                     }
                 }.toByteArray(),
         )
+        if (hasV2) {
+            require(pendingKeyPackageRequests.size <= MAX_PENDING_KEY_PACKAGE_REQUESTS) {
+                "pendingKeyPackageRequests exceeds max $MAX_PENDING_KEY_PACKAGE_REQUESTS"
+            }
+            w.putOpaqueVarInt(
+                TlsWriter()
+                    .also { a ->
+                        pendingKeyPackageRequests.forEach {
+                            a.putBytes(it.senderSlot.hexToByteArray())
+                            a.putBytes(it.requestEventId.hexToByteArray())
+                            a.putUint16(it.want)
+                            a.putUint16(it.ciphersuite)
+                            a.putUint64(it.requestedAt)
+                        }
+                    }.toByteArray(),
+            )
+            var flags = 0
+            if (rewindBroadcastPending) flags = flags or FLAG_REWIND_BROADCAST
+            if (broadcastRequestPending) flags = flags or FLAG_BROADCAST_REQUEST
+            w.putUint8(flags)
+        }
         return w.toByteArray()
     }
 
     companion object {
         const val VERSION = 1
+        const val VERSION_V2 = 2
+        const val MAX_PENDING_KEY_PACKAGE_REQUESTS = 32
         private const val RENAME_ID_SIZE = 16
+        private const val FLAG_REWIND_BROADCAST = 1
+        private const val FLAG_BROADCAST_REQUEST = 2
+        private const val KNOWN_FLAGS_MASK = FLAG_REWIND_BROADCAST or FLAG_BROADCAST_REQUEST
+        private val LOWER_HEX = Regex("^[0-9a-f]*$")
 
         private fun ids(list: List<HexKey>): ByteArray = TlsWriter().also { a -> list.forEach { a.putBytes(it.hexToByteArray()) } }.toByteArray()
 
@@ -162,7 +225,8 @@ data class DeviceGroupWork(
 
         fun decode(bytes: ByteArray): DeviceGroupWork {
             val r = TlsReader(bytes)
-            require(r.readUint8() == VERSION) { "unknown device-group work version" }
+            val version = r.readUint8()
+            require(version == VERSION || version == VERSION_V2) { "unknown device-group work version" }
             val owed = ArrayList<OwedHistory>()
             TlsReader(r.readOpaqueVarInt()).let { a ->
                 while (a.hasRemaining) owed.add(OwedHistory(a.readOpaqueVarInt().toHexKey(), a.readBytes(32).toHexKey(), a.readUint64()))
@@ -189,8 +253,33 @@ data class DeviceGroupWork(
             TlsReader(r.readOpaqueVarInt()).let { a ->
                 while (a.hasRemaining) keys.add(AttachmentKey(a.readOpaqueVarInt().toHexKey(), a.readBytes(32).toHexKey(), a.readBytes(32).toHexKey()))
             }
+            val pendingKp = ArrayList<PendingKeyPackageRequest>()
+            var rewindPending = false
+            var broadcastReqPending = false
+            if (version == VERSION_V2) {
+                TlsReader(r.readOpaqueVarInt()).let { a ->
+                    while (a.hasRemaining) {
+                        require(pendingKp.size < MAX_PENDING_KEY_PACKAGE_REQUESTS) {
+                            "pendingKeyPackageRequests exceeds max $MAX_PENDING_KEY_PACKAGE_REQUESTS"
+                        }
+                        pendingKp.add(
+                            PendingKeyPackageRequest(
+                                senderSlot = a.readBytes(32).toHexKey(),
+                                requestEventId = a.readBytes(32).toHexKey(),
+                                want = a.readUint16(),
+                                ciphersuite = a.readUint16(),
+                                requestedAt = a.readUint64(),
+                            ),
+                        )
+                    }
+                }
+                val flags = r.readUint8()
+                require((flags and KNOWN_FLAGS_MASK.inv()) == 0) { "unknown device-group work flags" }
+                rewindPending = (flags and FLAG_REWIND_BROADCAST) != 0
+                broadcastReqPending = (flags and FLAG_BROADCAST_REQUEST) != 0
+            }
             require(!r.hasRemaining) { "device-group work has trailing bytes" }
-            return DeviceGroupWork(owed, kept, edits, keys)
+            return DeviceGroupWork(owed, kept, edits, keys, pendingKp, rewindPending, broadcastReqPending)
         }
     }
 }
