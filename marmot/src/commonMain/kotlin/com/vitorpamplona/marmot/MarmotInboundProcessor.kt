@@ -275,6 +275,14 @@ class MarmotInboundProcessor(
     private val processedIdsMutex = Mutex()
 
     /**
+     * Serializes Welcome joins (whose group ID is only recovered inside
+     * `groupManager.processWelcome`) against [resetGroup] state reloads.
+     *
+     * Lock order: `welcomeResetLock -> withIngestLock(groupId) -> convergence.mutex / processedIdsMutex / groupManager.mutex`.
+     */
+    private val welcomeResetLock = Mutex()
+
+    /**
      * A local check of each joined state before it is installed: the post-quantum key pins, which
      * throw [com.vitorpamplona.marmot.appComponents.accountIdentityProof.PeerPqKeyUnconfirmedException]
      * to hold the Welcome. Null admits every Welcome the protocol accepts.
@@ -686,37 +694,39 @@ class MarmotInboundProcessor(
                 is ReferencedTree.Refused -> return WelcomeResult.Error(tree.reason)
             }
 
-        // Join the group; nostrGroupId is derived from the MLS GroupContext's
-        // NostrGroupData extension. The h-tag hint (if any) is validated inside,
-        // and a Welcome for a group we are still a live member of is refused
-        // there, after decoding, whatever its tags said.
-        val nostrGroupId =
-            try {
-                groupManager.processWelcome(welcomeBytes, bundle, hintNostrGroupId, ratchetTree, welcomeAdmission).second
-            } catch (e: PeerPqKeyUnconfirmedException) {
-                val groupId = e.alerts.firstNotNullOfOrNull { it.groupId } ?: hintNostrGroupId ?: ""
-                Log.w("MarmotInboundProcessor") { "Welcome to ${groupId.take(8)}… held: ${e.message}" }
-                return WelcomeResult.HeldForPqKeyConfirmation(groupId, e.alerts.map { it.account }.distinct(), e.alerts)
-            } catch (e: MarmotAlreadyMemberException) {
-                Log.d("MarmotDbg") { "MarmotInboundProcessor.processWelcome: already a member of group=${e.nostrGroupId.take(8)}… — Welcome not applied" }
-                return WelcomeResult.AlreadyJoined(e.nostrGroupId)
-            }
-        Log
-            .d("MarmotDbg") { "MarmotInboundProcessor.processWelcome: joined group=${nostrGroupId.take(8)}…" }
+        // Join the group and seed convergence under welcomeResetLock so a concurrent
+        // resetGroup reload cannot overwrite or race the newly joined state before
+        // trackGroup finishes. nostrGroupId is derived from NostrGroupData inside
+        // processWelcome, so the per-group lock is only known once join succeeds.
+        return welcomeResetLock.withLock {
+            val nostrGroupId =
+                try {
+                    groupManager.processWelcome(welcomeBytes, bundle, hintNostrGroupId, ratchetTree, welcomeAdmission).second
+                } catch (e: PeerPqKeyUnconfirmedException) {
+                    val groupId = e.alerts.firstNotNullOfOrNull { it.groupId } ?: hintNostrGroupId ?: ""
+                    Log.w("MarmotInboundProcessor") { "Welcome to ${groupId.take(8)}… held: ${e.message}" }
+                    return@withLock WelcomeResult.HeldForPqKeyConfirmation(groupId, e.alerts.map { it.account }.distinct(), e.alerts)
+                } catch (e: MarmotAlreadyMemberException) {
+                    Log.d("MarmotDbg") { "MarmotInboundProcessor.processWelcome: already a member of group=${e.nostrGroupId.take(8)}… — Welcome not applied" }
+                    return@withLock WelcomeResult.AlreadyJoined(e.nostrGroupId)
+                }
+            Log
+                .d("MarmotDbg") { "MarmotInboundProcessor.processWelcome: joined group=${nostrGroupId.take(8)}…" }
 
-        // Mark the KeyPackage as consumed — triggers rotation. Keyed on the
-        // bundle we actually used, not the "e" tag, for the same reason the
-        // lookup above is.
-        keyPackageRotationManager.markConsumedByRef(bundle.keyPackage.reference())
+            // Mark the KeyPackage as consumed — triggers rotation. Keyed on the
+            // bundle we actually used, not the "e" tag, for the same reason the
+            // lookup above is.
+            keyPackageRotationManager.markConsumedByRef(bundle.keyPackage.reference())
 
-        // Seed convergence with the joined state, so the very first inbound
-        // commit already has a retained parent to fall back to.
-        trackGroup(nostrGroupId)
+            // Seed convergence with the joined state, so the very first inbound
+            // commit already has a retained parent to fall back to.
+            trackGroup(nostrGroupId)
 
-        return WelcomeResult.Joined(
-            nostrGroupId = nostrGroupId,
-            needsKeyPackageRotation = keyPackageRotationManager.needsRotation(),
-        )
+            WelcomeResult.Joined(
+                nostrGroupId = nostrGroupId,
+                needsKeyPackageRotation = keyPackageRotationManager.needsRotation(),
+            )
+        }
     }
 
     private sealed class ReferencedTree {
@@ -784,15 +794,17 @@ class MarmotInboundProcessor(
         welcomeBytes: ByteArray,
         bundle: KeyPackageBundle,
     ): WelcomeResult =
-        try {
-            val (_, nostrGroupId) = groupManager.processWelcome(welcomeBytes, bundle, null)
-            trackGroup(nostrGroupId)
-            WelcomeResult.Joined(nostrGroupId = nostrGroupId, needsKeyPackageRotation = false)
-        } catch (e: MarmotAlreadyMemberException) {
-            WelcomeResult.AlreadyJoined(e.nostrGroupId)
-        } catch (e: Exception) {
-            Log.w("MarmotDbg", "MarmotInboundProcessor.joinWithBundle failed", e)
-            WelcomeResult.Error("Failed to process sibling Welcome: ${e.message}", e)
+        welcomeResetLock.withLock {
+            try {
+                val (_, nostrGroupId) = groupManager.processWelcome(welcomeBytes, bundle, null)
+                trackGroup(nostrGroupId)
+                WelcomeResult.Joined(nostrGroupId = nostrGroupId, needsKeyPackageRotation = false)
+            } catch (e: MarmotAlreadyMemberException) {
+                WelcomeResult.AlreadyJoined(e.nostrGroupId)
+            } catch (e: Exception) {
+                Log.w("MarmotDbg", "MarmotInboundProcessor.joinWithBundle failed", e)
+                WelcomeResult.Error("Failed to process sibling Welcome: ${e.message}", e)
+            }
         }
 
     /**
@@ -1005,21 +1017,23 @@ class MarmotInboundProcessor(
      *   [groupId] have already been cleared without reseeding.
      *
      * In-memory only: persisted convergence windows in the state store are not deleted here, so
-     * the reseed reads whatever durable snapshot [reloadState] (or a prior store rollback) left in
-     * place. Unrelated groups — including open convergence passes, terminal `DISBANDED` /
+     * the reseed reads whatever [reloadState] left in memory and in the durable window store.
+     * Unrelated groups — including open convergence passes, terminal `DISBANDED` /
      * `UNRECOVERABLE` states, and their deduplication entries — are unaffected.
      */
     suspend fun resetGroup(
         groupId: HexKey,
         reloadState: suspend () -> Unit = {},
     ) {
-        withIngestLock(groupId) {
-            convergence.forget(groupId)
-            processedIdsMutex.withLock {
-                processedMessageIds.entries.removeAll { (_, ownerGroupId) -> ownerGroupId == groupId }
+        welcomeResetLock.withLock {
+            withIngestLock(groupId) {
+                convergence.forget(groupId)
+                processedIdsMutex.withLock {
+                    processedMessageIds.entries.removeAll { (_, ownerGroupId) -> ownerGroupId == groupId }
+                }
+                reloadState()
+                convergence.trackGroup(groupId)
             }
-            reloadState()
-            convergence.trackGroup(groupId)
         }
     }
 

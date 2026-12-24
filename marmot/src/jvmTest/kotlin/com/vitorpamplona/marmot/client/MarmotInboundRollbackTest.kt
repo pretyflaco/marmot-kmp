@@ -24,6 +24,7 @@ import com.vitorpamplona.crypto.sha2.sha256
 import com.vitorpamplona.marmot.GroupEventResult
 import com.vitorpamplona.marmot.MarmotInboundProcessor
 import com.vitorpamplona.marmot.MarmotOutboundProcessor
+import com.vitorpamplona.marmot.WelcomeResult
 import com.vitorpamplona.marmot.appComponents.CurrentProfileGroupFactory
 import com.vitorpamplona.marmot.appComponents.GroupProfileV1
 import com.vitorpamplona.marmot.groups.MlsGroupManager
@@ -415,6 +416,69 @@ class MarmotInboundRollbackTest {
             val forkResult = assertIs<GroupEventResult.CommitPending>(inbound.processGroupEvent(fork.commit2))
             assertTrue(forkResult.forkDetected)
             assertTrue(groupA in inbound.openConvergencePasses())
+        }
+
+    @Test
+    fun resetGroupSerializesConcurrentWelcomeJoinAcrossStateReload() =
+        runBlocking<Unit> {
+            val aliceMgr = MlsGroupManager(SnapshotStateStore(), CurrentProfileGroupFactory.SUPPORTED_COMPONENTS)
+            val bobMgr = MlsGroupManager(SnapshotStateStore(), CurrentProfileGroupFactory.SUPPORTED_COMPONENTS)
+            val alicePub = account(0x3a).toHexKey()
+
+            aliceMgr.createGroup(groupA, account(0x3a))
+            aliceMgr.updateGroupExtensions(
+                groupA,
+                listOf(MarmotGroupData(nostrGroupId = groupA, adminPubkeys = listOf(alicePub)).toExtension()),
+            )
+            val bobBundle = aliceMgr.getGroup(groupA)!!.createKeyPackage(account(0x3b), ByteArray(0))
+            val addBob = aliceMgr.addMember(groupA, bobBundle.keyPackage.toTlsBytes())
+            val welcomeBytes = addBob.welcomeBytes!!
+
+            bobMgr.processWelcome(welcomeBytes, bobBundle)
+            val carolBundle = aliceMgr.getGroup(groupA)!!.createKeyPackage(account(0x3c), ByteArray(0))
+            val addCarol = aliceMgr.addMember(groupA, carolBundle.keyPackage.toTlsBytes())
+            bobMgr.processFramedCommit(groupA, addCarol.framedCommitBytes)
+            val bobAdvancedState = bobMgr.snapshot(groupA)!!
+
+            val inbound = MarmotInboundProcessor(bobMgr, KeyPackageRotationManager())
+            inbound.trackGroup(groupA)
+
+            val enteredReset = CompletableDeferred<Unit>()
+            val releaseReset = CompletableDeferred<Unit>()
+            val resetJob =
+                async(start = CoroutineStart.UNDISPATCHED) {
+                    inbound.resetGroup(groupA) {
+                        bobMgr.removeGroupState(groupA)
+                        enteredReset.complete(Unit)
+                        releaseReset.await()
+                        bobMgr.installState(groupA, bobAdvancedState)
+                    }
+                }
+
+            assertTrue(enteredReset.isCompleted)
+            assertNull(bobMgr.getGroup(groupA))
+
+            val concurrentJoin =
+                async(start = CoroutineStart.UNDISPATCHED) {
+                    inbound.joinWithBundle(welcomeBytes, bobBundle)
+                }
+            assertFalse(
+                concurrentJoin.isCompleted,
+                "Welcome join must block behind resetGroup rather than installing stale state during reload",
+            )
+
+            releaseReset.complete(Unit)
+            resetJob.await()
+
+            assertIs<WelcomeResult.AlreadyJoined>(concurrentJoin.await())
+            assertTrue(
+                bobMgr
+                    .snapshot(groupA)!!
+                    .groupContext
+                    .toTlsBytes()
+                    .contentEquals(bobAdvancedState.groupContext.toTlsBytes()),
+                "reloaded advanced epoch state must not be overwritten by concurrent Welcome",
+            )
         }
 
     @Test
