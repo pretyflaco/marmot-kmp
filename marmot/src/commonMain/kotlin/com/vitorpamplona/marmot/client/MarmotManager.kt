@@ -528,7 +528,7 @@ class MarmotManager(
             return state
         }
         if (framedCommit != null) {
-            inboundProcessor.markMessageProcessed(sha256(framedCommit).toHexKey())
+            inboundProcessor.markMessageProcessed(sha256(framedCommit).toHexKey(), obligation.groupId)
             inboundProcessor.recordLocalCommit(
                 groupId = obligation.groupId,
                 framedCommitBytes = framedCommit,
@@ -730,6 +730,7 @@ class MarmotManager(
         publishGate.forget(nostrGroupId)
         groupManager.removeGroupState(nostrGroupId)
         desync.forget(nostrGroupId)
+        inboundProcessor.forgetGroup(nostrGroupId)
         Log.w("MarmotManager") { "reset out-of-sync group ${nostrGroupId.take(8)}…; waiting for a new Welcome" }
     }
 
@@ -829,7 +830,7 @@ class MarmotManager(
      * is ours, so its id names exactly these bytes.
      */
     private suspend fun rememberOwnGroupEvent(outbound: OutboundGroupEvent) {
-        inboundProcessor.markMessageProcessed(outbound.marmotMessageId)
+        inboundProcessor.markMessageProcessed(outbound.marmotMessageId, outbound.nostrGroupId)
         val id = outbound.signedEvent.id
         terminallyIngestedMutex.withLock { addOwnEcho(id) }
         try {
@@ -2054,7 +2055,7 @@ class MarmotManager(
             // The published kind:445 echoes back from the relay — without this
             // dedup our own inbound pipeline would try to re-apply a commit
             // whose epoch we have already merged.
-            inboundProcessor.markMessageProcessed(event.marmotMessageId)
+            inboundProcessor.markMessageProcessed(event.marmotMessageId, nostrGroupId)
             // Our own commit is half of any fork we are party to. Without it in
             // the retained window a peer's competing commit has no parent to
             // replay against, so it would be deferred as an orphan rather than
@@ -2414,6 +2415,7 @@ class MarmotManager(
         }
         staleLeafLock.withLock { staleLeafDeadlines.remove(nostrGroupId) }
         peerPqKeyPins?.forgetGroup(nostrGroupId)
+        inboundProcessor.forgetGroup(nostrGroupId)
         try {
             messageStore?.delete(nostrGroupId)
         } catch (e: Exception) {

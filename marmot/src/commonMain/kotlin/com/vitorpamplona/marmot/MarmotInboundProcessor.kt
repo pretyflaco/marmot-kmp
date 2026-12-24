@@ -301,7 +301,7 @@ class MarmotInboundProcessor(
      * event-id dedup collapses nothing. Worse, a hostile republisher can mint
      * unlimited distinct event ids for one MLS message.
      */
-    private val processedMessageIds = LinkedHashSet<String>()
+    private val processedMessageIds = LinkedHashMap<String, HexKey?>()
 
     /** One lock per group, so one group's events are processed one at a time: see [processGroupEvent]. */
     private val ingestLocks = HashMap<HexKey, Mutex>()
@@ -471,12 +471,8 @@ class MarmotInboundProcessor(
             }
         if (idToRemember != null && shouldRemember) {
             processedIdsMutex.withLock {
-                processedMessageIds.add(idToRemember)
-                // Trim the set if it exceeds the max size
-                if (processedMessageIds.size > MAX_PROCESSED_IDS) {
-                    val toRemove = processedMessageIds.size - MAX_PROCESSED_IDS
-                    repeat(toRemove) { processedMessageIds.remove(processedMessageIds.first()) }
-                }
+                processedMessageIds[idToRemember] = groupId
+                trimProcessedIdsLocked()
             }
         }
 
@@ -839,12 +835,31 @@ class MarmotInboundProcessor(
      * with a confirmation-tag / transcript mismatch.
      */
     suspend fun markMessageProcessed(marmotMessageId: HexKey) {
+        markMessageProcessed(marmotMessageId, groupId = null)
+    }
+
+    /**
+     * Mark a kind:445 Marmot message id as already processed, optionally associating it with
+     * [groupId] so [forgetGroup] can clear per-group dedup without affecting other groups.
+     */
+    suspend fun markMessageProcessed(
+        marmotMessageId: HexKey,
+        groupId: HexKey?,
+    ) {
         processedIdsMutex.withLock {
-            processedMessageIds.add(marmotMessageId)
-            if (processedMessageIds.size > MAX_PROCESSED_IDS) {
-                val toRemove = processedMessageIds.size - MAX_PROCESSED_IDS
-                repeat(toRemove) { processedMessageIds.remove(processedMessageIds.first()) }
-            }
+            val existing = processedMessageIds[marmotMessageId]
+            processedMessageIds[marmotMessageId] = groupId ?: existing
+            trimProcessedIdsLocked()
+        }
+    }
+
+    /** Under [processedIdsMutex]. */
+    private fun trimProcessedIdsLocked() {
+        val trimCount = processedMessageIds.size - MAX_PROCESSED_IDS
+        if (trimCount <= 0) return
+        val keys = processedMessageIds.keys.take(trimCount)
+        for (key in keys) {
+            processedMessageIds.remove(key)
         }
     }
 
@@ -895,7 +910,7 @@ class MarmotInboundProcessor(
         resultingState: MlsGroupState,
     ): GroupEventResult =
         withIngestLock(groupId) {
-            markMessageProcessed(marmotMessageId(framedCommitBytes))
+            markMessageProcessed(marmotMessageId(framedCommitBytes), groupId)
             when (convergence.offerOwnDivergent(groupId, framedCommitBytes, sourceEpoch, resultingState)) {
                 ConvergenceAdmission.ADMITTED -> GroupEventResult.CommitPending(groupId, sourceEpoch, forkDetected = true)
                 ConvergenceAdmission.DUPLICATE, ConvergenceAdmission.NOT_A_CANDIDATE -> GroupEventResult.Duplicate(groupId)
@@ -942,6 +957,33 @@ class MarmotInboundProcessor(
     /** Drop all convergence state. */
     suspend fun clearPendingCommits() {
         convergence.clear()
+    }
+
+    /**
+     * Drop convergence state and per-group processed-message deduplication for [groupId].
+     *
+     * Unrelated groups — including open convergence passes, terminal `DISBANDED` /
+     * `UNRECOVERABLE` states, and their deduplication entries — are unaffected.
+     * Call [trackGroup] afterwards if [groupId] was reloaded from a durable snapshot
+     * (e.g., after a host transaction rollback).
+     */
+    suspend fun forgetGroup(groupId: HexKey) {
+        withIngestLock(groupId) {
+            convergence.forget(groupId)
+            processedIdsMutex.withLock {
+                processedMessageIds.entries.removeAll { (_, ownerGroupId) -> ownerGroupId == groupId }
+            }
+        }
+    }
+
+    /**
+     * Remove a single [marmotMessageId] from the in-memory deduplication cache so a
+     * rolled-back event can be replayed without dropping the rest of the group's cache.
+     */
+    suspend fun forgetProcessedMessage(marmotMessageId: HexKey) {
+        processedIdsMutex.withLock {
+            processedMessageIds.remove(marmotMessageId)
+        }
     }
 
     private suspend fun processPrivateMessage(
