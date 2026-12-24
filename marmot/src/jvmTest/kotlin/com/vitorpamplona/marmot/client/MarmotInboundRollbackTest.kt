@@ -45,6 +45,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.yield
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -464,7 +465,7 @@ class MarmotInboundRollbackTest {
                 }
             assertFalse(
                 concurrentJoin.isCompleted,
-                "Welcome join must block behind resetGroup rather than installing stale state during reload",
+                "Welcome join must remain blocked while resetGroup holds welcomeResetLock",
             )
 
             releaseReset.complete(Unit)
@@ -479,6 +480,71 @@ class MarmotInboundRollbackTest {
                     .contentEquals(bobAdvancedState.groupContext.toTlsBytes()),
                 "reloaded advanced epoch state must not be overwritten by concurrent Welcome",
             )
+        }
+
+    @Test
+    fun resetGroupSerializesAgainstConfirmedCommitAndPublish() =
+        runBlocking<Unit> {
+            var gateNextPublish = false
+            val publishEntered = CompletableDeferred<Unit>()
+            val releasePublish = CompletableDeferred<Unit>()
+            val alice =
+                MarmotManager(
+                    signer = NostrSignerInternal(KeyPair()),
+                    store = SnapshotStateStore(),
+                    messageStore = SnapshotMessageStore(),
+                    keyPackageStore = SnapshotBundleStore(),
+                    publisher = { _, _ ->
+                        if (gateNextPublish) {
+                            gateNextPublish = false
+                            publishEntered.complete(Unit)
+                            releasePublish.await()
+                        }
+                        true
+                    },
+                )
+            val bob = newManager()
+            val charlie = newManager()
+
+            alice.createCurrentProfileGroup(groupA, relays, GroupProfileV1("group-a", ""))
+            val (_, welcomeBob) = alice.addMember(groupA, bob.generateKeyPackageEvent(emptyList()), emptyList())
+            assertIs<MarmotIngestResult.JoinedGroup>(bob.ingest(welcomeBob!!.giftWrapEvent))
+            val aliceSnapEpoch1 = alice.groupManager.snapshot(groupA)!!
+            val charlieKp = charlie.generateKeyPackageEvent(emptyList())
+
+            gateNextPublish = true
+            val commitJob =
+                async(start = CoroutineStart.UNDISPATCHED) {
+                    alice.addMember(groupA, charlieKp, emptyList())
+                }
+            assertTrue(publishEntered.isCompleted)
+
+            val enteredReset = CompletableDeferred<Unit>()
+            val releaseReset = CompletableDeferred<Unit>()
+            val resetJob =
+                async(start = CoroutineStart.UNDISPATCHED) {
+                    alice.inboundProcessor.resetGroup(groupA) {
+                        enteredReset.complete(Unit)
+                        releaseReset.await()
+                        alice.groupManager.installState(groupA, aliceSnapEpoch1)
+                    }
+                }
+            assertTrue(enteredReset.isCompleted)
+
+            releasePublish.complete(Unit)
+            yield()
+            assertFalse(
+                commitJob.isCompleted,
+                "confirmed commitAndPublish must fence behind resetGroup across state installation and dedup/record follow-through",
+            )
+
+            releaseReset.complete(Unit)
+            resetJob.await()
+
+            val (commitOutbound, _) = commitJob.await()
+            val publishedCommit = assertNotNull(commitOutbound)
+            assertEquals(aliceSnapEpoch1.groupContext.epoch + 1, alice.groupManager.getGroup(groupA)!!.epoch)
+            assertIs<GroupEventResult.Duplicate>(alice.inboundProcessor.processGroupEvent(publishedCommit.signedEvent))
         }
 
     @Test

@@ -892,6 +892,11 @@ class MarmotInboundProcessor(
         withIngestLock(groupId) { convergence.trackGroup(groupId) }
     }
 
+    internal suspend fun <T> withGroupIngestLock(
+        groupId: HexKey,
+        block: suspend () -> T,
+    ): T = withIngestLock(groupId, block)
+
     /**
      * Record a commit WE authored and already applied locally.
      *
@@ -908,8 +913,17 @@ class MarmotInboundProcessor(
         preState: MlsGroupState?,
     ) {
         withIngestLock(groupId) {
-            convergence.recordApplied(groupId, framedCommitBytes, sourceEpoch, preState)
+            recordLocalCommitLocked(groupId, framedCommitBytes, sourceEpoch, preState)
         }
+    }
+
+    internal suspend fun recordLocalCommitLocked(
+        groupId: HexKey,
+        framedCommitBytes: ByteArray,
+        sourceEpoch: Long,
+        preState: MlsGroupState?,
+    ) {
+        convergence.recordApplied(groupId, framedCommitBytes, sourceEpoch, preState)
     }
 
     /**
@@ -929,12 +943,21 @@ class MarmotInboundProcessor(
         resultingState: MlsGroupState,
     ): GroupEventResult =
         withIngestLock(groupId) {
-            markMessageProcessed(marmotMessageId(framedCommitBytes), groupId)
-            when (convergence.offerOwnDivergent(groupId, framedCommitBytes, sourceEpoch, resultingState)) {
-                ConvergenceAdmission.ADMITTED -> GroupEventResult.CommitPending(groupId, sourceEpoch, forkDetected = true)
-                ConvergenceAdmission.DUPLICATE, ConvergenceAdmission.NOT_A_CANDIDATE -> GroupEventResult.Duplicate(groupId)
-            }
+            offerOwnCommitLocked(groupId, framedCommitBytes, sourceEpoch, resultingState)
         }
+
+    internal suspend fun offerOwnCommitLocked(
+        groupId: HexKey,
+        framedCommitBytes: ByteArray,
+        sourceEpoch: Long,
+        resultingState: MlsGroupState,
+    ): GroupEventResult {
+        markMessageProcessed(marmotMessageId(framedCommitBytes), groupId)
+        return when (convergence.offerOwnDivergent(groupId, framedCommitBytes, sourceEpoch, resultingState)) {
+            ConvergenceAdmission.ADMITTED -> GroupEventResult.CommitPending(groupId, sourceEpoch, forkDetected = true)
+            ConvergenceAdmission.DUPLICATE, ConvergenceAdmission.NOT_A_CANDIDATE -> GroupEventResult.Duplicate(groupId)
+        }
+    }
 
     /**
      * Resolve [groupId]'s open convergence pass now, without waiting for its
@@ -1000,16 +1023,22 @@ class MarmotInboundProcessor(
 
     /**
      * Atomically drop in-memory convergence state and per-group processed-message deduplication
-     * for [groupId], run [reloadState], and reseed convergence tracking under [withIngestLock].
+     * for [groupId], run [reloadState], and reseed convergence tracking under both the global
+     * `welcomeResetLock` and [groupId]'s ingest lock (`welcomeResetLock -> withIngestLock(groupId)`).
      *
-     * Holding the per-group ingest lock across forget, state reload, and reseed prevents a
-     * concurrent [processGroupEvent], [recordLocalCommit], or Welcome from observing an unseeded
-     * context in between.
+     * Holding `welcomeResetLock` and [groupId]'s ingest lock across forget, state reload, and reseed
+     * prevents a concurrent [processGroupEvent], [recordLocalCommit], confirmed publish follow-through,
+     * or Welcome join (`processWelcome` / `joinWithBundle`) from racing the state reload or observing an
+     * unseeded context in between.
      *
      * Caller requirements for [reloadState]:
-     * - Runs while holding [groupId]'s non-reentrant ingest lock, so [reloadState] MUST NOT
-     *   re-enter [MarmotInboundProcessor] methods for [groupId] or acquire a lock whose holder
-     *   waits on an ingesting coroutine.
+     * - Runs while holding BOTH the processor-global non-reentrant `welcomeResetLock` (which
+     *   serializes Welcome joins across all groups) AND [groupId]'s non-reentrant ingest lock.
+     *   Consequently, [reloadState] MUST NOT invoke `processWelcome`, [joinWithBundle], or
+     *   [resetGroup] for **any** group, MUST NOT invoke [MarmotInboundProcessor] ingest or
+     *   convergence methods for [groupId], and MUST NOT wait on a host lock that a coroutine entering
+     *   a Welcome join (any group) or ingest ([groupId]) can already hold.
+     * - Keep [reloadState] brief: `welcomeResetLock` blocks Welcome joins across all groups while it runs.
      * - Re-seed reads from [groupManager]'s in-memory snapshot and persisted convergence window, so
      *   [reloadState] must reinstall the rolled-back MLS state into [groupManager] (e.g.
      *   [MlsGroupManager.installState]) rather than only rolling back durable storage.

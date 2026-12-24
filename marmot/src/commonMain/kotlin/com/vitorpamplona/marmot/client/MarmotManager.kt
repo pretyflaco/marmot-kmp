@@ -512,29 +512,39 @@ class MarmotManager(
         obligation: MarmotPublishObligation,
         event: Event,
     ): GroupLifecycleState {
-        val state = publishGate.resolve(obligation.obligationId, PublishOutcome.CONFIRMED)
         val framedCommit = framedCommitOf(obligation, event)
-        // The group moved on before the confirmation (see [commitAndPublish]): ours competes.
-        if (!isCurrentState(obligation.groupId, obligation.pendingState)) {
-            val offered =
-                if (framedCommit != null) {
-                    inboundProcessor.offerOwnCommit(obligation.groupId, framedCommit, obligation.priorState.groupContext.epoch, obligation.pendingState)
-                } else if (event is GroupEvent) {
-                    inboundProcessor.processGroupEvent(event)
-                } else {
-                    null
+        var movedOn = false
+        var offered: GroupEventResult? = null
+        val state =
+            inboundProcessor.withGroupIngestLock(obligation.groupId) {
+                val resolved = publishGate.resolve(obligation.obligationId, PublishOutcome.CONFIRMED)
+                // The group moved on before the confirmation (see [commitAndPublish]): ours competes.
+                if (!isCurrentState(obligation.groupId, obligation.pendingState)) {
+                    movedOn = true
+                    if (framedCommit != null) {
+                        offered =
+                            inboundProcessor.offerOwnCommitLocked(
+                                obligation.groupId,
+                                framedCommit,
+                                obligation.priorState.groupContext.epoch,
+                                obligation.pendingState,
+                            )
+                    }
+                } else if (framedCommit != null) {
+                    inboundProcessor.markMessageProcessed(sha256(framedCommit).toHexKey(), obligation.groupId)
+                    inboundProcessor.recordLocalCommitLocked(
+                        groupId = obligation.groupId,
+                        framedCommitBytes = framedCommit,
+                        sourceEpoch = obligation.priorState.groupContext.epoch,
+                        preState = obligation.priorState,
+                    )
                 }
-            if (offered is GroupEventResult.CommitPending) startConvergenceSettler()
+                resolved
+            }
+        if (movedOn) {
+            val result = offered ?: if (event is GroupEvent) inboundProcessor.processGroupEvent(event) else null
+            if (result is GroupEventResult.CommitPending) startConvergenceSettler()
             return state
-        }
-        if (framedCommit != null) {
-            inboundProcessor.markMessageProcessed(sha256(framedCommit).toHexKey(), obligation.groupId)
-            inboundProcessor.recordLocalCommit(
-                groupId = obligation.groupId,
-                framedCommitBytes = framedCommit,
-                sourceEpoch = obligation.priorState.groupContext.epoch,
-                preState = obligation.priorState,
-            )
         }
         recordRetentionForCurrentEpoch(obligation.groupId)
         syncGroupSystemRows(obligation.groupId, actor = signer.pubKey, leavers = selfRemoveSenders(obligation.priorState))
@@ -2026,61 +2036,67 @@ class MarmotManager(
                 false
             }
 
-        publishGate.resolve(
-            obligation.obligationId,
+        if (!confirmed) {
             // Not confirmed is NOT the same as rejected: a timeout or a
             // dropped connection leaves us unable to say whether a peer took
             // the commit, so the obligation stays retryable.
-            if (confirmed) PublishOutcome.CONFIRMED else PublishOutcome.UNKNOWN,
-        )
-
-        // Confirmed, but the group moved on while it was in flight (a peer's
-        // Commits applied from live ingest): ours did not become canonical and
-        // is a competitor of theirs. Offered to convergence as any peer's
-        // would be, it is selected or not on the same rule, instead of
-        // rewinding the group off the branch the others are on.
-        if (confirmed && !isCurrentState(nostrGroupId, staged.pendingState)) {
-            Log.d("MarmotManager") { "commitAndPublish($nostrGroupId): the group moved on during the publish; our commit goes to convergence" }
-            val offered =
-                inboundProcessor.offerOwnCommit(
-                    groupId = nostrGroupId,
-                    framedCommitBytes = staged.result.framedCommitBytes,
-                    sourceEpoch = staged.priorState.groupContext.epoch,
-                    resultingState = staged.pendingState,
-                )
-            if (offered is GroupEventResult.CommitPending) startConvergenceSettler()
-            return CommitPublication(event, staged.result, obligation.obligationId, confirmed)
-        }
-
-        if (confirmed) {
-            // The published kind:445 echoes back from the relay — without this
-            // dedup our own inbound pipeline would try to re-apply a commit
-            // whose epoch we have already merged.
-            inboundProcessor.markMessageProcessed(event.marmotMessageId, nostrGroupId)
-            // Our own commit is half of any fork we are party to. Without it in
-            // the retained window a peer's competing commit has no parent to
-            // replay against, so it would be deferred as an orphan rather than
-            // compared — and the group would quietly stay split.
-            inboundProcessor.recordLocalCommit(
-                groupId = nostrGroupId,
-                framedCommitBytes = staged.result.framedCommitBytes,
-                sourceEpoch = staged.priorState.groupContext.epoch,
-                preState = staged.priorState,
-            )
-            // Our own change is canonical state now, so it gets the same
-            // derived rows a peer's commit would. The actor is known here in a
-            // way it is not for an inbound commit. A member whose own SelfRemove
-            // this commit swept left: we committed it, we did not remove them.
-            recordRetentionForCurrentEpoch(nostrGroupId)
-            syncGroupSystemRows(nostrGroupId, actor = signer.pubKey, leavers = selfRemoveSenders(staged.priorState))
-        } else {
+            publishGate.resolve(obligation.obligationId, PublishOutcome.UNKNOWN)
             Log.w("MarmotManager") {
                 "commitAndPublish($nostrGroupId): no relay acknowledged the commit — pending state " +
                     "discarded, group stays at epoch ${staged.priorState.groupContext.epoch}"
             }
+            return CommitPublication(event, staged.result, obligation.obligationId, confirmed = false)
         }
 
-        return CommitPublication(event, staged.result, obligation.obligationId, confirmed)
+        val offered =
+            inboundProcessor.withGroupIngestLock(nostrGroupId) {
+                publishGate.resolve(obligation.obligationId, PublishOutcome.CONFIRMED)
+
+                // Confirmed, but the group moved on while it was in flight (a peer's
+                // Commits applied from live ingest): ours did not become canonical and
+                // is a competitor of theirs. Offered to convergence as any peer's
+                // would be, it is selected or not on the same rule, instead of
+                // rewinding the group off the branch the others are on.
+                if (!isCurrentState(nostrGroupId, staged.pendingState)) {
+                    Log.d("MarmotManager") { "commitAndPublish($nostrGroupId): the group moved on during the publish; our commit goes to convergence" }
+                    inboundProcessor.offerOwnCommitLocked(
+                        groupId = nostrGroupId,
+                        framedCommitBytes = staged.result.framedCommitBytes,
+                        sourceEpoch = staged.priorState.groupContext.epoch,
+                        resultingState = staged.pendingState,
+                    )
+                } else {
+                    // The published kind:445 echoes back from the relay — without this
+                    // dedup our own inbound pipeline would try to re-apply a commit
+                    // whose epoch we have already merged.
+                    inboundProcessor.markMessageProcessed(event.marmotMessageId, nostrGroupId)
+                    // Our own commit is half of any fork we are party to. Without it in
+                    // the retained window a peer's competing commit has no parent to
+                    // replay against, so it would be deferred as an orphan rather than
+                    // compared — and the group would quietly stay split.
+                    inboundProcessor.recordLocalCommitLocked(
+                        groupId = nostrGroupId,
+                        framedCommitBytes = staged.result.framedCommitBytes,
+                        sourceEpoch = staged.priorState.groupContext.epoch,
+                        preState = staged.priorState,
+                    )
+                    null
+                }
+            }
+
+        if (offered != null) {
+            if (offered is GroupEventResult.CommitPending) startConvergenceSettler()
+            return CommitPublication(event, staged.result, obligation.obligationId, confirmed = true)
+        }
+
+        // Our own change is canonical state now, so it gets the same
+        // derived rows a peer's commit would. The actor is known here in a
+        // way it is not for an inbound commit. A member whose own SelfRemove
+        // this commit swept left: we committed it, we did not remove them.
+        recordRetentionForCurrentEpoch(nostrGroupId)
+        syncGroupSystemRows(nostrGroupId, actor = signer.pubKey, leavers = selfRemoveSenders(staged.priorState))
+
+        return CommitPublication(event, staged.result, obligation.obligationId, confirmed = true)
     }
 
     private fun isCurrentState(
