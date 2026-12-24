@@ -711,7 +711,7 @@ class MarmotInboundProcessor(
 
         // Seed convergence with the joined state, so the very first inbound
         // commit already has a retained parent to fall back to.
-        convergence.trackGroup(nostrGroupId)
+        trackGroup(nostrGroupId)
 
         return WelcomeResult.Joined(
             nostrGroupId = nostrGroupId,
@@ -786,7 +786,7 @@ class MarmotInboundProcessor(
     ): WelcomeResult =
         try {
             val (_, nostrGroupId) = groupManager.processWelcome(welcomeBytes, bundle, null)
-            convergence.trackGroup(nostrGroupId)
+            trackGroup(nostrGroupId)
             WelcomeResult.Joined(nostrGroupId = nostrGroupId, needsKeyPackageRotation = false)
         } catch (e: MarmotAlreadyMemberException) {
             WelcomeResult.AlreadyJoined(e.nostrGroupId)
@@ -895,7 +895,9 @@ class MarmotInboundProcessor(
         sourceEpoch: Long,
         preState: MlsGroupState?,
     ) {
-        convergence.recordApplied(groupId, framedCommitBytes, sourceEpoch, preState)
+        withIngestLock(groupId) {
+            convergence.recordApplied(groupId, framedCommitBytes, sourceEpoch, preState)
+        }
     }
 
     /**
@@ -989,8 +991,18 @@ class MarmotInboundProcessor(
      * for [groupId], run [reloadState], and reseed convergence tracking under [withIngestLock].
      *
      * Holding the per-group ingest lock across forget, state reload, and reseed prevents a
-     * concurrent [processGroupEvent] from observing an empty retained window in between and
-     * caching a divergent commit as [GroupEventResult.Duplicate].
+     * concurrent [processGroupEvent], [recordLocalCommit], or Welcome from observing an unseeded
+     * context in between.
+     *
+     * Caller requirements for [reloadState]:
+     * - Runs while holding [groupId]'s non-reentrant ingest lock, so [reloadState] MUST NOT
+     *   re-enter [MarmotInboundProcessor] methods for [groupId] or acquire a lock whose holder
+     *   waits on an ingesting coroutine.
+     * - Re-seed reads from [groupManager]'s in-memory snapshot and persisted convergence window, so
+     *   [reloadState] must reinstall the rolled-back MLS state into [groupManager] (e.g.
+     *   [MlsGroupManager.installState]) rather than only rolling back durable storage.
+     * - Must not swallow rollback failures: if [reloadState] throws, convergence and dedup for
+     *   [groupId] have already been cleared without reseeding.
      *
      * In-memory only: persisted convergence windows in the state store are not deleted here, so
      * the reseed reads whatever durable snapshot [reloadState] (or a prior store rollback) left in
@@ -1015,6 +1027,9 @@ class MarmotInboundProcessor(
      * Remove a single [marmotMessageId] from the in-memory deduplication cache under [groupId]'s
      * ingest lock so a rolled-back event can be replayed without dropping the rest of the group's
      * cache or racing an in-flight [processGroupEvent] for [groupId].
+     *
+     * Note: [groupId] selects the per-group ingest lock for serialization; removal itself is keyed
+     * by [marmotMessageId].
      */
     suspend fun forgetProcessedMessage(
         groupId: HexKey,

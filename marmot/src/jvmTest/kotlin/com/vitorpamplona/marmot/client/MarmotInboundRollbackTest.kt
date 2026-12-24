@@ -41,9 +41,8 @@ import com.vitorpamplona.quartz.nip01Core.crypto.KeyPair
 import com.vitorpamplona.quartz.nip01Core.relay.normalizer.RelayUrlNormalizer
 import com.vitorpamplona.quartz.nip01Core.signers.NostrSignerInternal
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -339,7 +338,7 @@ class MarmotInboundRollbackTest {
             val enteredReset = CompletableDeferred<Unit>()
             val releaseReset = CompletableDeferred<Unit>()
             val resetJob =
-                async(Dispatchers.Default) {
+                async(start = CoroutineStart.UNDISPATCHED) {
                     inbound.resetGroup(groupA) {
                         enteredReset.complete(Unit)
                         releaseReset.await()
@@ -347,10 +346,12 @@ class MarmotInboundRollbackTest {
                     }
                 }
 
-            enteredReset.await()
+            assertTrue(enteredReset.isCompleted)
 
-            val concurrentIngest = async(Dispatchers.Default) { inbound.processGroupEvent(fork.commit2) }
-            delay(50)
+            val concurrentIngest =
+                async(start = CoroutineStart.UNDISPATCHED) {
+                    inbound.processGroupEvent(fork.commit2)
+                }
             assertFalse(
                 concurrentIngest.isCompleted,
                 "processGroupEvent must block behind resetGroup's ingest lock until reseed completes",
@@ -361,6 +362,58 @@ class MarmotInboundRollbackTest {
 
             val concurrentResult = assertIs<GroupEventResult.CommitPending>(concurrentIngest.await())
             assertTrue(concurrentResult.forkDetected, "divergent commit must detect the fork rather than return Duplicate")
+            assertTrue(groupA in inbound.openConvergencePasses())
+        }
+
+    @Test
+    fun resetGroupSerializesConcurrentRecordLocalCommitAcrossForgetAndReseed() =
+        runBlocking<Unit> {
+            val fork = buildFork(groupA)
+            val store = SnapshotStateStore()
+            val mgr = MlsGroupManager(store, CurrentProfileGroupFactory.SUPPORTED_COMPONENTS)
+            val inbound = MarmotInboundProcessor(mgr, KeyPackageRotationManager())
+
+            mgr.installState(groupA, fork.observerState)
+            inbound.trackGroup(groupA)
+            assertIs<GroupEventResult.CommitProcessed>(inbound.processGroupEvent(fork.commit1))
+            val committedState = mgr.snapshot(groupA)!!
+            val staged = mgr.stageCommit(groupA)
+
+            val enteredReset = CompletableDeferred<Unit>()
+            val releaseReset = CompletableDeferred<Unit>()
+            val resetJob =
+                async(start = CoroutineStart.UNDISPATCHED) {
+                    inbound.resetGroup(groupA) {
+                        enteredReset.complete(Unit)
+                        releaseReset.await()
+                        mgr.installState(groupA, committedState)
+                    }
+                }
+
+            assertTrue(enteredReset.isCompleted)
+
+            val concurrentRecord =
+                async(start = CoroutineStart.UNDISPATCHED) {
+                    inbound.recordLocalCommit(
+                        groupA,
+                        staged.result.framedCommitBytes,
+                        staged.priorState.groupContext.epoch,
+                        staged.priorState,
+                    )
+                }
+            assertFalse(
+                concurrentRecord.isCompleted,
+                "recordLocalCommit must block behind resetGroup's ingest lock until reseed completes",
+            )
+
+            releaseReset.complete(Unit)
+            resetJob.await()
+            concurrentRecord.await()
+
+            // If recordLocalCommit had seeded before resetGroup's trackGroup ran, the persisted
+            // fork.observerState window would have been skipped and fork.commit2 would drop as Duplicate.
+            val forkResult = assertIs<GroupEventResult.CommitPending>(inbound.processGroupEvent(fork.commit2))
+            assertTrue(forkResult.forkDetected)
             assertTrue(groupA in inbound.openConvergencePasses())
         }
 
@@ -413,6 +466,7 @@ class MarmotInboundRollbackTest {
 
             val snapshotA = bob.groupManager.snapshot(groupA)!!
             val snapshotC = bob.groupManager.snapshot(groupC)!!
+            val aliceSnapBeforeSentA = alice.groupManager.snapshot(groupA)!!
 
             val sentA = alice.buildTextMessage(groupA, "a1").outbound.signedEvent
             val sentB = alice.buildTextMessage(groupB, "b1").outbound.signedEvent
@@ -425,15 +479,19 @@ class MarmotInboundRollbackTest {
             assertIs<GroupEventResult.Duplicate>(alice.inboundProcessor.processGroupEvent(sentB))
             assertIs<GroupEventResult.Duplicate>(alice.inboundProcessor.processGroupEvent(aliceCommitA))
 
-            val aliceSnapA = alice.groupManager.snapshot(groupA)!!
             alice.discardDeviceGroup(groupA)
             assertNull(alice.groupManager.getGroup(groupA))
             assertIs<GroupEventResult.Duplicate>(alice.inboundProcessor.processGroupEvent(sentB))
 
-            alice.groupManager.installState(groupA, aliceSnapA)
+            // Restore epoch-1 state (before sentA/aliceCommitA) so outer ChaCha20 decryption succeeds and only cleared dedup is tested.
+            alice.groupManager.installState(groupA, aliceSnapBeforeSentA)
             alice.inboundProcessor.trackGroup(groupA)
-            assertFalse(alice.inboundProcessor.processGroupEvent(sentA) is GroupEventResult.Duplicate)
-            assertFalse(alice.inboundProcessor.processGroupEvent(aliceCommitA) is GroupEventResult.Duplicate)
+            val sentReplay = alice.inboundProcessor.processGroupEvent(sentA)
+            val commitReplay = alice.inboundProcessor.processGroupEvent(aliceCommitA)
+            assertFalse(sentReplay is GroupEventResult.Duplicate, "sentA dedup entry must be cleared by discardDeviceGroup")
+            assertFalse(sentReplay is GroupEventResult.UndecryptableOuterLayer, "sentA outer layer must peel at restored epoch")
+            assertFalse(commitReplay is GroupEventResult.Duplicate, "aliceCommitA dedup entry must be cleared by discardDeviceGroup")
+            assertFalse(commitReplay is GroupEventResult.UndecryptableOuterLayer, "aliceCommitA outer layer must peel at restored epoch")
 
             // Bob's inbound copies: resetOutOfSyncGroup drops only groupA; leave drops only groupC.
             assertIs<GroupEventResult.ApplicationMessage>(bob.inboundProcessor.processGroupEvent(sentA))
