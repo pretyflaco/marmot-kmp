@@ -1746,6 +1746,7 @@ class MarmotManager(
         publishGate.forget(nostrGroupId)
         groupManager.removeGroupState(nostrGroupId)
         desync.forget(nostrGroupId)
+        inboundProcessor.forgetGroup(nostrGroupId)
     }
 
     /**
@@ -2311,6 +2312,11 @@ class MarmotManager(
             subscriptionManager.clear()
         } catch (e: Exception) {
             Log.w("MarmotManager", "resetAllState(): subscriptionManager.clear failed", e)
+        }
+        try {
+            inboundProcessor.clearPendingCommits()
+        } catch (e: Exception) {
+            Log.w("MarmotManager", "resetAllState(): inboundProcessor.clearPendingCommits failed", e)
         }
     }
 

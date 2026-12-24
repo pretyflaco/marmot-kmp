@@ -828,6 +828,10 @@ class MarmotInboundProcessor(
      * echo of the same event is treated as a [GroupEventResult.Duplicate]
      * instead of being re-applied.
      *
+     * Records `groupId = null`, so [forgetGroup] and [resetGroup] will not clear it;
+     * callers that need per-group rollback cleanup should pass the explicit `groupId`
+     * via the two-argument overload.
+     *
      * Callers should invoke this right after publishing a commit (e.g. from
      * [com.vitorpamplona.marmot.client.MarmotManager.addMember])
      * because `group.addMember` / `group.commit` have already advanced the
@@ -840,7 +844,8 @@ class MarmotInboundProcessor(
 
     /**
      * Mark a kind:445 Marmot message id as already processed, optionally associating it with
-     * [groupId] so [forgetGroup] can clear per-group dedup without affecting other groups.
+     * [groupId] so [forgetGroup] / [resetGroup] can clear per-group dedup without affecting
+     * other groups.
      */
     suspend fun markMessageProcessed(
         marmotMessageId: HexKey,
@@ -872,7 +877,7 @@ class MarmotInboundProcessor(
      * authored against is still held.
      */
     suspend fun trackGroup(groupId: HexKey) {
-        convergence.trackGroup(groupId)
+        withIngestLock(groupId) { convergence.trackGroup(groupId) }
     }
 
     /**
@@ -960,12 +965,15 @@ class MarmotInboundProcessor(
     }
 
     /**
-     * Drop convergence state and per-group processed-message deduplication for [groupId].
+     * Drop in-memory convergence state and per-group processed-message deduplication for [groupId].
      *
+     * Intended for group teardown (leave, reset-out-of-sync, discard, or delete); rollback callers
+     * that re-seed the group should use [resetGroup] so forget, state reload, and reseed happen
+     * atomically under [withIngestLock].
+     *
+     * In-memory only: does not remove persisted convergence windows from the durable state store.
      * Unrelated groups — including open convergence passes, terminal `DISBANDED` /
      * `UNRECOVERABLE` states, and their deduplication entries — are unaffected.
-     * Call [trackGroup] afterwards if [groupId] was reloaded from a durable snapshot
-     * (e.g., after a host transaction rollback).
      */
     suspend fun forgetGroup(groupId: HexKey) {
         withIngestLock(groupId) {
@@ -977,12 +985,45 @@ class MarmotInboundProcessor(
     }
 
     /**
-     * Remove a single [marmotMessageId] from the in-memory deduplication cache so a
-     * rolled-back event can be replayed without dropping the rest of the group's cache.
+     * Atomically drop in-memory convergence state and per-group processed-message deduplication
+     * for [groupId], run [reloadState], and reseed convergence tracking under [withIngestLock].
+     *
+     * Holding the per-group ingest lock across forget, state reload, and reseed prevents a
+     * concurrent [processGroupEvent] from observing an empty retained window in between and
+     * caching a divergent commit as [GroupEventResult.Duplicate].
+     *
+     * In-memory only: persisted convergence windows in the state store are not deleted here, so
+     * the reseed reads whatever durable snapshot [reloadState] (or a prior store rollback) left in
+     * place. Unrelated groups — including open convergence passes, terminal `DISBANDED` /
+     * `UNRECOVERABLE` states, and their deduplication entries — are unaffected.
      */
-    suspend fun forgetProcessedMessage(marmotMessageId: HexKey) {
-        processedIdsMutex.withLock {
-            processedMessageIds.remove(marmotMessageId)
+    suspend fun resetGroup(
+        groupId: HexKey,
+        reloadState: suspend () -> Unit = {},
+    ) {
+        withIngestLock(groupId) {
+            convergence.forget(groupId)
+            processedIdsMutex.withLock {
+                processedMessageIds.entries.removeAll { (_, ownerGroupId) -> ownerGroupId == groupId }
+            }
+            reloadState()
+            convergence.trackGroup(groupId)
+        }
+    }
+
+    /**
+     * Remove a single [marmotMessageId] from the in-memory deduplication cache under [groupId]'s
+     * ingest lock so a rolled-back event can be replayed without dropping the rest of the group's
+     * cache or racing an in-flight [processGroupEvent] for [groupId].
+     */
+    suspend fun forgetProcessedMessage(
+        groupId: HexKey,
+        marmotMessageId: HexKey,
+    ) {
+        withIngestLock(groupId) {
+            processedIdsMutex.withLock {
+                processedMessageIds.remove(marmotMessageId)
+            }
         }
     }
 

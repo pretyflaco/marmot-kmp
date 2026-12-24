@@ -40,9 +40,14 @@ import com.vitorpamplona.quartz.nip01Core.crypto.EventHasher
 import com.vitorpamplona.quartz.nip01Core.crypto.KeyPair
 import com.vitorpamplona.quartz.nip01Core.relay.normalizer.RelayUrlNormalizer
 import com.vitorpamplona.quartz.nip01Core.signers.NostrSignerInternal
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
@@ -284,10 +289,20 @@ class MarmotInboundRollbackTest {
             mgr.installState(groupA, forkA.observerState)
             inbound.trackGroup(groupA)
             assertIs<GroupEventResult.CommitProcessed>(inbound.processGroupEvent(forkA.commit1))
+
+            // Forgetting settled/terminal groups clears their own lifecycle and contested resolution.
+            inbound.forgetGroup(disbandedGroupId)
+            assertEquals(GroupLifecycleState.STABLE, inbound.groupLifecycle(disbandedGroupId))
+
+            inbound.forgetGroup(unrecoverableGroupId)
+            assertEquals(GroupLifecycleState.STABLE, inbound.groupLifecycle(unrecoverableGroupId))
+
+            inbound.forgetGroup(settledForkId)
+            assertNull(inbound.lastContestedResolution(settledForkId))
         }
 
     @Test
-    fun rolledBackApplicationAndCommitReplayAfterForgetGroupAndTrackGroup() =
+    fun rolledBackApplicationAndCommitReplayAfterResetGroup() =
         runBlocking<Unit> {
             val setup = buildLinearGroup(groupA)
             val inbound = MarmotInboundProcessor(setup.observerMgr, KeyPackageRotationManager())
@@ -299,13 +314,54 @@ class MarmotInboundRollbackTest {
             assertIs<GroupEventResult.Duplicate>(inbound.processGroupEvent(setup.appEvent))
             assertIs<GroupEventResult.Duplicate>(inbound.processGroupEvent(setup.commitEvent))
 
-            setup.observerMgr.installState(groupA, setup.preAppState)
-            inbound.forgetGroup(groupA)
-            inbound.trackGroup(groupA)
+            inbound.resetGroup(groupA) {
+                setup.observerMgr.installState(groupA, setup.preAppState)
+            }
 
             val replayedApp = assertIs<GroupEventResult.ApplicationMessage>(inbound.processGroupEvent(setup.appEvent))
             assertTrue(replayedApp.innerEventJson.contains("rollback-me"))
             assertIs<GroupEventResult.CommitProcessed>(inbound.processGroupEvent(setup.commitEvent))
+        }
+
+    @Test
+    fun resetGroupSerializesConcurrentDivergentCommitAcrossForgetAndReseed() =
+        runBlocking<Unit> {
+            val fork = buildFork(groupA)
+            val store = SnapshotStateStore()
+            val mgr = MlsGroupManager(store, CurrentProfileGroupFactory.SUPPORTED_COMPONENTS)
+            val inbound = MarmotInboundProcessor(mgr, KeyPackageRotationManager())
+
+            mgr.installState(groupA, fork.observerState)
+            inbound.trackGroup(groupA)
+            assertIs<GroupEventResult.CommitProcessed>(inbound.processGroupEvent(fork.commit1))
+            val committedState = mgr.snapshot(groupA)!!
+
+            val enteredReset = CompletableDeferred<Unit>()
+            val releaseReset = CompletableDeferred<Unit>()
+            val resetJob =
+                async(Dispatchers.Default) {
+                    inbound.resetGroup(groupA) {
+                        enteredReset.complete(Unit)
+                        releaseReset.await()
+                        mgr.installState(groupA, committedState)
+                    }
+                }
+
+            enteredReset.await()
+
+            val concurrentIngest = async(Dispatchers.Default) { inbound.processGroupEvent(fork.commit2) }
+            delay(50)
+            assertFalse(
+                concurrentIngest.isCompleted,
+                "processGroupEvent must block behind resetGroup's ingest lock until reseed completes",
+            )
+
+            releaseReset.complete(Unit)
+            resetJob.await()
+
+            val concurrentResult = assertIs<GroupEventResult.CommitPending>(concurrentIngest.await())
+            assertTrue(concurrentResult.forkDetected, "divergent commit must detect the fork rather than return Duplicate")
+            assertTrue(groupA in inbound.openConvergencePasses())
         }
 
     @Test
@@ -330,7 +386,7 @@ class MarmotInboundRollbackTest {
             mgr.installState(groupA, setupA.preAppState)
             assertIs<GroupEventResult.Duplicate>(inbound.processGroupEvent(setupA.appEvent))
 
-            inbound.forgetProcessedMessage(msg1Id)
+            inbound.forgetProcessedMessage(groupA, msg1Id)
 
             assertIs<GroupEventResult.ApplicationMessage>(inbound.processGroupEvent(setupA.appEvent))
             assertIs<GroupEventResult.Duplicate>(inbound.processGroupEvent(setupA.secondAppEvent))
@@ -338,10 +394,11 @@ class MarmotInboundRollbackTest {
         }
 
     @Test
-    fun marmotManagerResetAndLeaveDropInboundConvergenceAndDedupPerGroup() =
+    fun marmotManagerResetLeaveAndDiscardDropInboundConvergenceAndDedupPerGroup() =
         runBlocking<Unit> {
             val alice = newManager()
             val bob = newManager()
+            val charlie = newManager()
 
             alice.createCurrentProfileGroup(groupA, relays, GroupProfileV1("group-a", ""))
             alice.createCurrentProfileGroup(groupB, relays, GroupProfileV1("group-b", ""))
@@ -361,6 +418,24 @@ class MarmotInboundRollbackTest {
             val sentB = alice.buildTextMessage(groupB, "b1").outbound.signedEvent
             val sentC = alice.buildTextMessage(groupC, "c1").outbound.signedEvent
 
+            // Alice's own published message and non-founding add commit are tracked with groupA ownership.
+            val (aliceCommitOutbound, _) = alice.addMember(groupA, charlie.generateKeyPackageEvent(emptyList()), emptyList())
+            val aliceCommitA = assertNotNull(aliceCommitOutbound).signedEvent
+            assertIs<GroupEventResult.Duplicate>(alice.inboundProcessor.processGroupEvent(sentA))
+            assertIs<GroupEventResult.Duplicate>(alice.inboundProcessor.processGroupEvent(sentB))
+            assertIs<GroupEventResult.Duplicate>(alice.inboundProcessor.processGroupEvent(aliceCommitA))
+
+            val aliceSnapA = alice.groupManager.snapshot(groupA)!!
+            alice.discardDeviceGroup(groupA)
+            assertNull(alice.groupManager.getGroup(groupA))
+            assertIs<GroupEventResult.Duplicate>(alice.inboundProcessor.processGroupEvent(sentB))
+
+            alice.groupManager.installState(groupA, aliceSnapA)
+            alice.inboundProcessor.trackGroup(groupA)
+            assertFalse(alice.inboundProcessor.processGroupEvent(sentA) is GroupEventResult.Duplicate)
+            assertFalse(alice.inboundProcessor.processGroupEvent(aliceCommitA) is GroupEventResult.Duplicate)
+
+            // Bob's inbound copies: resetOutOfSyncGroup drops only groupA; leave drops only groupC.
             assertIs<GroupEventResult.ApplicationMessage>(bob.inboundProcessor.processGroupEvent(sentA))
             assertIs<GroupEventResult.ApplicationMessage>(bob.inboundProcessor.processGroupEvent(sentB))
             assertIs<GroupEventResult.ApplicationMessage>(bob.inboundProcessor.processGroupEvent(sentC))
