@@ -736,11 +736,12 @@ class MarmotManager(
      * The decrypted history stays on disk, so it is back when the group is.
      */
     suspend fun resetOutOfSyncGroup(nostrGroupId: HexKey) {
-        subscriptionManager.unsubscribeGroup(nostrGroupId)
-        publishGate.forget(nostrGroupId)
-        groupManager.removeGroupState(nostrGroupId)
-        desync.forget(nostrGroupId)
-        inboundProcessor.forgetGroup(nostrGroupId)
+        inboundProcessor.forgetGroup(nostrGroupId) {
+            subscriptionManager.unsubscribeGroup(nostrGroupId)
+            publishGate.forget(nostrGroupId)
+            groupManager.removeGroupState(nostrGroupId)
+            desync.forget(nostrGroupId)
+        }
         Log.w("MarmotManager") { "reset out-of-sync group ${nostrGroupId.take(8)}…; waiting for a new Welcome" }
     }
 
@@ -1752,11 +1753,12 @@ class MarmotManager(
 
     /** Drops a device group this device was removed from, or reset. */
     internal suspend fun discardDeviceGroup(nostrGroupId: HexKey) {
-        subscriptionManager.unsubscribeGroup(nostrGroupId)
-        publishGate.forget(nostrGroupId)
-        groupManager.removeGroupState(nostrGroupId)
-        desync.forget(nostrGroupId)
-        inboundProcessor.forgetGroup(nostrGroupId)
+        inboundProcessor.forgetGroup(nostrGroupId) {
+            subscriptionManager.unsubscribeGroup(nostrGroupId)
+            publishGate.forget(nostrGroupId)
+            groupManager.removeGroupState(nostrGroupId)
+            desync.forget(nostrGroupId)
+        }
     }
 
     /**
@@ -2364,8 +2366,9 @@ class MarmotManager(
         val others = memberPubkeys(nostrGroupId).map { it.pubkey }.filter { it != me }
 
         if (others.isEmpty()) {
-            groupManager.removeGroupState(nostrGroupId)
-            forgetGroup(nostrGroupId)
+            forgetGroup(nostrGroupId) {
+                groupManager.removeGroupState(nostrGroupId)
+            }
             return MarmotDeparture(stepDown = null, selfRemove = null)
         }
 
@@ -2406,38 +2409,43 @@ class MarmotManager(
         // deleting local state or subscriptions, so outer encryption still
         // succeeds and callers can persist the outbox entry before teardown.
         lateinit var outboundEvent: OutboundGroupEvent
-        groupManager.leaveGroup(nostrGroupId) { framedBytes, exporterKey ->
-            outboundEvent =
-                outboundProcessor.buildCommitEvent(
-                    nostrGroupId = nostrGroupId,
-                    commitBytes = framedBytes,
-                    exporterKey = exporterKey,
-                )
-            beforeRemove(outboundEvent)
+        forgetGroup(nostrGroupId) {
+            groupManager.leaveGroup(nostrGroupId) { framedBytes, exporterKey ->
+                outboundEvent =
+                    outboundProcessor.buildCommitEvent(
+                        nostrGroupId = nostrGroupId,
+                        commitBytes = framedBytes,
+                        exporterKey = exporterKey,
+                    )
+                beforeRemove(outboundEvent)
+            }
+
+            // A departure is a SelfRemove PROPOSAL, not a local commit: another
+            // authorized member commits it, so the leaver has no pending state and
+            // publish-before-apply does not bind here. What does bind is the
+            // outbound gate — until the removal is realized, this client must not
+            // start new group-state work it would have no standing to publish.
+            publishGate.raiseGate(nostrGroupId, LocalOutboundGate.LEAVING)
         }
-
-        // A departure is a SelfRemove PROPOSAL, not a local commit: another
-        // authorized member commits it, so the leaver has no pending state and
-        // publish-before-apply does not bind here. What does bind is the
-        // outbound gate — until the removal is realized, this client must not
-        // start new group-state work it would have no standing to publish.
-        publishGate.raiseGate(nostrGroupId, LocalOutboundGate.LEAVING)
-
-        forgetGroup(nostrGroupId)
         return outboundEvent
     }
 
-    /** Drop everything this manager holds for a group besides its MLS state. */
-    private suspend fun forgetGroup(nostrGroupId: HexKey) {
-        subscriptionManager.unsubscribeGroup(nostrGroupId)
-        forgetMediaKeys(nostrGroupId)
-        moderationMutex.withLock {
-            epochAdmins.remove(nostrGroupId)
-            moderationVerdicts.remove(nostrGroupId)
+    /** Drop everything this manager holds for a group, optionally removing MLS state atomically under inbound teardown locks. */
+    private suspend fun forgetGroup(
+        nostrGroupId: HexKey,
+        removeState: suspend () -> Unit = {},
+    ) {
+        inboundProcessor.forgetGroup(nostrGroupId) {
+            removeState()
+            subscriptionManager.unsubscribeGroup(nostrGroupId)
+            forgetMediaKeys(nostrGroupId)
+            moderationMutex.withLock {
+                epochAdmins.remove(nostrGroupId)
+                moderationVerdicts.remove(nostrGroupId)
+            }
+            staleLeafLock.withLock { staleLeafDeadlines.remove(nostrGroupId) }
+            peerPqKeyPins?.forgetGroup(nostrGroupId)
         }
-        staleLeafLock.withLock { staleLeafDeadlines.remove(nostrGroupId) }
-        peerPqKeyPins?.forgetGroup(nostrGroupId)
-        inboundProcessor.forgetGroup(nostrGroupId)
         try {
             messageStore?.delete(nostrGroupId)
         } catch (e: Exception) {

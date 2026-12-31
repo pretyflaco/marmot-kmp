@@ -303,6 +303,66 @@ class MarmotInboundRollbackTest {
         }
 
     @Test
+    fun rolledBackApplicationAloneReplaysAfterResetGroup() =
+        runBlocking<Unit> {
+            val setup = buildLinearGroup(groupA)
+            val inbound = MarmotInboundProcessor(setup.observerMgr, KeyPackageRotationManager())
+            inbound.trackGroup(groupA)
+            assertIs<GroupEventResult.ApplicationMessage>(inbound.processGroupEvent(setup.appEvent))
+            assertIs<GroupEventResult.Duplicate>(inbound.processGroupEvent(setup.appEvent))
+
+            inbound.resetGroup(groupA) { setup.observerMgr.reloadState(groupA, setup.preAppState) }
+
+            val replayed = assertIs<GroupEventResult.ApplicationMessage>(inbound.processGroupEvent(setup.appEvent))
+            assertTrue(replayed.innerEventJson.contains("rollback-me"))
+        }
+
+    @Test
+    fun reloadStatePreservesRetainedEpochsWhenRollingBackApplicationAlone() =
+        runBlocking<Unit> {
+            val store = SnapshotStateStore()
+            val aliceMgr = MlsGroupManager(SnapshotStateStore(), CurrentProfileGroupFactory.SUPPORTED_COMPONENTS)
+            val bobMgr = MlsGroupManager(store, CurrentProfileGroupFactory.SUPPORTED_COMPONENTS)
+            val alicePub = account(0x2a).toHexKey()
+
+            aliceMgr.createGroup(groupA, account(0x2a))
+            aliceMgr.updateGroupExtensions(
+                groupA,
+                listOf(MarmotGroupData(nostrGroupId = groupA, adminPubkeys = listOf(alicePub)).toExtension()),
+            )
+            val bobBundle = aliceMgr.getGroup(groupA)!!.createKeyPackage(account(0x2b), ByteArray(0))
+            val addBob = aliceMgr.addMember(groupA, bobBundle.keyPackage.toTlsBytes())
+            bobMgr.processWelcome(addBob.welcomeBytes!!, bobBundle)
+
+            // Advance Bob by one epoch so retainedEpochs is non-empty before the application message.
+            val carolBundle = aliceMgr.getGroup(groupA)!!.createKeyPackage(account(0x2c), ByteArray(0))
+            val addCarol = aliceMgr.addMember(groupA, carolBundle.keyPackage.toTlsBytes())
+            bobMgr.processFramedCommit(groupA, addCarol.framedCommitBytes)
+            assertEquals(1, bobMgr.retainedExporterSecrets(groupA).size)
+            assertEquals(1, store.loadRetainedEpochs(groupA).size)
+
+            val preAppState = bobMgr.snapshot(groupA)!!
+            val outbound = MarmotOutboundProcessor(aliceMgr)
+            val appEvent =
+                outbound
+                    .buildGroupEventFromBytes(
+                        groupA,
+                        innerEventJson(alicePub, "keep-retained").encodeToByteArray(),
+                    ).signedEvent
+
+            val inbound = MarmotInboundProcessor(bobMgr, KeyPackageRotationManager())
+            inbound.trackGroup(groupA)
+            assertIs<GroupEventResult.ApplicationMessage>(inbound.processGroupEvent(appEvent))
+
+            inbound.resetGroup(groupA) { bobMgr.reloadState(groupA, preAppState) }
+
+            assertEquals(1, bobMgr.retainedExporterSecrets(groupA).size, "reloadState must preserve in-memory retained epochs")
+            assertEquals(1, store.loadRetainedEpochs(groupA).size, "reloadState must preserve stored retained epochs")
+            val replayed = assertIs<GroupEventResult.ApplicationMessage>(inbound.processGroupEvent(appEvent))
+            assertTrue(replayed.innerEventJson.contains("keep-retained"))
+        }
+
+    @Test
     fun rolledBackApplicationAndCommitReplayAfterResetGroup() =
         runBlocking<Unit> {
             val setup = buildLinearGroup(groupA)
@@ -316,7 +376,7 @@ class MarmotInboundRollbackTest {
             assertIs<GroupEventResult.Duplicate>(inbound.processGroupEvent(setup.commitEvent))
 
             inbound.resetGroup(groupA) {
-                setup.observerMgr.installState(groupA, setup.preAppState)
+                setup.observerMgr.reloadState(groupA, setup.preAppState)
             }
 
             val replayedApp = assertIs<GroupEventResult.ApplicationMessage>(inbound.processGroupEvent(setup.appEvent))
@@ -548,6 +608,79 @@ class MarmotInboundRollbackTest {
         }
 
     @Test
+    fun forgetGroupSerializesConcurrentWelcomeJoinAcrossStateRemoval() =
+        runBlocking<Unit> {
+            val aliceMgr = MlsGroupManager(SnapshotStateStore(), CurrentProfileGroupFactory.SUPPORTED_COMPONENTS)
+            val bobMgr = MlsGroupManager(SnapshotStateStore(), CurrentProfileGroupFactory.SUPPORTED_COMPONENTS)
+            val carolMgr = MlsGroupManager(SnapshotStateStore(), CurrentProfileGroupFactory.SUPPORTED_COMPONENTS)
+            val alicePub = account(0x4a).toHexKey()
+            val carolPub = account(0x4c).toHexKey()
+
+            aliceMgr.createGroup(groupA, account(0x4a))
+            aliceMgr.updateGroupExtensions(
+                groupA,
+                listOf(MarmotGroupData(nostrGroupId = groupA, adminPubkeys = listOf(alicePub, carolPub)).toExtension()),
+            )
+            val carolBundle = aliceMgr.getGroup(groupA)!!.createKeyPackage(account(0x4c), ByteArray(0))
+            val addCarol = aliceMgr.addMember(groupA, carolBundle.keyPackage.toTlsBytes())
+            carolMgr.processWelcome(addCarol.welcomeBytes!!, carolBundle)
+
+            // Bob's initial join (to be torn down) and a fresh Welcome for the same group.
+            val bobBundle = aliceMgr.getGroup(groupA)!!.createKeyPackage(account(0x4b), ByteArray(0))
+            val addBob = aliceMgr.addMember(groupA, bobBundle.keyPackage.toTlsBytes())
+            carolMgr.processFramedCommit(groupA, addBob.framedCommitBytes)
+            val welcomeBytes = addBob.welcomeBytes!!
+            bobMgr.processWelcome(welcomeBytes, bobBundle)
+
+            // Competing commits authored from the epoch Bob's Welcome joins at: Bob detects the
+            // fork only if the Welcome's freshly seeded convergence state survives forgetGroup.
+            val outbound = MarmotOutboundProcessor(aliceMgr)
+            val daveBundle = aliceMgr.getGroup(groupA)!!.createKeyPackage(account(0x4d), ByteArray(32) { 5 })
+            val eveBundle = carolMgr.getGroup(groupA)!!.createKeyPackage(account(0x4e), ByteArray(32) { 6 })
+            val aliceCommit = aliceMgr.addMember(groupA, daveBundle.keyPackage.toTlsBytes())
+            val carolCommit = carolMgr.addMember(groupA, eveBundle.keyPackage.toTlsBytes())
+            val commit1 = outbound.buildCommitEvent(groupA, aliceCommit.framedCommitBytes, aliceCommit.preCommitExporterSecret).signedEvent
+            val commit2 = outbound.buildCommitEvent(groupA, carolCommit.framedCommitBytes, carolCommit.preCommitExporterSecret).signedEvent
+
+            val inbound = MarmotInboundProcessor(bobMgr, KeyPackageRotationManager())
+            inbound.trackGroup(groupA)
+
+            val enteredForget = CompletableDeferred<Unit>()
+            val releaseForget = CompletableDeferred<Unit>()
+            val forgetJob =
+                async(start = CoroutineStart.UNDISPATCHED) {
+                    inbound.forgetGroup(groupA) {
+                        bobMgr.removeGroupState(groupA)
+                        enteredForget.complete(Unit)
+                        releaseForget.await()
+                    }
+                }
+
+            assertTrue(enteredForget.isCompleted)
+            assertNull(bobMgr.getGroup(groupA))
+
+            val concurrentJoin =
+                async(start = CoroutineStart.UNDISPATCHED) {
+                    inbound.joinWithBundle(welcomeBytes, bobBundle)
+                }
+            assertFalse(
+                concurrentJoin.isCompleted,
+                "Welcome join must remain blocked while forgetGroup holds welcomeResetLock across state removal",
+            )
+
+            releaseForget.complete(Unit)
+            forgetJob.await()
+
+            val joined = assertIs<WelcomeResult.Joined>(concurrentJoin.await())
+            assertEquals(groupA, joined.nostrGroupId)
+
+            assertIs<GroupEventResult.CommitProcessed>(inbound.processGroupEvent(commit1))
+            val forkResult = assertIs<GroupEventResult.CommitPending>(inbound.processGroupEvent(commit2))
+            assertTrue(forkResult.forkDetected, "freshly joined Welcome convergence state must survive concurrent forgetGroup")
+            assertTrue(groupA in inbound.openConvergencePasses())
+        }
+
+    @Test
     fun forgetProcessedMessageClearsSingleEntryWithoutTouchingGroupOrOtherGroups() =
         runBlocking<Unit> {
             val setupA = buildLinearGroup(groupA)
@@ -564,9 +697,9 @@ class MarmotInboundRollbackTest {
             assertIs<GroupEventResult.ApplicationMessage>(inbound.processGroupEvent(setupA.secondAppEvent))
             assertIs<GroupEventResult.ApplicationMessage>(inbound.processGroupEvent(setupB.appEvent))
 
-            // Reload pre-app MLS state (clearing in-memory secret tree ratchet): while msg1Id stays cached, replay still hits Duplicate.
-            mgr.removeGroupState(groupA)
-            mgr.installState(groupA, setupA.preAppState)
+            // Reload pre-app MLS state (restoring secret-tree ratchet without deleting stored/retained state):
+            // while msg1Id stays cached, replay still hits Duplicate.
+            mgr.reloadState(groupA, setupA.preAppState)
             assertIs<GroupEventResult.Duplicate>(inbound.processGroupEvent(setupA.appEvent))
 
             inbound.forgetProcessedMessage(groupA, msg1Id)

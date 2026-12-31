@@ -276,7 +276,7 @@ class MarmotInboundProcessor(
 
     /**
      * Serializes Welcome joins (whose group ID is only recovered inside
-     * `groupManager.processWelcome`) against [resetGroup] state reloads.
+     * `groupManager.processWelcome`) against [resetGroup] state reloads and [forgetGroup] teardowns.
      *
      * Lock order: `welcomeResetLock -> withIngestLock(groupId) -> convergence.mutex / processedIdsMutex / groupManager.mutex`.
      */
@@ -1002,21 +1002,44 @@ class MarmotInboundProcessor(
     }
 
     /**
-     * Drop in-memory convergence state and per-group processed-message deduplication for [groupId].
+     * Drop in-memory convergence state and per-group processed-message deduplication for [groupId],
+     * optionally running [removeState] atomically under both the global `welcomeResetLock` and
+     * [groupId]'s ingest lock (`welcomeResetLock -> withIngestLock(groupId)`).
+     *
+     * Holding `welcomeResetLock` and [groupId]'s ingest lock across [removeState], convergence
+     * forget, and dedup cleanup prevents a concurrent Welcome join (`processWelcome` /
+     * [joinWithBundle]) from joining after [removeState] deletes MLS state and then having its
+     * freshly seeded convergence state dropped by this teardown.
      *
      * Intended for group teardown (leave, reset-out-of-sync, discard, or delete); rollback callers
      * that re-seed the group should use [resetGroup] so forget, state reload, and reseed happen
-     * atomically under [withIngestLock].
+     * atomically under `welcomeResetLock -> withIngestLock(groupId)`.
+     *
+     * Caller requirements for [removeState]:
+     * - Runs while holding BOTH the processor-global non-reentrant `welcomeResetLock` AND
+     *   [groupId]'s non-reentrant ingest lock. Consequently, [removeState] MUST NOT invoke
+     *   `processWelcome`, [joinWithBundle], [resetGroup], or [forgetGroup] for **any** group,
+     *   MUST NOT invoke [MarmotInboundProcessor] ingest or convergence methods for [groupId], and
+     *   MUST NOT wait on a host lock that a coroutine entering a Welcome join or ingest can
+     *   already hold.
+     * - Keep [removeState] brief: `welcomeResetLock` blocks Welcome joins across all groups while
+     *   it runs.
      *
      * In-memory only: does not remove persisted convergence windows from the durable state store.
      * Unrelated groups — including open convergence passes, terminal `DISBANDED` /
      * `UNRECOVERABLE` states, and their deduplication entries — are unaffected.
      */
-    suspend fun forgetGroup(groupId: HexKey) {
-        withIngestLock(groupId) {
-            convergence.forget(groupId)
-            processedIdsMutex.withLock {
-                processedMessageIds.entries.removeAll { (_, ownerGroupId) -> ownerGroupId == groupId }
+    suspend fun forgetGroup(
+        groupId: HexKey,
+        removeState: suspend () -> Unit = {},
+    ) {
+        welcomeResetLock.withLock {
+            withIngestLock(groupId) {
+                removeState()
+                convergence.forget(groupId)
+                processedIdsMutex.withLock {
+                    processedMessageIds.entries.removeAll { (_, ownerGroupId) -> ownerGroupId == groupId }
+                }
             }
         }
     }
@@ -1034,14 +1057,16 @@ class MarmotInboundProcessor(
      * Caller requirements for [reloadState]:
      * - Runs while holding BOTH the processor-global non-reentrant `welcomeResetLock` (which
      *   serializes Welcome joins across all groups) AND [groupId]'s non-reentrant ingest lock.
-     *   Consequently, [reloadState] MUST NOT invoke `processWelcome`, [joinWithBundle], or
-     *   [resetGroup] for **any** group, MUST NOT invoke [MarmotInboundProcessor] ingest or
-     *   convergence methods for [groupId], and MUST NOT wait on a host lock that a coroutine entering
-     *   a Welcome join (any group) or ingest ([groupId]) can already hold.
+     *   Consequently, [reloadState] MUST NOT invoke `processWelcome`, [joinWithBundle],
+     *   [resetGroup], or [forgetGroup] for **any** group, MUST NOT invoke [MarmotInboundProcessor]
+     *   ingest or convergence methods for [groupId], and MUST NOT wait on a host lock that a
+     *   coroutine entering a Welcome join (any group) or ingest ([groupId]) can already hold.
      * - Keep [reloadState] brief: `welcomeResetLock` blocks Welcome joins across all groups while it runs.
      * - Re-seed reads from [groupManager]'s in-memory snapshot and persisted convergence window, so
-     *   [reloadState] must reinstall the rolled-back MLS state into [groupManager] (e.g.
-     *   [MlsGroupManager.installState]) rather than only rolling back durable storage.
+     *   [reloadState] must replace the live MLS group in [groupManager] with
+     *   [MlsGroupManager.reloadState] rather than only rolling back durable storage or calling
+     *   [MlsGroupManager.installState] (which returns early when `groupContext` is unchanged and
+     *   therefore leaves an application-message ratchet advance in place).
      * - Must not swallow rollback failures: if [reloadState] throws, convergence and dedup for
      *   [groupId] have already been cleared without reseeding.
      *

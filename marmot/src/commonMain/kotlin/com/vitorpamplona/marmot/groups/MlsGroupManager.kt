@@ -364,6 +364,25 @@ class MlsGroupManager(
     }
 
     /**
+     * Unconditionally replace [nostrGroupId]'s live MLS group with [state], even when its
+     * `groupContext` is unchanged.
+     *
+     * Unlike [installState] (the convergence rewind primitive, which returns early when the
+     * context matches), this restores the in-memory secret-tree ratchet when a host rolls back a
+     * transaction that only decrypted an application message (no epoch/context change), without
+     * wiping stored state or [retainedEpochs] the way [removeGroupState] does.
+     */
+    suspend fun reloadState(
+        nostrGroupId: HexKey,
+        state: MlsGroupState,
+    ) = mutex.withLock {
+        val restored = MlsGroup.restore(state, MarmotGroupPolicy)
+        putGroup(nostrGroupId, restored)
+        formerTrees.remove(nostrGroupId)
+        persistGroup(nostrGroupId)
+    }
+
+    /**
      * [installState], but only while the live group is still at [expected]: a Commit staged from
      * [expected] whose publish was in flight while peer Commits were applied must not rewind the
      * group off them. False, and nothing changed, when the group moved on.
