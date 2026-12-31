@@ -367,10 +367,15 @@ class MlsGroupManager(
      * Unconditionally replace [nostrGroupId]'s live MLS group with [state], even when its
      * `groupContext` is unchanged.
      *
-     * Unlike [installState] (the convergence rewind primitive, which returns early when the
-     * context matches), this restores the in-memory secret-tree ratchet when a host rolls back a
-     * transaction that only decrypted an application message (no epoch/context change), without
-     * wiping stored state or [retainedEpochs] the way [removeGroupState] does.
+     * Intended for transactional rollback recovery: unlike [installState] (the convergence
+     * branch-rewind primitive, which returns early when `groupContext` matches), this restores
+     * the in-memory secret-tree ratchet when a host rolls back an application-message decryption
+     * without wiping stored state or [retainedEpochs] the way [removeGroupState] does.
+     *
+     * Existing [retainedEpochs] are preserved as-is and the outgoing live epoch is intentionally
+     * not pushed into the retention window (so rolled-back uncommitted epochs do not evict older
+     * retained epochs). For convergence branch rewinds where traffic on the abandoned epoch must
+     * remain peelable, use [installState].
      */
     suspend fun reloadState(
         nostrGroupId: HexKey,

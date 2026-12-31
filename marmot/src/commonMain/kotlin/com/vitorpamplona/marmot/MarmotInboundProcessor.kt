@@ -892,6 +892,13 @@ class MarmotInboundProcessor(
         withIngestLock(groupId) { convergence.trackGroup(groupId) }
     }
 
+    /**
+     * Runs [block] under [groupId]'s per-group ingest lock.
+     *
+     * Callers holding higher-level manager locks (e.g. `MarmotManager.commitPreparationLock`)
+     * establish `managerLock -> withIngestLock(groupId)`; callbacks invoked under ingest or
+     * teardown locks must never re-enter those higher-level locks.
+     */
     internal suspend fun <T> withGroupIngestLock(
         groupId: HexKey,
         block: suspend () -> T,

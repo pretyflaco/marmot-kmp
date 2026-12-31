@@ -2398,7 +2398,11 @@ class MarmotManager(
 
     /**
      * Variant of [leaveGroup] that builds the signed proposal and passes it to [beforeRemove] before
-     * deleting local MLS group state, under [MlsGroupManager]'s mutex.
+     * deleting local MLS group state.
+     *
+     * [beforeRemove] runs while holding [MarmotInboundProcessor]'s global `welcomeResetLock`,
+     * [nostrGroupId]'s ingest lock, and [MlsGroupManager]'s mutex; it MUST NOT re-enter Welcome
+     * joins, `forgetGroup`, `resetGroup`, [MlsGroupManager], or inbound ingest for [nostrGroupId].
      */
     internal suspend fun leaveGroup(
         nostrGroupId: HexKey,
